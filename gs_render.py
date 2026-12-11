@@ -14,33 +14,51 @@ from gs_sound import make_music, make_pop, make_whoosh
 
 
 def _silent_audio(duration=60.0):
-    return AudioClip(lambda t: 0, duration=duration, fps=44100).set_start(0)
+    # было: lambda t: 0  → moviepy ждёт массив на канал, лучше явный массив
+    return AudioClip(lambda t: np.zeros(2, dtype=np.float32),
+                     duration=duration, fps=44100).set_start(0)
+
+
+def _ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
 
 
 def normalize_audio(path):
+    """Однопроходный loudnorm в -14 LUFS. faststart и стерео 48k сохраняются."""
+    if not os.path.exists(path):
+        return
+    ff = _ffmpeg_exe()
+    out = (path[:-4] if path.endswith(".mp4") else path) + "_ln.mp4"
     try:
-        import imageio_ffmpeg
-        ff = imageio_ffmpeg.get_ffmpeg_exe()
-        out = path[:-4] + "_ln.mp4"
-        try:
-            p = subprocess.run(
-                [ff, "-y", "-i", path, "-c:v", "copy", "-c:a", "aac",
-                 "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", out],
-                capture_output=True, timeout=180)
-        except subprocess.TimeoutExpired:
-            print("loudnorm: таймаут 180 с — пропускаю нормализацию")
-            try: os.remove(out)
-            except OSError: pass
-            return
-        if p.returncode == 0 and os.path.exists(out):
-            shutil.move(out, path)
-            print("Звук выровнен до -14 LUFS")
-        else:
-            print(f"loudnorm не удался ({p.stderr.decode('utf-8', 'ignore')[-200:]})")
-            try: os.remove(out)
-            except OSError: pass
+        p = subprocess.run(
+            [ff, "-y", "-i", path,
+             "-c:v", "copy",
+             "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
+             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+             "-movflags", "+faststart",          # <-- важно: иначе faststart теряется
+             out],
+            capture_output=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        print("loudnorm: таймаут 180 с — пропускаю нормализацию")
+        try: os.remove(out)
+        except OSError: pass
+        return
     except Exception as e:
-        print(f"loudnorm не удался ({str(e)[:60]})")
+        print(f"loudnorm не удался ({str(e)[:80]})")
+        try: os.remove(out)
+        except OSError: pass
+        return
+    if p.returncode == 0 and os.path.exists(out):
+        shutil.move(out, path)
+        print("Звук выровнен до -14 LUFS")
+    else:
+        print(f"loudnorm не удался ({p.stderr.decode('utf-8', 'ignore')[-300:]})")
+        try: os.remove(out)
+        except OSError: pass
 
 
 def _moving_avg(a, win):
@@ -78,10 +96,7 @@ def _get_voice_envelope(clips, total_dur, xf, fps=44100):
                     env[start:end] = np.maximum(env[start:end], chunk[:end - start])
             except Exception as e:
                 print(f"Envelope сцены не получен ({type(e).__name__}: {e})")
-                # пропускаем сцену, env остаётся нулевым на этом участке
         offset += c.duration - xf
-    # хвост-петля (LOOP_TAIL) идёт после последней реплики: без этого env там
-    # нулевой и музыка играет на полной громкости. Плавно отпускаем ducking.
     last_nz = np.nonzero(env)[0]
     if len(last_nz):
         j = int(last_nz[-1])
@@ -201,17 +216,34 @@ def assemble_and_render(clips, tmp, out_path):
             print("WARN: у итогового клипа нет аудио — музыка не сгенерировалась?")
 
         tmp_out = out_path + ".tmp.mp4"
-        tmp_ln = tmp_out[:-4] + "_ln.mp4"
         print(f"Итоговая длительность: {final.duration:.1f} с (цель 38-50)")
         try:
-            final.write_videofile(tmp_out, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
-                                  ffmpeg_params=["-movflags", "+faststart", "-pix_fmt", "yuv420p",
-                                                 "-crf", RENDER_CRF, "-preset", RENDER_PRESET,
-                                                 "-maxrate", RENDER_MAXRATE, "-bufsize", RENDER_BUFSIZE])
+            # --- ключевая правка: типы, preset через аргумент, явный audio_bitrate ---
+            final.write_videofile(
+                tmp_out,
+                fps=RENDER_FPS,
+                codec="libx264",
+                audio_codec="aac",
+                audio_bitrate="192k",                       # было по умолчанию
+                preset=str(RENDER_PRESET),                  # вынесено из ffmpeg_params
+                threads=os.cpu_count(),                     # ускорение x264
+                ffmpeg_params=[
+                    "-crf",     str(RENDER_CRF),            # <-- str() обязателен
+                    "-pix_fmt", "yuv420p",
+                    "-profile:v", "high",
+                    "-level",   "4.1",
+                    "-maxrate", str(RENDER_MAXRATE),        # <-- str() обязателен
+                    "-bufsize", str(RENDER_BUFSIZE),        # <-- str() обязателен
+                    "-color_primaries", "bt709",
+                    "-color_trc",       "bt709",
+                    "-colorspace",      "bt709",
+                    "-movflags", "+faststart",
+                ],
+            )
             normalize_audio(tmp_out)
             os.replace(tmp_out, out_path)
         except Exception:
-            for p in (tmp_out, tmp_ln):
+            for p in (tmp_out,):
                 try:
                     if os.path.exists(p):
                         os.remove(p)
