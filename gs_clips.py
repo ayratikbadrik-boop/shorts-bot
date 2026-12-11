@@ -21,6 +21,11 @@ MIN_SCENE_DUR = 0.3
 PAN_DX_FRACTION = 35 / 720
 PAN_DY_FRACTION = 50 / 1280
 
+# Дедлайн на оживление (HF Space). Раньше был жёстко 180 с — на холодном
+# старте Space может не уложиться, и мы теряли анимацию. Через env можно
+# поднять до 240–300 с, если CI позволяет по общему бюджету.
+HF_ANIM_DEADLINE_SEC = float(os.getenv("HF_ANIM_DEADLINE_SEC") or "180")
+
 
 def _cover_crop(img, target_w, target_h):
     scale = max(target_w / img.width, target_h / img.height)
@@ -134,7 +139,10 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
             print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю")
         dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
         if dur < raw_dur:
+            _old_audio = audio
             audio = audio.subclip(0, dur)
+            try: _old_audio.close()
+            except Exception: pass
     except Exception as e:
         print(f"Сцена {i}: TTS упал ({type(e).__name__}: {str(e)[:100]}) — плейсхолдер 2.5 с")
         if audio is not None:
@@ -238,7 +246,7 @@ def animate_first_scene(image_path, prompt, tmp):
             tokens.append((name, t))
     start = time.time()
     last_err = None
-    HARD_DEADLINE = 180.0
+    HARD_DEADLINE = HF_ANIM_DEADLINE_SEC
     for attempt in range(3):
         if attempt:
             time.sleep(3)
@@ -313,7 +321,10 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
         scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
         anim = anim.resize(scale).set_position(("center", "center"))
         if anim.duration < dur:
+            _old_anim = anim
             anim = anim.loop(duration=dur)
+            try: _old_anim.close()
+            except Exception: pass
         anim = anim.set_duration(dur)
         try:
             anim = anim.fx(vfx.lum_contrast, lum=2, contrast=0.04)
