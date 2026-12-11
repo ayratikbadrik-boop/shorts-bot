@@ -1,11 +1,16 @@
 # gs_quality.py
-"""Хелперы качества: рендер, ресемплинг, громкость, Ken Burns."""
+"""Экспериментальные хелперы качества — НЕ подключены к пайплайну.
+
+Рендер идёт через `gs_render.assemble_and_render` + `normalize_audio`.
+Функции ниже оставлены как основа для будущего PR (переход на
+`render_final`, субпиксельный Ken Burns и т.п.). Ничего не удалено.
+"""
 import os, shutil, subprocess, tempfile
 import numpy as np
 from PIL import Image
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_audioclips
 
-# ---- 1. Lanczos для статики и кадров ----
+
 def lanczos_resize(pil_img: Image.Image, size) -> Image.Image:
     """size = (w, h). Без искажений: если пропорции не совпадают — кроп по центру."""
     tw, th = size
@@ -16,17 +21,18 @@ def lanczos_resize(pil_img: Image.Image, size) -> Image.Image:
     left, top = (nw - tw) // 2, (nh - th) // 2
     return img.crop((left, top, left + tw, top + th))
 
+
 def make_resize_fn(clip, size):
     """Для moviepy: заменяет clip.resize на Lanczos-версию."""
     def fl(pic):
         return np.array(lanczos_resize(Image.fromarray(pic), size))
     return clip.fl_image(fl)
 
-# ---- 2. Ken Burns без дрожания (субпиксельный зум через 2x апскейл) ----
+
 def ken_burns(clip, zoom=1.05, pan=(0, 0)):
     """zoom: 1.0..1.10. pan: (dx, dy) в долях кадра за всю сцену."""
     W, H = clip.size
-    W2, H2 = W * 2, H * 2  # рендерим в 2x и уменьшаем на финале
+    W2, H2 = W * 2, H * 2
 
     def fl(gf, t):
         frame = gf(t)
@@ -34,14 +40,14 @@ def ken_burns(clip, zoom=1.05, pan=(0, 0)):
         cur = lanczos_resize(Image.fromarray(frame), (int(W2 * z), int(H2 * z)))
         x = int((cur.width - W2) / 2 + pan[0] * W2 * (t / clip.duration))
         y = int((cur.height - H2) / 2 + pan[1] * H2 * (t / clip.duration))
-        x, y = x - x % 2, y - y % 2  # чётные пиксели = нет «дрожи»
+        x, y = x - x % 2, y - y % 2
         crop = cur.crop((x, y, x + W2, y + H2))
         out = crop.resize((W, H), Image.LANCZOS)
         return np.array(out)
 
     return clip.fl(fl)
 
-# ---- 3. Финальный рендер с правильными параметрами ffmpeg ----
+
 def render_final(clip, out_path, fps=30, crf=18, preset="slow", target_lufs=-14):
     """Заменяет clip.write_videofile(...). Делает: loudnorm → mux → faststart."""
     if not clip.audio:
@@ -52,7 +58,6 @@ def render_final(clip, out_path, fps=30, crf=18, preset="slow", target_lufs=-14)
         )
         return
 
-    # 1) вытащим аудио во временный wav и нормализуем громкость
     with tempfile.TemporaryDirectory() as td:
         raw_audio = os.path.join(td, "raw.wav")
         norm_audio = os.path.join(td, "norm.wav")
@@ -74,7 +79,6 @@ def render_final(clip, out_path, fps=30, crf=18, preset="slow", target_lufs=-14)
             ffmpeg_params=_x264_params(crf),
         )
 
-        # 2) финальный mux с AAC 192k и faststart
         subprocess.run([
             "ffmpeg", "-y",
             "-i", tmp_video, "-i", norm_audio,
@@ -85,6 +89,7 @@ def render_final(clip, out_path, fps=30, crf=18, preset="slow", target_lufs=-14)
             out_path,
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+
 def _x264_params(crf):
     return [
         "-crf", str(crf), "-pix_fmt", "yuv420p",
@@ -93,10 +98,10 @@ def _x264_params(crf):
         "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
     ]
 
-# ---- 4. Тишина между фразами и фоновая музыка ----
+
 def add_gaps(audio, gap=0.25):
     """Вставляет паузу после каждого сегмента. audio — list[AudioFileClip]."""
-    silence = AudioFileClip  # placeholder, ниже — реальная реализация
+    silence = AudioFileClip
     from moviepy.audio.AudioClip import AudioClip
     def make_silence(dur):
         return AudioClip(lambda t: np.zeros((1, 2)), duration=dur, fps=44100)
@@ -105,6 +110,7 @@ def add_gaps(audio, gap=0.25):
         parts.append(a)
         parts.append(make_silence(gap))
     return concatenate_audioclips(parts)
+
 
 def mix_music(voice, music_path, music_db=-27):
     """Накладывает фоновую музыку тише голоса, зацикливая до длины."""
