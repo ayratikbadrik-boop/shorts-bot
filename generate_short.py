@@ -107,6 +107,7 @@ def main():
                 thumb_base = make_thumbnail(topic, char, master, style, tmp_ru,
                                             fallback_image=os.path.join(tmp_ru, "img0.png"))
             except Exception as e:
+                log.warning("обложка не собралась: %s", e)
                 print(f"Обложка не собралась ({str(e)[:80]})")
         title_ru = make_title(topic)
         tags_ru = make_hashtags(topic, "ru")
@@ -115,7 +116,8 @@ def main():
         if PARTNERS: desc += f"\n\n{PARTNERS}"
         desc += "\n\n" + tags_ru
         yt_env = (os.getenv("YT_UPLOAD", "on") or "on").lower() == "on"
-        yt_ready = all(os.environ.get(k) for k in ("YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET"))
+        yt_ready = all((os.environ.get(k) or "").strip() for k in
+                       ("YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET"))
         platforms = {p.strip().lower() for p in
                      (os.getenv("PLATFORMS") or "vk,telegram,youtube").split(",") if p.strip()}
         video_yt, title_yt, desc_yt, tags_en, lang_yt = "short_ru.mp4", title_ru, desc, tags_ru, "ru"
@@ -186,6 +188,8 @@ def main():
         if "vk_clip" in platforms and USER_TOKEN:
             if _try_publish("VK Clip", publish_vk_clip, "short_ru.mp4", title_ru, desc):
                 published_any = True
+        elif "vk_clip" in platforms:
+            print("VK Clip: пропущен (нет VK_USER_TOKEN)")
 
         if "telegram" in platforms and TG and TG_CHAT:
             if _try_publish("Telegram", send_tg, "short_ru.mp4", desc):
