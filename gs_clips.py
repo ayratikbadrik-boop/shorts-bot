@@ -148,11 +148,10 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         if raw_dur > MAX_SCENE_DUR:
             print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю")
         dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
+        # subclip оборачивает ИСХОДНЫЙ AudioFileClip: закрывать оригинал нельзя,
+        # иначе в финальном миксе reader станет None и рендер упадёт.
         if dur < raw_dur:
-            _old_audio = audio
             audio = audio.subclip(0, dur)
-            try: _old_audio.close()
-            except Exception: pass
     except Exception as e:
         print(f"Сцена {i}: TTS упал ({type(e).__name__}: {str(e)[:100]}) — плейсхолдер 2.5 с")
         if audio is not None:
@@ -343,10 +342,9 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
         scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
         anim = anim.resize(scale).set_position(("center", "center"))
         if anim.duration < dur:
-            _old_anim = anim
+            # loop оборачивает исходный VideoFileClip: закрывать оригинал нельзя —
+            # иначе рендер упадёт так же, как падал на обрезке озвучки.
             anim = anim.loop(duration=dur)
-            try: _old_anim.close()
-            except Exception: pass
         anim = anim.set_duration(dur)
         try:
             anim = anim.fx(vfx.lum_contrast, lum=2, contrast=0.04)
