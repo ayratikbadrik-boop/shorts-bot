@@ -222,7 +222,7 @@ def publish_vk(path, title, desc):
         video_id = save.get("video_id") or (j.get("video_id") if isinstance(j, dict) else None)
         if not video_id:
             raise VkAmbiguous(f"VK: нет video_id: {str(j)[:300]}")
-        print("VK: видео загружено")
+        print(f"VK: видео загружено (video_id={video_id})")
         return video_id
 
     def _wait_processed(vid, max_polls=24, interval=10):
@@ -234,8 +234,13 @@ def publish_vk(path, title, desc):
                 v = vk_api("video.get", video_token, owner_id=f"-{GROUP}",
                            videos=f"-{GROUP}_{vid}", count=1)
                 items = (v or {}).get("items") or []
-                if items and not int(items[0].get("processing") or 0):
-                    return True
+                if items:
+                    item = items[0]
+                    print(f"VK: видео на проверке #{poll + 1}/{max_polls}: "
+                          f"processing={item.get('processing')} "
+                          f"title={str(item.get('title') or '')[:60]}")
+                    if not int(item.get("processing") or 0):
+                        return True
             except VkApiError as e:
                 print(f"VK: проверка #{poll + 1}/{max_polls} — VkApiError {e.code}: {e.msg[:80]}")
             except requests.RequestException as e:
@@ -282,9 +287,23 @@ def publish_vk(path, title, desc):
 
     attachment = f"video-{GROUP}_{video_id}"
 
-    def _try_post():
-        resp = vk_api("wall.post", wall_token, owner_id=f"-{GROUP}",
-                      from_group=1, message=desc[:3900], attachments=attachment)
+    def _post_variants():
+        """Три способа публикации: VK не даёт ключу сообщества постить
+        вложение, загруженное пользовательским токеном (error 10), а
+        пользовательскому токену — постить от имени группы без права wall
+        (error 15). Пробуем по порядку, первый успешный публикует."""
+        variants = [("ключ сообщества", wall_token, 1)]
+        if user_token:
+            variants.append(("пользовательский токен от группы", user_token, 1))
+            variants.append(("пользовательский токен от себя", user_token, 0))
+        return variants
+
+    def _post_once(tok, from_group):
+        p = dict(owner_id=f"-{GROUP}", message=desc[:3900],
+                 attachments=attachment)
+        if from_group:
+            p["from_group"] = 1
+        resp = vk_api("wall.post", tok, **p)
         pid = resp.get("post_id")
         if not pid:
             raise RuntimeError(f"VK: wall.post не вернул post_id: {str(resp)[:200]}")
@@ -292,29 +311,39 @@ def publish_vk(path, title, desc):
         return pid
 
     last_err = None
+    pid = None
     for attempt in range(3):
         if attempt:
-            # error 10 чаще всего означает «видео ещё обрабатывается» —
-            # между попытками ждём дольше, чем при сетевых сбоях.
+            # error 10 чаще всего означает недоступное вложение или
+            # неготовое видео — между попытками ждём дольше.
             pause = 25 if (isinstance(last_err, VkApiError) and str(last_err.code) == "10") else 3
             time.sleep(pause)
         try:
-            pid = _try_post()
-            break
+            for label, tok, fg in _post_variants():
+                if not tok:
+                    continue
+                try:
+                    pid = _post_once(tok, fg)
+                    break
+                except VkApiError as e:
+                    if _denied15(e):
+                        raise
+                    print(f"VK: wall.post [{label}] — {str(e)[:120]}")
+                    last_err = e
+                except requests.RequestException as e:
+                    print(f"VK: wall.post [{label}] — сеть: {str(e)[:80]}")
+                    last_err = e
+            if pid:
+                break
         except Exception as e:
             if _denied15(e):
                 raise RuntimeError(
-                    "VK: у ключа доступа сообщества нет права на стену (error 15). "
-                    "Перевыпустите ключ: Настройки сообщества -> Работа с API -> "
-                    "Ключи доступа -> создать новый с доступом к стене") from None
+                    "VK: ни один токен не имеет права на пост (error 15). "
+                    "Выдайте ключу сообщества право на стену и/или "
+                    "пользовательскому токену — право wall в группе") from None
             last_err = e
             print(f"VK: wall.post попытка {attempt + 1}/3 — {str(e)[:120]}")
-    else:
-        if last_err and _denied15(last_err):
-            raise RuntimeError(
-                "VK: у ключа доступа сообщества нет права на стену (error 15). "
-                "Перевыпустите ключ: Настройки сообщества -> Работа с API -> "
-                "Ключи доступа -> создать новый с доступом к стене")
+    if pid is None:
         raise RuntimeError(f"VK: wall.post не удался после 3 попыток ({str(last_err)[:150]})")
 
     time.sleep(3)
@@ -331,7 +360,7 @@ def publish_vk(path, title, desc):
         return
     if _wait_processed(video_id, max_polls=12, interval=5):
         try:
-            _try_post()
+            _post_once(wall_token if wall_token != COMMUNITY_TOKEN else COMMUNITY_TOKEN, 1)
         except Exception as e:
             print(f"VK: перепост не удался ({str(e)[:120]}) — видео в разделе Видео")
     else:
