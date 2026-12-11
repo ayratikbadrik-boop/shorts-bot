@@ -18,7 +18,7 @@ concurrency:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -109,7 +109,8 @@ jobs:
           IMAGE_CACHE_DIR: ${{ vars.IMAGE_CACHE_DIR || '.cache/images' }}
           ANSWER_TEASE: ${{ vars.ANSWER_TEASE || 'on' }}
           HOLIDAY_WINDOW: ${{ vars.HOLIDAY_WINDOW || '21' }}
-          KEEP_VIDEO: '0'
+          PIPELINE_BUDGET_SEC: ${{ vars.PIPELINE_BUDGET_SEC || '1800' }}
+          KEEP_VIDEO: '1'
           KEEP_TMP: '0'
         run: python generate_short.py
 
@@ -171,6 +172,7 @@ jobs:
             exit 0
           fi
           git commit -m "topic log"
+          git fetch --quiet origin main || true
           git pull --rebase --autostash origin main || true
           git push origin HEAD:main || echo "push не удался — не блокируем job"
 
