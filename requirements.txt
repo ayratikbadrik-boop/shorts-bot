@@ -15,6 +15,16 @@ requests==2.32.5
 numpy==1.26.4
 # Pillow строго <10: moviepy 1.0.3 использует Image.ANTIALIAS, удалён в Pillow 10.0.0.
 # 9.5.0 — последняя из ветки 9.x, выше не поднять без рефакторинга gs_thumbnail.py.
+#
+# ПУТЬ ОБНОВЛЕНИЯ до 10.3.0 (закрывает CVE-2024-28219):
+#   1) в gs_config.py ДО импорта moviepy добавить monkey-patch:
+#        import PIL.Image
+#        if not hasattr(PIL.Image, "ANTIALIAS"):
+#            PIL.Image.ANTIALIAS = PIL.Image.LANCZOS
+#   2) поднять pillow до >=10.3.0;
+#   3) прогнать пайплайн на одной теме, проверить, что обложки и субтитры
+#      рендерятся без ошибок.
+# Без monkey-patch moviepy 1.0.3 упадёт с AttributeError на resize.
 pillow==9.5.0
 moviepy==1.0.3
 imageio==2.31.6
