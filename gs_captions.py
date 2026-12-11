@@ -8,9 +8,10 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 from moviepy.editor import ImageClip, VideoClip
 from gs_config import (CAPTION_ACTIVE, CAPTION_BG, CAPTION_IDLE, CAPTION_KEY, CAPTION_POP,
-                       CAPTION_SIZE, CAPTION_WORDS, CAPTION_Y, CTA_DUR, CTA_SIZE, CTA_Y,
-                       HOOK_DUR, HOOK_SIZE, HOOK_Y, LOGO_PATH, TEASE_EN_LABEL, TEASE_RU_LABEL,
-                       TEASE_Y, THUMB_FONT, VIEW_H, VIEW_W, WATERMARK_OPACITY, WATERMARK_SIZE, XF,
+                       CAPTION_SIZE, CAPTION_WORDS, CAPTION_Y, CAPTION_MAX_W, CTA_DUR,
+                       CTA_MAX_W, CTA_SIZE, CTA_Y, HOOK_DUR, HOOK_SIZE, HOOK_Y, LOGO_PATH,
+                       TEASE_EN_LABEL, TEASE_RU_LABEL, TEASE_SIZE, TEASE_MAX_W, TEASE_Y,
+                       THUMB_FONT, VIEW_H, VIEW_W, WATERMARK_OPACITY, WATERMARK_SIZE, XF,
                        RENDER_FPS)
 from gs_utils import _scene_hook
 
@@ -112,7 +113,9 @@ def chunk_text(text, max_words=CAPTION_WORDS):
     return chunks or [text or ""]
 
 
-def wrap_words(words, font, max_w=620):
+def wrap_words(words, font, max_w=None):
+    if max_w is None:
+        max_w = CAPTION_MAX_W
     lines, cur = [], []
     for w in words:
         test = " ".join(cur + [w]).upper()
@@ -170,7 +173,9 @@ def caption_frame(words, active_idx, font):
 
 
 def _badge_image(text, tmp, tag, size, fg, bg, stroke=(0, 0, 0, 0),
-                 max_w=620, pad_x=28, pad_y=15):
+                 max_w=None, pad_x=28, pad_y=15):
+    if max_w is None:
+        max_w = CAPTION_MAX_W
     font = load_font(size)
     lines = wrap_words(text.split(), font, max_w=max_w - pad_x * 2)
     lh = int(size * 1.22)
@@ -199,7 +204,7 @@ def _hook_overlay(text, dur, tmp, tag="hook", hook_text=None):
         return None
     try:
         path = _badge_image(text, tmp, tag, HOOK_SIZE, (255, 255, 255, 255),
-                            (8, 8, 14, 165), (0, 0, 0, 210))
+                            (8, 8, 14, 165), (0, 0, 0, 210), max_w=CAPTION_MAX_W)
         show = min(HOOK_DUR, dur)
         base = ImageClip(path, transparent=True).set_duration(show)
 
@@ -223,7 +228,7 @@ def _cta_overlay(lang, dur, tmp):
     try:
         path = _badge_image(label, tmp, f"cta_{lang}", CTA_SIZE, (10, 10, 15, 255),
                             (255, 210, 0, 238), (0, 0, 0, 0),
-                            max_w=520, pad_x=34, pad_y=16)
+                            max_w=CTA_MAX_W, pad_x=34, pad_y=16)
         show = min(CTA_DUR, dur)
         return (ImageClip(path, transparent=True)
                 .set_start(max(0.0, dur - show)).set_duration(show)
@@ -238,9 +243,9 @@ def _tease_overlay(start, gap, tmp, lang, tag="tease"):
         return None
     label = TEASE_EN_LABEL if lang == "en" else TEASE_RU_LABEL
     try:
-        path = _badge_image(label, tmp, tag, 40, (255, 244, 214, 255),
+        path = _badge_image(label, tmp, tag, TEASE_SIZE, (255, 244, 214, 255),
                             (232, 119, 34, 235), (0, 0, 0, 170),
-                            max_w=560, pad_x=26, pad_y=13)
+                            max_w=TEASE_MAX_W, pad_x=26, pad_y=13)
         vis = min(gap + 0.8, 2.2)
         base = (ImageClip(path, transparent=True)
                 .set_duration(vis)
