@@ -22,8 +22,11 @@ def slow_wav(path):
         print(f"Замедление речи не удалось ({str(e)[:60]})")
 
 
-# P1-5: пин репозитория Silero через env (обновлять осознанно)
 _SILERO_REPO = _clean_env("SILERO_REPO") or "snakers4/silero-models"
+
+# Явный маркер «репозиторий/модель не найдены» — повторять бессмысленно.
+_SILERO_FATAL_MARKERS = ("Repository Not Found", "404", "Cannot find",
+                          "not a valid", "Repo id must be")
 
 
 def get_silero(lang):
@@ -39,13 +42,17 @@ def get_silero(lang):
                 last_err = None
                 break
             except Exception as e:
-                last_err = f"{type(e).__name__}: {e}"
+                msg = f"{type(e).__name__}: {e}"
+                last_err = msg
+                if any(m in msg for m in _SILERO_FATAL_MARKERS):
+                    raise RuntimeError(
+                        f"Silero {lang}: {_SILERO_REPO} недоступен или неверен. "
+                        f"Проверьте vars.SILERO_REPO. Причина: {msg}") from None
                 if attempt < 3:
                     time.sleep(5)
         if last_err is not None:
             raise RuntimeError(
                 f"Silero {lang} не загрузилась после 3 попыток. Причина: {last_err}") from None
-        # P1-6: ниже torch.cat с torch.zeros(...) — держим один device
         try:
             model.to(torch.device("cpu"))
         except Exception:
@@ -58,13 +65,21 @@ def get_silero(lang):
 _silero_models = {}
 
 
+def _wav_duration(path):
+    try:
+        with wave.open(path, "rb") as w:
+            rate = w.getframerate()
+            return w.getnframes() / float(rate) if rate else 0.0
+    except Exception:
+        return 0.0
+
+
 def tts(text, path, timing_path=None, lang="ru"):
     import torch
     model = get_silero(lang)
     lines = [line for _, line in dialogue_lines(text)] or [text]
     voices = ([SILERO_SPEAKER, SILERO_SPEAKER2] if lang == "ru"
               else [SILERO_SPEAKER_EN, SILERO_SPEAKER2_EN])
-    # P1-6: реальный sample_rate модели (а не хардкод 24000)
     sample_rate = int(getattr(model, "sample_rate", 24000))
     audio = None
     raw = []
@@ -80,7 +95,6 @@ def tts(text, path, timing_path=None, lang="ru"):
         if audio is None:
             audio = part
         elif idx == 1 and ANSWER_TEASE and len(lines) >= 2:
-            # пауза-тизер: дополнительная тишина перед репликой с фактом
             tease_after = 1
             audio = torch.cat([audio, pause, tease_pause, part])
         else:
@@ -94,10 +108,15 @@ def tts(text, path, timing_path=None, lang="ru"):
     slow_wav(path)
     if timing_path:
         try:
+            # real_dur — фактическая длина аудио после slow_wav. downstream
+            # (gs_captions.load_segments) может использовать её вместо
+            # суммы raw, чтобы компенсировать atempo и последующий trim.
+            real_dur = _wav_duration(path)
             with open(timing_path, "w", encoding="utf-8") as f:
                 json.dump({"raw": raw, "pause": DIALOGUE_PAUSE, "lines": lines,
                            "tease_after": tease_after,
-                           "tease_dur": TEASE_PAUSE if tease_after else 0.0}, f, ensure_ascii=False)
+                           "tease_dur": TEASE_PAUSE if tease_after else 0.0,
+                           "real_dur": real_dur}, f, ensure_ascii=False)
         except Exception as e:
             print(f"Тайминги субтитров не сохранились ({e})")
     return raw
