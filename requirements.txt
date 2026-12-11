@@ -23,7 +23,8 @@ proglog==0.1.10
 # decorator 4.4.2 — moviepy 1.0.3 пинит decorator<5.0, с 5.x pip упадёт
 # на ResolutionImpossible. Это единственная версия, которая работает.
 decorator==4.4.2
-tqdm==4.66.1
+# tqdm 4.66.3 закрывает CVE-2024-34062 (связан с IPython-рендерингом кадров).
+tqdm==4.66.3
 
 # --- YouTube ---
 google-api-python-client==2.108.0
