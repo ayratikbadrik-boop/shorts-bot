@@ -67,12 +67,62 @@ def gpt(system, prompt, max_tokens=1400, temperature=0.7):
         f"Причина: {last_err}")
 
 
-QUALITY_BOOST = "яркий мультяшный стиль, сочные насыщенные цвета, мягкое красивое освещение, детализация, без текста и надписей"
+# Сокращён с ~113 до ~33 символов: "сочные цвета / освещение / детализация"
+# уже приходят из STYLES в style, а "без текста" — ключевая инструкция,
+# которую оставляем. Освободившиеся 80 символов уходят сцене.
+QUALITY_BOOST = "яркий мультяшный стиль, без текста"
+
+
+def _compose_prompt(scene_prompt, master, style):
+    """Собирает промт под PROMPT_LIMIT с приоритетом scene > master > style > quality.
+
+    Сцена — самое важное (что рисуем), получает минимум половину бюджета.
+    Master (внешность героя) — якорь согласованности кадров, сохраняется
+    следующим. Style и quality — хвост, режется первым: style частично
+    дублирует описание сцены от LLM, а quality сокращён заранее.
+    """
+    scene = (scene_prompt or "").strip().rstrip(", ")
+    master = (master or "").strip().rstrip(", ")
+    style = (style or "").strip().rstrip(", ")
+    quality = QUALITY_BOOST.strip().rstrip(", ")
+
+    limit = max(200, PROMPT_LIMIT)
+    sep = 2  # ", " между частями
+
+    # Минимальные слоты под хвост — чтобы сцена не съела всё.
+    min_master = 50 if master else 0
+    min_style = 30 if style else 0
+    min_quality = 25 if quality else 0
+    reserve_tail = min_master + min_style + min_quality + 3 * sep
+
+    parts = []
+    used = 0
+
+    def push(chunk, reserve=0, floor=0):
+        nonlocal used
+        if not chunk:
+            return
+        s = sep if parts else 0
+        room = limit - used - s - reserve
+        if room < floor:
+            return
+        piece = chunk if len(chunk) <= room else chunk[:room].rstrip(", ")
+        if piece:
+            parts.append(piece)
+            used += s + len(piece)
+
+    scene_cap = max(160, limit - reserve_tail)
+    push(scene[:scene_cap].rstrip(", ") if scene else "")
+    push(master, reserve=min_style + min_quality, floor=20)
+    push(style, reserve=min_quality, floor=20)
+    push(quality, floor=15)
+
+    return ", ".join(parts)[:limit].rstrip(", ")
 
 
 def flux(prompt, master="", style=""):
-    room = max(100, PROMPT_LIMIT - len(master) - len(style) - len(QUALITY_BOOST) - 6)
-    full = f"{prompt[:room]}, {master}, {style}, {QUALITY_BOOST}"[:PROMPT_LIMIT].rstrip(", ")
+    limit = max(200, PROMPT_LIMIT)
+    full = _compose_prompt(prompt, master, style)
     last_err = "нет ответа"
     t_all = time.time()
     for attempt in range(3):
@@ -100,7 +150,7 @@ def flux(prompt, master="", style=""):
                         else:
                             print(f"  генерация кадра: OK за "
                                   f"{time.time() - t_att:.2f} c "
-                                  f"(суммарно {time.time() - t_all:.2f} c)")
+                                  f"(промт {len(full)}/{limit} симв.)")
                             return data
                     except Exception:
                         last_err = "HTTP 200, но это не изображение"
@@ -122,9 +172,16 @@ def flux(prompt, master="", style=""):
 
 
 def _flux_safe(prompt, master="", style="", label=""):
-    attempts = [(prompt, master),
-                (f"яркая мультяшная иллюстрация, сцена на тему: {prompt[:150]}", ""),
-                ("яркая красочная мультяшная иллюстрация для детского видео, пейзаж", "")]
+    """Три стратегии на один кадр. Master (внешность героя) сохраняем
+    во ВСЕХ — иначе при fallback кадры перестают быть про одного персонажа,
+    и картинка «уезжает» в случайную тему. Раньше 2-я и 3-я попытки шли
+    с master="" — это была вторая причина «разных тем» в видео."""
+    scene = (prompt or "").strip()
+    attempts = [
+        (scene, master),                                          # полный
+        (scene[:120], master),                                    # сцена короче
+        ("яркая мультяшная сцена для детского видео", master),    # generic + master
+    ]
     for idx, (p, m) in enumerate(attempts, 1):
         try:
             return flux(p, m, style)
