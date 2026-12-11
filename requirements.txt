@@ -1,11 +1,20 @@
+# Ежемесячный аудит: pip-audit -r requirements.txt
+# Известные осознанные риски (см. комментарии ниже):
+#   pillow==9.5.0     — CVE-2024-28219 (нужен крафченный ICC-профиль, у нас картинки от Yandex ART)
+#   torch==2.2.2+cpu  — последняя версия, стабильно работающая с silero_tts
+#   decorator==4.4.2  — moviepy 1.0.3 требует <5, иначе ResolutionImpossible
+
 # PyTorch CPU — специфичная сборка +cpu есть только на PyTorch-индексе.
 # --extra-index-url ищет torch там, остальные пакеты — на PyPI. В логах
-# будет предупреждение "dependency confusion" для torch==...+cpu — норма.
+# будет предупреждение "dependency confusion" для torch==...+cpu — норма
+# (PEP 440: локальные версии +cpu считаются «новее» опубликованных на PyPI).
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 # --- Runtime ядра ---
-requests==2.31.0
+requests==2.32.5
 numpy==1.26.4
+# Pillow строго <10: moviepy 1.0.3 использует Image.ANTIALIAS, удалён в Pillow 10.0.0.
+# 9.5.0 — последняя из ветки 9.x, выше не поднять без рефакторинга gs_thumbnail.py.
 pillow==9.5.0
 moviepy==1.0.3
 imageio==2.31.6
