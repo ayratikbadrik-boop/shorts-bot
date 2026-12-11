@@ -113,6 +113,40 @@ jobs:
           KEEP_TMP: '0'
         run: python generate_short.py
 
+      - name: Rotate VK refresh token
+        if: always()
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ ! -s vk_new_refresh.txt ]; then
+            echo "Ротации не было — пропуск"
+            exit 0
+          fi
+          python -m pip install --quiet pynacl
+          python - <<'PY'
+          import base64, json, os, urllib.request
+          from nacl import encoding, public
+          token = open("vk_new_refresh.txt").read().strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pat = os.environ["GH_PAT"]
+          def api(path, method="GET", body=None):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/actions/secrets/{path}",
+                  data=json.dumps(body).encode() if body else None,
+                  method=method,
+                  headers={"Authorization": f"Bearer {pat}",
+                           "Accept": "application/vnd.github+json"})
+              return urllib.request.urlopen(req).read()
+          key = json.loads(api("public-key"))
+          pk = public.PublicKey(key["key"].encode(), encoding.Base64Encoder())
+          enc = public.SealedBox(pk).encrypt(token.encode())
+          api("VK_USER_REFRESH", method="PUT",
+              body={"encrypted_value": base64.b64encode(enc).decode(),
+                    "key_id": key["key_id"]})
+          print("Секрет VK_USER_REFRESH обновлён автоматически")
+          PY
+          rm -f vk_new_refresh.txt
+
       - name: Save generated images
         if: always()
         continue-on-error: true
