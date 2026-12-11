@@ -5,8 +5,11 @@ import json, mimetypes, os, time
 import requests
 from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MADE_FOR_KIDS
 
-# Способ публикации в VK: "wall" — пост на стене (по умолчанию),
-# "clip" — публикация через Клипы, мимо wall.post.
+# Способ публикации в VK:
+# "wall"   — пост на стене (по умолчанию);
+# "clip"   — Клипы; если VK откажет — автоматический переход в полуручной режим;
+# "manual" — сразу полуручной режим: бот грузит видео и присылает в Telegram
+#            ссылку и текст, пост публикует человек.
 VK_MODE = (os.environ.get("VK_MODE") or "wall").strip().lower()
 
 
@@ -91,7 +94,9 @@ def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
 
 
 def vk_api(method, token, **p):
-    p.update({"access_token": token, "v": V})
+    p.update({"access_token": token})
+    if not p.get("v"):
+        p["v"] = V or "5.199"
     r = requests.post(f"https://api.vk.com/method/{method}", data=p, timeout=60)
     r.raise_for_status()
     try:
@@ -160,9 +165,26 @@ def vk_refresh_user_token():
     return new_access
 
 
+def _tg_message(text):
+    """Короткое сообщение в Telegram (для уведомлений). Не мешает основному
+    потоку: ошибка отправки не роняет публикацию."""
+    if not (TG and TG_CHAT):
+        print(f"TG: Telegram не настроен — сообщение не отправлено:\n{text[:500]}")
+        return
+    try:
+        requests.post(f"https://api.telegram.org/bot{TG}/sendMessage",
+                      data={"chat_id": TG_CHAT, "text": text[:3900]},
+                      timeout=30).raise_for_status()
+        print("TG: уведомление отправлено")
+    except Exception as e:
+        print(f"TG: уведомление не отправлено ({str(e)[:100]})")
+
+
 def publish_vk(path, title, desc):
     if VK_MODE == "clip":
         return publish_vk_clip(path, title, desc)
+    if VK_MODE == "manual":
+        return publish_vk_manual(path, title, desc)
     if not COMMUNITY_TOKEN:
         raise RuntimeError("VK: не задан VK_COMMUNITY_TOKEN")
     if not GROUP:
@@ -412,15 +434,90 @@ def publish_vk(path, title, desc):
         print("VK: обработка не завершилась — видео останется в разделе Видео")
 
 
+def publish_vk_manual(path, title, desc):
+    """Полуручной режим: бот грузит видео в раздел Видео группы (это
+    работает даже с VK ID-токеном), а пост на стене публикует человек —
+    ссылку на видео и готовый текст бот присылает в Telegram."""
+    if not GROUP:
+        raise RuntimeError("VK manual: не задан VK_GROUP_ID")
+    if not (COMMUNITY_TOKEN or USER_TOKEN):
+        raise RuntimeError("VK manual: не задан ни один токен")
+    user_token = vk_refresh_user_token() or USER_TOKEN
+    upload_started = False
+
+    p = dict(group_id=GROUP, name=title[:120], description=desc[:9000],
+             privacy_view="0", privacy_comment="0")
+    save = None
+    last = None
+    for tok, label in ((user_token, "пользовательский токен"),
+                       (COMMUNITY_TOKEN, "ключ сообщества")):
+        if not tok:
+            continue
+        try:
+            save = vk_api("video.save", tok, **p)
+            if save.get("upload_url"):
+                print(f"VK manual: video.save принят ({label}), "
+                      f"owner_id={save.get('owner_id')}, video_id={save.get('video_id')}")
+                break
+        except VkApiError as e:
+            print(f"VK manual: video.save [{label}] — error {e.code}: {e.msg[:100]}")
+            last = e
+            save = None
+    if not save or not save.get("upload_url"):
+        raise last or RuntimeError("VK manual: video.save не удался")
+    vid = save.get("video_id")
+
+    try:
+        upload_started = True
+        with open(path, "rb") as f:
+            r = requests.post(save["upload_url"], files={"video_file": f}, timeout=900)
+        r.raise_for_status()
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        vid = ((j.get("video_id") if isinstance(j, dict) else None) or vid)
+        if not vid:
+            raise VkAmbiguous(f"VK manual: загрузка прошла, но video_id не найден: {str(j)[:200]}")
+        print(f"VK manual: видео загружено (video_id={vid})")
+    except VkAmbiguous:
+        raise
+    except requests.RequestException:
+        if upload_started:
+            raise VkAmbiguous("VK manual: сеть во время загрузки — статус неизвестен") from None
+        raise
+
+    link = f"https://vk.com/video-{GROUP}_{vid}"
+    _tg_message(
+        "🎬 Видео готово к публикации в VK\n"
+        f"{link}\n\n"
+        "Как опубликовать:\n"
+        "1. Откройте группу → «Написать запись»\n"
+        "2. Скрепка → «Видео» → выберите это видео\n"
+        "3. Скопируйте текст ниже в поле записи:\n\n"
+        f"{title[:100]}\n\n{desc[:2800]}")
+    print("VK manual: ссылка и текст отправлены в Telegram")
+
+
 def publish_vk_clip(path, title, desc):
     if not GROUP:
         raise RuntimeError("VK clip: не задан VK_GROUP_ID")
     user_token = vk_refresh_user_token() or USER_TOKEN
     if not user_token:
-        raise RuntimeError("VK clip: не задан VK_USER_TOKEN")
+        raise PublishSkipped("VK clip: не задан VK_USER_TOKEN")
     upload_started = False
 
-    s = vk_api("shortVideo.create", user_token, owner_id=f"-{GROUP}")
+    try:
+        # file_size — обязательный параметр метода (размер файла в байтах);
+        # v=5.199 — минимальная версия, на которой метод отвечает.
+        s = vk_api("shortVideo.create", user_token, owner_id=f"-{GROUP}",
+                   file_size=int(os.path.getsize(path)), v="5.199")
+    except VkApiError as e:
+        # Метод недоступен этому токену/приложению (error 3, 1051 и т. п.)
+        # — переходим в полуручной режим: загрузка видео + уведомление в TG.
+        print(f"VK clip: shortVideo.create недоступен (error {e.code}: {e.msg[:100]}) "
+              "— перехожу в полуручной режим")
+        return publish_vk_manual(path, title, desc)
     if not isinstance(s, dict) or not s.get("upload_url"):
         raise RuntimeError(f"VK clip: shortVideo.create не вернул upload_url: {str(s)[:200]}")
     upload_url = s["upload_url"]
@@ -459,8 +556,9 @@ def publish_vk_clip(path, title, desc):
         raise last
 
     _retry(lambda: vk_api("shortVideo.edit", user_token, owner_id=f"-{GROUP}",
-                          video_id=video_id, title=title[:120]))
-    _retry(lambda: vk_api("shortVideo.publish", user_token, owner_id=f"-{GROUP}", video_id=video_id))
+                          video_id=video_id, title=title[:120], v="5.199"))
+    _retry(lambda: vk_api("shortVideo.publish", user_token, owner_id=f"-{GROUP}",
+                          video_id=video_id, v="5.199"))
     print("VK clip: клип опубликован в Клипах сообщества")
 
 
