@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import mimetypes, os, time
+import json, mimetypes, os, time
 import requests
 from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MADE_FOR_KIDS
+
+# Способ публикации в VK: "wall" — пост на стене (по умолчанию),
+# "clip" — публикация через Клипы, мимо wall.post.
+VK_MODE = (os.environ.get("VK_MODE") or "wall").strip().lower()
 
 
 class VkApiError(RuntimeError):
@@ -23,7 +27,7 @@ class PublishSkipped(RuntimeError):
 
 
 # Кэш на один запуск процесса: refresh-токен VK ID одноразовый, и два
-# refresh подряд (RU-публикация и EN-публикация) убивают сессию целиком.
+# refresh подряд (RU и EN публикации) убивают сессию целиком.
 _access_cache = {"token": None}
 _refresh_cache = {"token": None}
 
@@ -157,6 +161,8 @@ def vk_refresh_user_token():
 
 
 def publish_vk(path, title, desc):
+    if VK_MODE == "clip":
+        return publish_vk_clip(path, title, desc)
     if not COMMUNITY_TOKEN:
         raise RuntimeError("VK: не задан VK_COMMUNITY_TOKEN")
     if not GROUP:
@@ -194,8 +200,7 @@ def publish_vk(path, title, desc):
     def _save(wallpost):
         """video.save: ключ сообщества права video не имеет в принципе,
         поэтому загружаем пользовательским токеном в секцию видео группы.
-        privacy_view=0 — видео открыто для всех: VK не прикрепляет к постам
-        видео в закрытом доступе (внешне это выглядит как error 10)."""
+        privacy_view=0 — видео открыто для всех."""
         p = dict(group_id=GROUP, name=title[:120], description=desc[:9000],
                  privacy_view="0", privacy_comment="0")
         if wallpost:
@@ -237,7 +242,7 @@ def publish_vk(path, title, desc):
         print(f"VK: видео загружено (video_id={video_id})")
         return video_id
 
-    def _wait_processed(vid, max_polls=24, interval=10):
+    def _wait_processed(vid, max_polls=24, interval=10, verbose=False):
         """Ждёт окончания обработки видео. Свежезагруженное видео не готово
         к публикации: wall.post по такому вложению падает error 10
         'Internal server error'. До 24 * 10 = 240 секунд."""
@@ -248,6 +253,14 @@ def publish_vk(path, title, desc):
                 items = (v or {}).get("items") or []
                 if items:
                     item = items[0]
+                    # Полная карточка видео на первом опросе: privacy, status,
+                    # can_* — по ней видно, в каком состоянии VK считает ролик.
+                    if poll == 0:
+                        try:
+                            dump = json.dumps(item, ensure_ascii=False, default=str)
+                            print(f"VK: видео (полная карточка): {dump[:900]}")
+                        except Exception:
+                            pass
                     print(f"VK: видео на проверке #{poll + 1}/{max_polls}: "
                           f"processing={item.get('processing')} "
                           f"title={str(item.get('title') or '')[:60]}")
@@ -334,7 +347,7 @@ def publish_vk(path, title, desc):
             if isinstance(last_err, VkApiError) and str(last_err.code) == "10":
                 # видео могло «дозревать» — перепроверяем обработку и ждём
                 time.sleep(30)
-                _wait_processed(video_id, max_polls=6, interval=10)
+                _wait_processed(video_id, max_polls=6, interval=10, verbose=True)
             else:
                 time.sleep(3)
         try:
@@ -364,7 +377,7 @@ def publish_vk(path, title, desc):
     if pid is None:
         # Одноразовая диагностика: пост БЕЗ вложения изолирует виновника.
         # Включается переменной репозитория VK_DEBUG_NO_ATTACH=1 (Variables).
-        if (os.environ.get("VK_DEBUG_NO_ATTACH") or "").strip() in ("1", "true", "yes"):
+        if (os.environ.get("VK_DEBUG_NO_ATTACH") or "").strip().lower() in ("1", "true", "yes"):
             print("VK: VK_DEBUG_NO_ATTACH включён — пробую пост без вложения")
             try:
                 pid = _post_once(COMMUNITY_TOKEN, 1, attach=None)
