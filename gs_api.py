@@ -6,21 +6,17 @@ import requests
 from PIL import Image
 from gs_config import ART_URL, FOLDER, GPT_URL, HEADERS, PROMPT_LIMIT
 
-# Раньше 300 с при timeout=180 не давало третьей попытке шанса
-# (3×180 = 540 > 300). 600 с оставляет запас на 3 полные попытки
-# и retry-паузы.
-HARD_DEADLINE_SEC = 600
+# 3 попытки × timeout 120 с + 2 паузы по ≤30 с = 420 с — ровно дедлайн.
+# При превышении — ошибка с понятной причиной, а не «job killed».
+HARD_DEADLINE_SEC = 420
 
 
 def _check_credentials():
-    """Ранняя валидация: 401 от API с непонятным «Api-Key » — плохой UX."""
     if not FOLDER:
-        raise RuntimeError(
-            "YANDEX_FOLDER_ID не задан — запросы к Yandex Cloud API не имеют смысла")
+        raise RuntimeError("YANDEX_FOLDER_ID не задан — запросы к Yandex Cloud API не имеют смысла")
     auth = HEADERS.get("Authorization", "")
     if auth == "Api-Key " or len(auth) <= len("Api-Key ") + 4:
-        raise RuntimeError(
-            "YANDEX_API_KEY не задан или слишком короткий — проверь секреты")
+        raise RuntimeError("YANDEX_API_KEY не задан или слишком короткий — проверь секреты")
 
 
 def _retry_after_seconds(r, default=3, cap=30):
@@ -48,7 +44,7 @@ def gpt(system, prompt, max_tokens=1400, temperature=0.7):
         t_att = time.time()
         r = None
         try:
-            r = requests.post(GPT_URL, headers=HEADERS, json=payload, timeout=180)
+            r = requests.post(GPT_URL, headers=HEADERS, json=payload, timeout=120)
             if r.status_code == 200:
                 content, finish = None, None
                 try:
@@ -82,29 +78,19 @@ def gpt(system, prompt, max_tokens=1400, temperature=0.7):
         f"Причина: {last_err}")
 
 
-# Сокращён с ~113 до ~33 символов: "сочные цвета / освещение / детализация"
-# уже приходят из STYLES в style, а "без текста" — ключевая инструкция,
-# которую оставляем. Освободившиеся 80 символов уходят сцене.
 QUALITY_BOOST = "яркий мультяшный стиль, без текста"
 
 
 def _compose_prompt(scene_prompt, master, style):
-    """Собирает промт под PROMPT_LIMIT с приоритетом scene > master > style > quality.
-
-    Сцена — самое важное (что рисуем), получает минимум половину бюджета.
-    Master (внешность героя) — якорь согласованности кадров, сохраняется
-    следующим. Style и quality — хвост, режется первым: style частично
-    дублирует описание сцены от LLM, а quality сокращён заранее.
-    """
+    """Собирает промт под PROMPT_LIMIT с приоритетом scene > master > style > quality."""
     scene = (scene_prompt or "").strip().rstrip(", ")
     master = (master or "").strip().rstrip(", ")
     style = (style or "").strip().rstrip(", ")
     quality = QUALITY_BOOST.strip().rstrip(", ")
 
     limit = max(200, PROMPT_LIMIT)
-    sep = 2  # ", " между частями
+    sep = 2
 
-    # Минимальные слоты под хвост — чтобы сцена не съела всё.
     min_master = 50 if master else 0
     min_style = 30 if style else 0
     min_quality = 25 if quality else 0
@@ -150,7 +136,7 @@ def flux(prompt, master="", style=""):
         r = None
         try:
             r = requests.post(ART_URL, headers=HEADERS, json={
-                "model": f"art://{FOLDER}/aliceai-image-art-3.0", "prompt": full}, timeout=180)
+                "model": f"art://{FOLDER}/aliceai-image-art-3.0", "prompt": full}, timeout=120)
             if r.status_code == 200:
                 data = None
                 try:
@@ -188,15 +174,12 @@ def flux(prompt, master="", style=""):
 
 
 def _flux_safe(prompt, master="", style="", label=""):
-    """Три стратегии на один кадр. Master (внешность героя) сохраняем
-    во ВСЕХ — иначе при fallback кадры перестают быть про одного персонажа,
-    и картинка «уезжает» в случайную тему. Раньше 2-я и 3-я попытки шли
-    с master="" — это была вторая причина «разных тем» в видео."""
+    """Три стратегии на один кадр. Master сохраняем во ВСЕХ попытках."""
     scene = (prompt or "").strip()
     attempts = [
-        (scene, master),                                          # полный
-        (scene[:120], master),                                    # сцена короче
-        ("яркая мультяшная сцена для детского видео", master),    # generic + master
+        (scene, master),
+        (scene[:120], master),
+        ("яркая мультяшная сцена для детского видео", master),
     ]
     for idx, (p, m) in enumerate(attempts, 1):
         try:
