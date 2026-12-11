@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import logging, os, shutil, sys, tempfile
+import logging, os, shutil, sys, tempfile, time
 from gs_clips import animate_first_scene, build_anim_clip, make_clip
 from gs_config import (CHANNELS, CHANNELS_EN, COMMUNITY_TOKEN, DONATE, EN_YOUTUBE,
                        FOLDER, KEEP_TMP, KEEP_VIDEO, PARTNERS, TG, TG_CHAT, THUMB_ON,
@@ -77,13 +77,31 @@ def main():
     anim_path = None
     clips = []
     clips_en = []
+
+    try:
+        PIPELINE_BUDGET_SEC = max(120, int(os.getenv("PIPELINE_BUDGET_SEC") or "1800"))
+    except (TypeError, ValueError):
+        PIPELINE_BUDGET_SEC = 1800
+    t_pipeline = time.time()
+
     try:
         for i, s in enumerate(scenes):
+            if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
+                log.warning(
+                    "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
+                    PIPELINE_BUDGET_SEC, i, len(scenes) - 1)
+                print(f"Пайплайн: бюджет {PIPELINE_BUDGET_SEC} с исчерпан — "
+                      f"сцены {i + 1}/{len(scenes)} не генерим")
+                break
             reuse = None
             if i == len(scenes) - 1 and i > 0 and _is_cta(s):
                 reuse = os.path.join(tmp_ru, f"img{i - 1}.png")
             clips.append(make_clip(s, i, tmp_ru, style, master, reuse_image=reuse,
                                    is_last=(i == len(scenes) - 1)))
+        if not clips:
+            log.error("пайплайн: бюджет исчерпан до первой сцены — рендерить нечего")
+            print("КРИТИЧНО: бюджет пайплайна исчерпан до первой сцены")
+            return 1
         try:
             anim_path = animate_first_scene(
                 os.path.join(tmp_ru, "img0.png"),
@@ -125,26 +143,30 @@ def main():
             try:
                 scenes_en = make_scenes_en(scenes)
                 if scenes_en:
-                    tmp_en = tempfile.mkdtemp()
-                    clips_en = [make_clip(s, i, tmp_en, style, master,
-                                          reuse_image=os.path.join(tmp_ru, f"img{i}.png"),
-                                          lang="en", is_last=(i == len(scenes_en) - 1))
-                                for i, s in enumerate(scenes_en)]
-                    if anim_path and clips_en:
-                        old_en = clips_en[0]
-                        clips_en[0] = build_anim_clip(anim_path, scenes_en[0]["text"],
-                                                       tmp_en, old_en)
-                        try: old_en.close()
-                        except Exception: pass
-                    assemble_and_render(clips_en, tmp_en, "short_en.mp4")
-                    video_yt, lang_yt = "short_en.mp4", "en"
-                    title_yt = make_title_en(topic)
-                    tags_en = make_hashtags(topic, "en")
-                    desc_yt = (f"{title_yt}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}")
-                    if DONATE: desc_yt += f"\n\nSupport: {DONATE}"
-                    if PARTNERS: desc_yt += f"\n\n{PARTNERS}"
-                    desc_yt += "\n\n" + tags_en
-                    print("Английская версия готова: short_en.mp4")
+                    if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
+                        log.warning("пайплайн: бюджет исчерпан — EN-версию пропускаем")
+                        print("EN-версия: пропущена (бюджет пайплайна исчерпан)")
+                    else:
+                        tmp_en = tempfile.mkdtemp()
+                        clips_en = [make_clip(s, i, tmp_en, style, master,
+                                              reuse_image=os.path.join(tmp_ru, f"img{i}.png"),
+                                              lang="en", is_last=(i == len(scenes_en) - 1))
+                                    for i, s in enumerate(scenes_en)]
+                        if anim_path and clips_en:
+                            old_en = clips_en[0]
+                            clips_en[0] = build_anim_clip(anim_path, scenes_en[0]["text"],
+                                                           tmp_en, old_en)
+                            try: old_en.close()
+                            except Exception: pass
+                        assemble_and_render(clips_en, tmp_en, "short_en.mp4")
+                        video_yt, lang_yt = "short_en.mp4", "en"
+                        title_yt = make_title_en(topic)
+                        tags_en = make_hashtags(topic, "en")
+                        desc_yt = (f"{title_yt}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}")
+                        if DONATE: desc_yt += f"\n\nSupport: {DONATE}"
+                        if PARTNERS: desc_yt += f"\n\n{PARTNERS}"
+                        desc_yt += "\n\n" + tags_en
+                        print("Английская версия готова: short_en.mp4")
             except Exception as e:
                 log.exception("EN версия не собралась — YouTube пойдёт с русской")
                 print(f"EN версия не собралась ({type(e).__name__}: {str(e)[:120]}) — YouTube пойдёт с русской")
