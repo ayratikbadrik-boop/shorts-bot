@@ -16,6 +16,10 @@ from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
 
 MIN_SCENE_DUR = 0.3
+# Пан-сдвиг задан в долях кадра (а не в пикселях), чтобы одинаково
+# выглядеть на любой разрешающей способности.
+PAN_DX_FRACTION = 35 / 720
+PAN_DY_FRACTION = 50 / 1280
 
 
 def _cover_crop(img, target_w, target_h):
@@ -129,12 +133,6 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         if raw_dur > MAX_SCENE_DUR:
             print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю")
         dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
-        # FIX: subclip возвращает обёртку, которая читает звук через reader
-        # исходного AudioFileClip. close() в moviepy 1.0.3 обнуляет reader
-        # ("Discard the reader so that it will not be closed again"), и на
-        # рендере падает AttributeError: 'NoneType' object has no attribute
-        # 'get_frame'. Поэтому оригинал не закрываем: он нужен обёртке до
-        # конца рендера. Обрезаем только когда это действительно нужно.
         if dur < raw_dur:
             audio = audio.subclip(0, dur)
     except Exception as e:
@@ -160,8 +158,8 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
                 base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * 0.6 + z * 0.4 * (t / d))
             else:
                 base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (0.5 + 0.5 * np.sin(np.pi * t / d)))
-        dx = 35 * (1 if mode in (0, 2) else -1)
-        dy = 50 * (1 if i % 2 == 0 else -1)
+        dx = int(VIEW_W * PAN_DX_FRACTION) * (1 if mode in (0, 2) else -1)
+        dy = int(VIEW_H * PAN_DY_FRACTION) * (1 if i % 2 == 0 else -1)
         base = base.set_position(lambda t, d=dur, x=dx, y=dy:
                                  (int(x * t / d), int(y * (1 - t / d))))
 
