@@ -37,7 +37,7 @@ def normalize_audio(path):
             [ff, "-y", "-i", path,
              "-c:v", "copy",
              "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
-             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+             "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
              "-movflags", "+faststart",
              out],
             capture_output=True, timeout=180)
@@ -223,11 +223,12 @@ def assemble_and_render(clips, tmp, out_path):
                 fps=RENDER_FPS,
                 codec="libx264",
                 audio_codec="aac",
-                audio_bitrate="192k",
+                audio_bitrate="256k",
                 preset=str(RENDER_PRESET),
                 threads=os.cpu_count(),
                 ffmpeg_params=[
                     "-crf",     str(RENDER_CRF),
+                    "-tune",    "animation",
                     "-pix_fmt", "yuv420p",
                     "-profile:v", "high",
                     "-level",   "4.1",
