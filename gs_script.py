@@ -1,0 +1,433 @@
+# -*- coding: utf-8 -*-
+# Часть проекта generate_short (разбивка из одного файла)
+
+import json, random, re
+from gs_api import QUALITY_BOOST, gpt
+from gs_config import PROMPT_LIMIT, STYLES, USED_MEMORY
+from gs_topics import _daypart_msk, _pick_fallback_topic, looks_like_refusal
+from gs_utils import plain_text
+
+
+def make_title(topic):
+    fallback = f"{topic} 🤓"
+    try:
+        raw = gpt("Ты — копирайтер вирусных YouTube Shorts для детей и родителей. Пиши только на русском.",
+            f"""Тема ролика: {topic}. Придумай 3 варианта цепляющего заголовка для YouTube Shorts:
+до 60 символов каждый, с интригой, цифрой или вопросом.
+Без клише вида «вы не поверите», «шок», «секрет».
+По одному заголовку в строке, без нумерации и кавычек.""")
+        titles = [t.strip().strip("«»\"") for t in raw.splitlines() if t.strip()]
+        titles = [t for t in titles if 10 <= len(t) <= 90]
+        if titles:
+            chosen = random.choice(titles[:3])
+            print(f"Заголовок: {chosen}")
+            return chosen
+    except Exception as e:
+        print(f"Заголовок через ИИ не вышел ({str(e)[:80]}) — беру тему")
+    return fallback
+
+
+def make_title_en(topic):
+    fallback = "Amazing Facts You Didn't Know! 🤓"
+    try:
+        raw = gpt("You are a copywriter for viral YouTube Shorts for kids and parents. Answer in English only.",
+            f"""Video topic: {topic}. Come up with 3 catchy English titles for a YouTube Short:
+up to 60 characters each, with intrigue, a number or a question.
+No cliches like "you won't believe", "shocking", "secret".
+One title per line, no numbering or quotes.""")
+        titles = [t.strip().strip("«»\"") for t in raw.splitlines() if t.strip()]
+        titles = [t for t in titles if 10 <= len(t) <= 90]
+        if titles:
+            chosen = random.choice(titles[:3])
+            print(f"Заголовок EN: {chosen}")
+            return chosen
+    except Exception as e:
+        print(f"Английский заголовок не вышел ({str(e)[:80]})")
+    return fallback
+
+
+def make_hashtags(topic, lang="ru"):
+    if lang == "ru":
+        sys_msg = "Ты — SEO-специалист детских познавательных YouTube Shorts, VK и Telegram. Пиши только на русском."
+        prompt = f"""Тема видео: {topic}. Подбери 6 хештегов для YouTube Shorts, VK и Telegram:
+- каждый начинается с #, без пробелов внутри, строчными буквами;
+- первый — тематический хештег из 1-2 слов по теме видео;
+- остальные пять — популярные общеформатные для детского познавательного контента;
+- без повторов по смыслу.
+Ответ — только хештеги через пробел, без пояснений."""
+        fallback = "#факты #длядетей #познавательное #детям #интересное #shorts"
+    else:
+        sys_msg = "You are an SEO specialist for kids' educational YouTube Shorts. Answer in English only."
+        prompt = f"""Video topic: {topic}. Suggest 6 hashtags for YouTube Shorts:
+- each starts with #, no spaces inside, lowercase;
+- the first one is a topical hashtag (1-2 words) based on the video topic;
+- the other five are popular general hashtags for kids' educational content;
+- no meaning duplicates.
+Answer with hashtags separated by spaces only, no explanations."""
+        fallback = "#facts #forkids #kidslearning #shorts #education #learning"
+    try:
+        raw = gpt(sys_msg, prompt)
+        tags = []
+        for t in raw.split():
+            t = t.strip()
+            if t.startswith("#") and 3 <= len(t) <= 25 and re.fullmatch(r"#[A-Za-zА-Яа-яЁё0-9_]+", t):
+                tags.append(t.lower())
+        tags = list(dict.fromkeys(tags))[:6]
+        if len(tags) >= 3:
+            out = " ".join(tags)
+            print(f"Хештеги ({lang}): {out}")
+            return out
+    except Exception as e:
+        print(f"Хештеги через ИИ не вышли ({str(e)[:80]})")
+    print(f"Хештеги ({lang}): {fallback}")
+    return fallback
+
+
+def make_topic(used, wiki=None, holiday=None):
+    used_line = ""
+    if used:
+        used_line = (f"\nЗАПРЕЩЕНО: эти темы уже выходили, не повторяй их и не давай "
+                     f"вариантов с тем же предметом: {', '.join(used[-USED_MEMORY:])}.")
+    wiki_line = ""
+    if wiki:
+        wiki_line = (f"\nОПОРНЫЙ ФАКТ ИЗ ВИКИПЕДИИ — построй тему на его основе, "
+                     f"не выдумывай поверх:\n«{wiki['title']}»: {wiki['extract']}")
+    holiday_line = ""
+    if holiday:
+        holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}, через "
+                        f"{holiday['days_left']} дн.). Тема должна быть про этот праздник или о "
+                        f"праздничных чудесах рядом с ним. Подсказки: {holiday['tips']}.")
+    part, dirs = _daypart_msk()
+    dirs_line = f"\nВРЕМЯ СУТОК (МСК): {part}. Крути тему вокруг одного из направлений: {', '.join(dirs)}."
+    print(f"Время суток (МСК): {part} — направления тем: {', '.join(dirs)}")
+    fmts = [
+        "загадка-вопрос «а что если…»", "парадокс, который ломает здравый смысл",
+        "мировой рекорд или экстремальный факт", "тайна или неразгаданное явление",
+        "сравнение двух неожиданных вещей", "вопрос, который дети часто задают родителям"]
+    last = ""
+    for attempt in range(3):
+        seed = random.randint(1000, 999999)
+        try:
+            raw = gpt("Ты — продюсер вирусных познавательных короткометражек для детей и родителей. Пиши только на русском.",
+                f"""Придумай ОДНУ тему для шортса 40-45 секунд с эффектом «воу, не знал!».
+Формат подачи темы: {random.choice(fmts)}{holiday_line}{wiki_line}{dirs_line}
+Правила: 3-7 слов, без кавычек и точек в конце, конкретика вместо общих слов, подходит для мультяшной визуализации.
+ВАЖНО: тема не должна выглядеть типичной для ИИ — избегай штампов вида «удивительный мир вокруг нас», «интересные факты о…».{used_line}
+Число для случайности: {seed}. Ответь только темой, без пояснений.""")
+        except Exception as e:
+            last = f"ошибка запроса: {str(e)[:80]}"
+            print(f"  Тема: попытка {attempt + 1} не удалась — {last}")
+            continue
+        if not isinstance(raw, str):
+            last = "невалидный ответ"
+            print(f"  Тема: попытка {attempt + 1} — невалидный ответ")
+            continue
+        topic = raw.strip().splitlines()[0].strip(" «»\"") if raw.strip() else ""
+        if not topic:
+            last = "пустой ответ"
+        elif looks_like_refusal(topic):
+            last = "модель отказалась отвечать"
+            print(f"  Тема: попытка {attempt + 1} отклонена — отказ модели")
+        else:
+            return topic
+    print(f"  Тема: перехожу на резервный список ({last})")
+    return _pick_fallback_topic(used)
+
+
+def make_video_prompt(topic, wiki=None, holiday=None):
+    visual = random.choice(STYLES)
+    story_mode = random.choice([
+        "показать всё глазами персонажа, как будто зритель сам там находится",
+        "построить как погоню или спасение, где ответ на вопрос спасает героя",
+        "снять как репортаж с места событий с шутливыми комментаторами",
+        "рассказать через сон или воображаемое путешествие персонажа",
+        "провести смешной эксперимент с неожиданным результатом"])
+    wiki_line = ""
+    if wiki:
+        wiki_line = (f"\nФАКТ-ОСНОВА (сюжет и все упомянутые факты должны согласовываться с ним, "
+                     f"выдумывать поверх нельзя): «{wiki['title']}»: {wiki['extract']}")
+    holiday_line = ""
+    if holiday:
+        holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}). "
+                        f"Сюжет можно приурочить к празднику. Подсказки: {holiday['tips']}.")
+    base_prompt = f"""Тема: {topic}.{wiki_line}{holiday_line}
+Визуальный стиль кадров (закреплён): {visual}
+Приём повествования (используй его): {story_mode}
+Ролик озвучивается как ПОЗНАВАТЕЛЬНЫЙ ДИАЛОГ двух собеседников без имён: один задаёт вопросы и удивляется, второй объясняет по-простому и с юмором. Никакого монолога диктора.
+Напиши ВИДЕОПРОМТ для мультипликационного шортса 40-45 секунд. Формат ответа, строго четыре блока:
+СЮЖЕТ: сюжет из 3-4 предложений по выбранному приёму — что показываем, в каком порядке, чем заканчиваем (финал — ответ на вопрос темы). Без клише вида «и вот тогда он понял», без морализаторства, концовка живая.
+МАСТЕР: единое описание мира для ВСЕХ кадров одним предложением до 150 символов. ОБЯЗАТЕЛЬНО зафиксируй конкретно: вид и окрас героя, цвет глаз, одну приметную деталь одежды или аксессуар, место действия, освещение. Только конкретные цвета. Это описание будет повторяться ДОСЛОВНО.
+СТИЛЬ: подтверди визуальный стиль одним-двумя словами.
+ПЕРСОНАЖ: имя-ярлык героя (2-3 слова), совпадает с внешностью из блока МАСТЕР.
+Без пояснений, только эти четыре строки."""
+    raw = ""
+    for attempt in range(3):
+        try:
+            raw = gpt("Ты — режиссёр коротких познавательных видео для детей. Пиши только на русском. Отвечай кратко.",
+                      base_prompt)
+        except Exception as e:
+            print(f"  Видеопромт: попытка {attempt + 1} не удалась — {str(e)[:80]}")
+            raw = ""
+            continue
+        if looks_like_refusal(raw):
+            print(f"  Видеопромт: попытка {attempt + 1} — отказ модели, переспрашиваю")
+            raw = ""
+            continue
+        if "СЮЖЕТ" in raw.upper():
+            break
+        print(f"  Видеопромт: попытка {attempt + 1} без блока СЮЖЕТ, переспрашиваю")
+        raw = ""
+    story, master, style, char = "", "", "", ""
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.upper().startswith("СЮЖЕТ:"): story = s[6:].strip()
+        elif s.upper().startswith("МАСТЕР:"): master = s[7:].strip()
+        elif s.upper().startswith("СТИЛЬ:"): style = s[6:].strip()
+        elif s.upper().startswith("ПЕРСОНАЖ:"): char = s[9:].strip()
+    if len(master) > 150:
+        master = master[:147].rstrip(", ") + "..."
+    style = f"{visual}, {style}".strip(", ").rstrip(", ")[:130].rstrip(", ") or visual
+    print("Видеопромт:", story[:80], "...")
+    print("Мастер-описание:", master)
+    print(f"Стиль кадров: {style}")
+    print(f"Бюджет промта кадра: сцена до {PROMPT_LIMIT - len(master) - len(style) - len(QUALITY_BOOST) - 6} символов")
+    return (story or f"Познавательный ролик на тему: {topic}",
+            master or "милый рыжий зверёк в синем шарфе, цветочные луга, тёплый утренний свет",
+            style or visual, char or "любопытный зверёк в синем шарфе")
+
+
+def _filler_scenes(topic, char, need, existing):
+    fillers = [
+        f"А это ещё не всё про {topic.lower()}!", "Дальше — интереснее, оставайтесь с нами!",
+        "Тут начинается самое любопытное.", "Держитесь — дальше будет ещё круче.",
+        "И это только начало истории.", f"Что ещё мы узнали про {topic.lower()}?",
+        "Но самое интересное — впереди.", "А теперь внимание, вопрос на засыпку!"]
+    out, seen = [], {plain_text(t).strip().lower() for t in existing}
+    for t in fillers:
+        if len(out) >= need:
+            break
+        if t.strip().lower() not in seen:
+            seen.add(t.strip().lower())
+            out.append({"text": t, "prompt": f"{char} в центре событий на тему «{topic}»"})
+    n = 1
+    guard = 0
+    while len(out) < need:
+        guard += 1
+        if guard > 50:
+            print("_filler_scenes: не смог добрать уникальные филлеры за 50 попыток")
+            break
+        t = f"Продолжаем про {topic.lower()} — часть {n}!"
+        if t.strip().lower() not in seen:
+            seen.add(t.strip().lower())
+            out.append({"text": t, "prompt": f"{char} с любопытным лицом на фоне декорации на тему «{topic}»"})
+        n += 1
+    return out
+
+
+def _cta_scene(char):
+    return {"text": "Подписывайся — дальше ещё интереснее!",
+            "prompt": f"{char} весело машет зрителю лапой и подмигивает, вокруг яркий фон и конфетти"}
+
+
+def _as_question(topic):
+    t = (topic or "").strip()
+    if not t:
+        return "О чём этот ролик?"
+    return t if t.endswith("?") else t.rstrip(".!") + "?"
+
+
+def fallback_scenes(topic, raw, char):
+    lines = []
+    for line in (raw or "").splitlines():
+        s = line.strip().strip(" -•")
+        if len(s) > 25 and "подпис" not in s.lower():
+            lines.append(s)
+    intro = _as_question(topic)
+    scenes = [{"text": f"{intro}\nСейчас расскажу!",
+               "prompt": f"{char} с круглыми от удивления глазами смотрит в камеру, крупный план, вокруг яркая декорация на тему «{topic}»"}]
+    for s in lines[:4]:
+        scenes.append({"text": s, "prompt": f"{char} в центре событий на тему «{topic}»: {s[:80]}"})
+    need = 5 - len(scenes)
+    if need > 0:
+        scenes += _filler_scenes(topic, char, need, [s["text"] for s in scenes])
+    scenes = scenes[:5]
+    scenes.append(_cta_scene(char))
+    scenes[0]["hook"] = intro
+    return scenes
+
+
+def _is_valid_scene(s):
+    return isinstance(s, dict) and isinstance(s.get("text"), str) and s["text"].strip()
+
+
+def _is_cta(s):
+    if not isinstance(s, dict):
+        return False
+    p = plain_text(s.get("text") or "").lower()
+    return "подпис" in p or "подпиш" in p
+
+
+def _parse_scene_array(txt):
+    if isinstance(txt, dict):
+        txt = txt.get("text") or json.dumps(txt, ensure_ascii=False)
+    if not isinstance(txt, str):
+        return None
+    cleaned = txt.replace("```json", "").replace("```", "").strip()
+
+    def _try(s):
+        try:
+            arr = json.loads(s)
+        except Exception:
+            return None
+        if isinstance(arr, dict):
+            arr = arr.get("scenes") or list(arr.values())
+        if not isinstance(arr, list) or not arr:
+            return None
+        out = []
+        for x in arr:
+            if isinstance(x, dict):
+                out.append(x)
+            elif isinstance(x, str):
+                try:
+                    d = json.loads(x)
+                    if isinstance(d, dict):
+                        out.append(d)
+                except Exception:
+                    pass
+        return out or None
+
+    result = _try(cleaned)
+    if result:
+        return result
+    start, end = cleaned.find("["), cleaned.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    return _try(cleaned[start:end + 1])
+
+
+def make_scenes(topic, story, style, char, wiki=None, holiday=None):
+    wiki_line = ""
+    if wiki:
+        wiki_line = (f"\nФАКТ-ОСНОВА: «{wiki['title']}»: {wiki['extract']}\n"
+                     "Каждый факт во вторых репликах должен согласовываться с ним. Ничего не выдумывай сверх него.")
+    holiday_line = ""
+    if holiday:
+        holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}). Факты и сюжет должны "
+                        f"согласовываться с праздником. Подсказки: {holiday['tips']}.")
+    prompt = f"""Тема: {topic}. Сюжет видео: {story}{wiki_line}{holiday_line}
+Главный персонаж: {char}. Стиль кадров: {style}
+Сценарий шортса 40-45 секунд, 6 сцен, познавательный ДИАЛОГ двух собеседников (без имён).
+Верни JSON-массив из 6 объектов:
+"text" — ЦЕЛЬНЫЙ диалог на русском: ровно 2 реплики, разделённые переносом строки. Первая строка — вопрос или удивление (8-14 слов), вторая — ответ с фактом (16-22 слова). Диалог сквозной. Никаких имён. В первой сцене — сильный вопрос-крючок, в последней — призыв подписаться (3-5 слов).
+МИНИМУМ 22 СЛОВА НА СЦЕНУ. Сцена из двух коротких реплик (16-18 слов) — брак.
+УДАРЕНИЯ: после ударной гласной сложных слов ставь +.
+ЖИВАЯ ПУНКТУАЦИЯ: разбивай ответ на короткие фразы по 4-7 слов. Вопрос + ответ за 10-14 секунд.
+"prompt" — ГОТОВЫЙ ПРОМТ ДЛЯ ГЕНЕРАЦИИ КАРТИНКИ на русском 20-25 слов: что происходит в кадре, что делает герой, окружение, освещение, ракурс. Внешность и стиль НЕ описывай.
+РАКУРСЫ: чередуй планы — 1) крупный, 2) общий, 3) макро, 4) средний, 5) реакция крупным, 6) общий.
+Пример: [{{"text": "Почему кит не задыхается?\\nОн дышит через дыхало, — и запасает кислород!", "prompt": "огромный синий кит всплывает к поверхности, фонтан брызг, золотистое утро"}}]
+Только JSON, без пояснений."""
+
+    def ask(strict):
+        sys_msg = "Ты — сценарист детских познавательных видео. Пиши только на русском. Отвечай ТОЛЬКО валидным JSON."
+        if strict:
+            sys_msg += " ПЕРВЫЙ СИМВОЛ — [, ПОСЛЕДНИЙ — ]."
+        return gpt(sys_msg, prompt, max_tokens=2200, temperature=0.4)
+
+    raw = ""
+    for attempt in range(3):
+        try:
+            raw = ask(False)
+        except Exception as e:
+            print(f"  Сценарий: попытка {attempt + 1} не удалась — {str(e)[:80]}")
+            continue
+        if looks_like_refusal(raw):
+            print(f"  Сценарий: попытка {attempt + 1} — отказ модели, переспрашиваю")
+            continue
+        break
+    scenes = _parse_scene_array(raw)
+    if not scenes:
+        print("ИИ не вернул JSON, переспрашиваю жёстче...")
+        try:
+            raw2 = ask(True)
+            if not looks_like_refusal(raw2):
+                raw = raw2
+                scenes = _parse_scene_array(raw)
+        except Exception as e:
+            print(f"  Сценарий: строгий ретрай не удался — {str(e)[:80]}")
+    good = [s for s in (scenes or []) if _is_valid_scene(s)]
+    if not good:
+        print("ИИ снова не вернул JSON, собираю резервный сценарий")
+        scenes = fallback_scenes(topic, raw, char)
+        good = [s for s in scenes if _is_valid_scene(s)]
+    seen, uniq = set(), []
+    for s in good:
+        key = plain_text(s["text"]).strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            uniq.append(s)
+    good = uniq
+    cta = next((s for s in good if _is_cta(s)), None)
+    non_cta = [s for s in good if not _is_cta(s)]
+    if len(non_cta) < 5:
+        non_cta += _filler_scenes(topic, char, 5 - len(non_cta),
+                                  [s["text"] for s in non_cta] + ([cta["text"]] if cta else []))
+    non_cta = non_cta[:5]
+    if not non_cta:
+        print("Сценарий: non_cta пуст — добавляю филлер")
+        non_cta = _filler_scenes(topic, char, 5, [])
+    scenes = non_cta + [cta or _cta_scene(char)]
+    for s in scenes:
+        if not (isinstance(s.get("prompt"), str) and s["prompt"].strip()):
+            s["prompt"] = f"{char} в центре событий на тему «{topic}»"
+    for i, s in enumerate(scenes, 1):
+        print(f"Сцена {i}: {plain_text(s['text'])[:90]}...")
+        print(f"  промт: {s['prompt'][:90]}...")
+    if scenes:
+        scenes[0]["hook"] = _as_question(topic)
+    return scenes
+
+
+def make_scenes_en(scenes):
+    ru = json.dumps(scenes, ensure_ascii=False)
+    prompt = f"""Here is a kids' educational short video script (JSON):
+{ru}
+Translate it into simple, lively English for kids aged 6-12.
+"text" — dialogue of two speakers: first line is a short question (8-16 words), second line is a clear answer (16-24 words). Exactly 2 lines per scene, separated by a newline. In the LAST scene CTA must be "Subscribe for more amazing facts!".
+Remove any "+" stress markers.
+"prompt" — leave unchanged.
+Return ONLY a JSON array of {len(scenes)} objects."""
+
+    def ask(strict):
+        sys_msg = "You are a translator for children's educational videos. Answer ONLY with valid JSON."
+        if strict:
+            sys_msg += " FIRST character must be [, LAST — ]."
+        return gpt(sys_msg, prompt, max_tokens=2200, temperature=0.4)
+
+    try:
+        raw = ask(False)
+        if looks_like_refusal(raw):
+            raw = ""
+        out = _parse_scene_array(raw)
+        if not out:
+            print("Английский перевод не в JSON, переспрашиваю...")
+            raw = ask(True)
+            if looks_like_refusal(raw):
+                raw = ""
+            out = _parse_scene_array(raw)
+    except Exception as e:
+        print(f"Английский сценарий не вышел ({str(e)[:80]})")
+        return None
+    if not out:
+        return None
+    if len(out) != len(scenes):
+        return None
+    if not all(isinstance(s, dict) and isinstance(s.get("text"), str)
+               and s["text"].strip() for s in out):
+        return None
+    for s in out:
+        s["text"] = (s.get("text") or "").replace("+", "")
+        if not (isinstance(s.get("prompt"), str) and s["prompt"].strip()):
+            s["prompt"] = ""
+    for i, s in enumerate(out, 1):
+        print(f"EN сцена {i}: {plain_text(s['text'])[:90]}...")
+    return out

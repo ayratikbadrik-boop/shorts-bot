@@ -1,0 +1,42 @@
+# PyTorch CPU — специфичная сборка +cpu есть только на PyTorch-индексе.
+# --extra-index-url ищет torch там, остальные пакеты — на PyPI. В логах
+# будет предупреждение "dependency confusion" для torch==...+cpu — норма.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# --- Runtime ядра ---
+requests==2.31.0
+numpy==1.26.4
+pillow==9.5.0
+moviepy==1.0.3
+imageio==2.31.6
+imageio-ffmpeg==0.4.9
+proglog==0.1.10
+# decorator 4.4.2 — moviepy 1.0.3 пинит decorator<5.0, с 5.x pip упадёт
+# на ResolutionImpossible. Это единственная версия, которая работает.
+decorator==4.4.2
+tqdm==4.66.1
+
+# --- YouTube ---
+google-api-python-client==2.108.0
+google-auth==2.23.4
+google-auth-httplib2==0.1.1
+google-auth-oauthlib==1.1.0
+# google-api-core пиним явно — иначе pip перебирает 17 версий от 2.46.0
+# вниз до 2.30.3, пока не найдёт совместимую с google-auth==2.23.4
+# (новые google-api-core требуют google-auth>=2.24). Backtracking занимает
+# 5-10 секунд и засоряет лог. 2.30.3 — именно то, что pip выбирает сам.
+google-api-core==2.30.3
+
+# --- HuggingFace: оживление первого кадра через ZeroGPU Space ---
+gradio_client>=0.7.3,<1.0
+huggingface_hub>=0.20.3,<1.0
+
+# --- TTS: Silero через torch.hub ---
+# КРИТИЧНО: torch.hub.load НЕ ставит зависимости модели. silero_tts
+# при импорте требует omegaconf — без него ModuleNotFoundError на первом
+# же вызове TTS. num2words нужен Silero, чтобы произносить числа и даты
+# («3 километра», «1906 год») — без него цифры либо пропадут, либо
+# модель упадёт на реплике с числом.
+omegaconf==2.3.0
+num2words==0.5.13
+torch==2.2.2+cpu

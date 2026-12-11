@@ -1,0 +1,364 @@
+# -*- coding: utf-8 -*-
+# Часть проекта generate_short (разбивка из одного файла)
+
+import hashlib, json, os, shutil, time
+import numpy as np
+from PIL import Image, ImageDraw, ImageEnhance
+from moviepy.editor import (AudioClip, AudioFileClip, CompositeVideoClip, ImageClip,
+                            VideoClip, VideoFileClip, vfx)
+from gs_api import _flux_safe
+from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_captions,
+                         load_font, vignette_clip, watermark_clip, wrap_words)
+from gs_config import (ANSWER_TEASE, HF_I2V_SPACE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
+                       PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN, VIEW_H, VIEW_W,
+                       ZOOM_AMOUNT)
+from gs_tts import mp3_to_wav, trim_wav_edges, tts
+from gs_utils import plain_text
+
+MIN_SCENE_DUR = 0.3
+
+
+def _cover_crop(img, target_w, target_h):
+    scale = max(target_w / img.width, target_h / img.height)
+    new_w = max(target_w, int(round(img.width * scale)))
+    new_h = max(target_h, int(round(img.height * scale)))
+    if (new_w, new_h) != img.size:
+        img = img.resize((new_w, new_h), Image.LANCZOS)
+    left = (new_w - target_w) // 2
+    top = (new_h - target_h) // 2
+    return img.crop((left, top, left + target_w, top + target_h))
+
+
+def _cached_image_path(img_prompt, master, style):
+    if not IMAGE_CACHE_DIR:
+        return None
+    try:
+        os.makedirs(IMAGE_CACHE_DIR, exist_ok=True)
+    except Exception:
+        return None
+    key = hashlib.sha1(f"{img_prompt}|{master}|{style}".encode("utf-8")).hexdigest()[:16]
+    return os.path.join(IMAGE_CACHE_DIR, f"{key}.png")
+
+
+def _placeholder_image(prompt, path, w=PRE_CROP_W, h=PRE_CROP_H):
+    try:
+        top = np.array([30, 40, 90], dtype=np.float32)
+        bottom = np.array([90, 40, 110], dtype=np.float32)
+        ramp = np.linspace(0, 1, h, dtype=np.float32)[:, None]
+        row = (top * (1 - ramp) + bottom * ramp).astype(np.uint8)
+        arr = np.tile(row[:, None, :], (1, w, 1))
+        img = Image.fromarray(arr, "RGB")
+        font = load_font(min(60, w // 12))
+        text = (prompt or "").strip().upper()[:80] or "ИЛЛЮСТРАЦИЯ"
+        lines = wrap_words(text.split(), font, max_w=w - 100)
+        if len(lines) > 4:
+            lines = lines[:4]
+            lines[-1].append("…")
+        lh = int(font.size * 1.25)
+        d = ImageDraw.Draw(img)
+        y = (h - lh * len(lines)) // 2
+        for ln in lines:
+            ln_text = " ".join(ln)
+            tw = int(font.getlength(ln_text))
+            x = (w - tw) // 2
+            d.text((x + 2, y + 3), ln_text, font=font, fill=(0, 0, 0))
+            d.text((x, y), ln_text, font=font, fill=(255, 255, 255))
+            y += lh
+        img.save(path)
+        print(f"  Заглушка вместо кадра: {path}")
+        return True
+    except Exception as e:
+        print(f"  Заглушка тоже не получилась ({str(e)[:60]})")
+        return False
+
+
+def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last=False):
+    img_path = os.path.join(tmp, f"img{i}.png")
+    if reuse_image and os.path.exists(reuse_image):
+        shutil.copy(reuse_image, img_path)
+    else:
+        raw_prompt = scene.get("prompt")
+        if isinstance(raw_prompt, str) and raw_prompt.strip():
+            img_prompt = raw_prompt
+        else:
+            img_prompt = master
+        cached = False
+        cache_path = _cached_image_path(img_prompt, master, style)
+        if cache_path and os.path.exists(cache_path):
+            try:
+                shutil.copy(cache_path, img_path)
+                cached = True
+                print(f"  кадр {i}: из кеша")
+            except Exception as e:
+                print(f"  кадр {i}: кеш не прочитался ({str(e)[:60]})")
+        if not cached:
+            print(f"Промт кадра {i}: {img_prompt[:100]}...")
+            data = _flux_safe(img_prompt, master, style, label=f"кадр {i}")
+            if data is not None:
+                with open(img_path, "wb") as f:
+                    f.write(data)
+                if cache_path:
+                    try:
+                        shutil.copy(img_path, cache_path)
+                    except Exception:
+                        pass
+            else:
+                print(f"  кадр {i}: Alice ART отказал — рисую заглушку")
+                if not _placeholder_image(img_prompt, img_path):
+                    Image.new("RGB", (PRE_CROP_W, PRE_CROP_H), (30, 40, 90)).save(img_path)
+    with Image.open(img_path) as im:
+        pil = im.convert("RGB")
+    if pil.size != (PRE_CROP_W, PRE_CROP_H):
+        pil = _cover_crop(pil, PRE_CROP_W, PRE_CROP_H)
+    pil = ImageEnhance.Contrast(pil).enhance(1.06)
+    pil = ImageEnhance.Brightness(pil).enhance(1.02)
+    pil.save(img_path)
+
+    audio_path = os.path.join(tmp, f"vo{i}.wav")
+    timing_path = os.path.join(tmp, f"cap_t{i}.json")
+    wav_path = None
+    audio = None
+    try:
+        tts(scene["text"], audio_path, timing_path, lang=lang)
+        wav_path = mp3_to_wav(audio_path)
+        trim_wav_edges(wav_path)
+        audio = AudioFileClip(wav_path)
+        raw_dur = float(audio.duration or 0.0)
+        if raw_dur <= 0:
+            raise RuntimeError("audio.duration is None/0")
+        if raw_dur > MAX_SCENE_DUR:
+            print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю")
+        dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
+        # FIX: subclip возвращает обёртку, которая читает звук через reader
+        # исходного AudioFileClip. close() в moviepy 1.0.3 обнуляет reader
+        # ("Discard the reader so that it will not be closed again"), и на
+        # рендере падает AttributeError: 'NoneType' object has no attribute
+        # 'get_frame'. Поэтому оригинал не закрываем: он нужен обёртке до
+        # конца рендера. Обрезаем только когда это действительно нужно.
+        if dur < raw_dur:
+            audio = audio.subclip(0, dur)
+    except Exception as e:
+        print(f"Сцена {i}: TTS упал ({type(e).__name__}: {str(e)[:100]}) — плейсхолдер 2.5 с")
+        if audio is not None:
+            try: audio.close()
+            except Exception: pass
+        audio = AudioClip(lambda t: 0, duration=2.5, fps=44100)
+        timing_path = None
+        wav_path = None
+        dur = 2.5
+
+    base = ImageClip(img_path).set_duration(dur)
+    ok = False
+    try:
+        mode = i % 4
+        if ZOOM_AMOUNT > 0:
+            if mode == 0:
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (t / d))
+            elif mode == 1:
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (1 - t / d))
+            elif mode == 2:
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * 0.6 + z * 0.4 * (t / d))
+            else:
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (0.5 + 0.5 * np.sin(np.pi * t / d)))
+        dx = 35 * (1 if mode in (0, 2) else -1)
+        dy = 50 * (1 if i % 2 == 0 else -1)
+        base = base.set_position(lambda t, d=dur, x=dx, y=dy:
+                                 (int(x * t / d), int(y * (1 - t / d))))
+
+        try:
+            overlays = dynamic_captions(plain_text(scene["text"]), tmp, f"cap{i}", dur,
+                                        timing_path=timing_path)
+        except Exception as e:
+            print(f"Сцена {i}: субтитры не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
+            overlays = []
+        if ANSWER_TEASE and i > 0 and not is_last and timing_path and os.path.exists(timing_path):
+            try:
+                with open(timing_path, encoding="utf-8") as f:
+                    tdata = json.load(f)
+                if int(tdata.get("tease_after", 0) or 0) == 1:
+                    traw = tdata.get("raw") or []
+                    tpause = float(tdata.get("pause", 0.0) or 0.0)
+                    ttease = float(tdata.get("tease_dur", 0.0) or 0.0)
+                    ttotal = sum(traw) + tpause * max(0, len(traw) - 1) + ttease
+                    if ttotal > 0 and traw:
+                        ratio = dur / ttotal
+                        t_start = traw[0] * ratio
+                        gap = (tpause + ttease) * ratio
+                        badge = _tease_overlay(t_start, gap, tmp, lang, f"tease{i}")
+                        if badge:
+                            overlays.append(badge)
+                            print(f"  тизер-плашка: {t_start:.2f}-{t_start + min(gap + 0.8, 2.2):.2f} с")
+            except Exception as e:
+                print(f"Тизер-плашка не собралась ({str(e)[:60]})")
+        layers = [base, vignette_clip(dur, tmp)] + overlays
+        if i == 0:
+            hook = _hook_overlay(scene["text"], dur, tmp, f"hook{i}",
+                                 hook_text=scene.get("hook") if lang == "ru" else None)
+            if hook:
+                layers.append(hook)
+        if is_last:
+            cta = _cta_overlay(lang, dur, tmp)
+            if cta:
+                layers.append(cta)
+        wm = watermark_clip(dur, tmp)
+        if wm:
+            layers.append(wm.set_position((VIEW_W - wm.w - 18, 20)))
+        clip = CompositeVideoClip(layers, size=(VIEW_W, VIEW_H))
+        clip._wav_path = wav_path
+        ok = True
+        return clip.set_audio(audio).set_duration(dur)
+    finally:
+        if not ok and audio is not None:
+            try: audio.close()
+            except Exception: pass
+
+
+def animate_first_scene(image_path, prompt, tmp):
+    if not HF_I2V_SPACE or HF_I2V_SPACE.lower() in ("off", "no", "0", "false"):
+        print("Оживление отключено (HF_I2V_SPACE пуст или off)")
+        return None
+    try:
+        from gradio_client import Client
+    except Exception as e:
+        print(f"gradio_client не установлен ({type(e).__name__}: {e})")
+        return None
+    handle_file = None
+    try:
+        from gradio_client import handle_file as _hf
+        handle_file = _hf
+    except ImportError:
+        try:
+            from gradio_client.utils import handle_file as _hf
+            handle_file = _hf
+        except ImportError:
+            def handle_file(p):
+                return p
+    tokens = []
+    for name in ("HF_TOKEN", "HF_TOKEN_2"):
+        t = (os.environ.get(name) or "").strip()
+        if t:
+            tokens.append((name, t))
+    start = time.time()
+    last_err = None
+    HARD_DEADLINE = 180.0
+    for attempt in range(3):
+        if attempt:
+            time.sleep(3)
+        if time.time() - start > HARD_DEADLINE:
+            print(f"Оживление: исчерпан общий дедлайн {HARD_DEADLINE:.0f} c — "
+                  f"оставляю статику")
+            return None
+        token_name, token = tokens[attempt % len(tokens)] if tokens else ("анонимный", None)
+        print(f"Оживление: попытка {attempt + 1}, токен {token_name}")
+        t_att = time.time()
+        try:
+            candidates = []
+            if token:
+                candidates.append({"hf_token": token})
+                candidates.append({"token": token})
+            candidates.append({})
+            client = None
+            c_err = None
+            for kw in candidates:
+                try:
+                    client = Client(HF_I2V_SPACE, **kw)
+                    break
+                except TypeError as e:
+                    c_err = e
+                    continue
+            if client is None:
+                raise RuntimeError(f"Client() не удался: {c_err}")
+            job = client.submit(
+                input_image=handle_file(image_path),
+                prompt=(prompt or "gentle cartoon animation, subtle movement, smooth motion")[:400],
+                steps=6, duration_seconds=4.0, guidance_scale=1, guidance_scale_2=1,
+                seed=42, randomize_seed=True, api_name="/generate_video")
+            while not job.done():
+                if time.time() - start > HARD_DEADLINE:
+                    print(f"Оживление: дедлайн {HARD_DEADLINE:.0f} c истёк, "
+                          f"job не завершён — оставляю статику")
+                    try:
+                        job.cancel()
+                    except Exception:
+                        pass
+                    return None
+                time.sleep(2)
+            result = job.result()
+            video = result[0] if isinstance(result, (list, tuple)) else result
+            out = os.path.join(tmp, "scene1_anim.mp4")
+            if isinstance(video, str) and video.startswith("http"):
+                import urllib.request
+                try:
+                    with urllib.request.urlopen(video, timeout=60) as r, open(out, "wb") as f:
+                        f.write(r.read())
+                except Exception as e:
+                    print(f"Оживление: скачивание не удалось ({type(e).__name__}: {e})")
+                    return None
+            else:
+                shutil.copy(video, out)
+            print(f"Сцена 1 оживлена за {time.time() - t_att:.0f} c "
+                  f"(общий {time.time() - start:.0f} c)")
+            return out
+        except Exception as e:
+            last_err = e
+            print(f"Оживление: попытка {attempt + 1}/3 не удалась за "
+                  f"{time.time() - t_att:.2f} c ({type(e).__name__}: {e})")
+    print("Оживление не удалось — сцена останется статичной")
+    return None
+
+
+def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
+    dur = source_clip.duration
+    anim = VideoFileClip(anim_path)
+    ok = False
+    try:
+        scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
+        anim = anim.resize(scale).set_position(("center", "center"))
+        if anim.duration < dur:
+            anim = anim.loop(duration=dur)
+        anim = anim.set_duration(dur)
+        try:
+            anim = anim.fx(vfx.lum_contrast, lum=2, contrast=0.04)
+        except Exception:
+            pass
+        try:
+            overlays = dynamic_captions(plain_text(text), tmp, "cap0a", dur,
+                                        timing_path=os.path.join(tmp, "cap_t0.json"))
+        except Exception as e:
+            print(f"Субтитры анимации не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
+            overlays = []
+        layers = [anim, vignette_clip(dur, tmp)] + overlays
+        hook = _hook_overlay(text, dur, tmp, "hook0a", hook_text=hook_text)
+        if hook:
+            layers.append(hook)
+        wm = watermark_clip(dur, tmp)
+        if wm:
+            layers.append(wm.set_position((VIEW_W - wm.w - 18, 20)))
+        clip = CompositeVideoClip(layers, size=(VIEW_W, VIEW_H))
+        clip._wav_path = getattr(source_clip, "_wav_path", None)
+        result = clip.set_audio(source_clip.audio).set_duration(dur)
+        ok = True
+        return result
+    finally:
+        if not ok:
+            try: anim.close()
+            except Exception: pass
+
+
+def make_progress_bar(dur, height=PROGRESS_HEIGHT, color=(255, 210, 0), margin=PROGRESS_MARGIN):
+    bottom = VIEW_H - height - margin
+
+    def make_rgb(t):
+        w = int(VIEW_W * min(1.0, max(0.0, t / max(0.001, dur))))
+        frame = np.zeros((height, VIEW_W, 3), dtype=np.uint8)
+        frame[:, :w] = color
+        return frame
+
+    def make_mask(t):
+        w = int(VIEW_W * min(1.0, max(0.0, t / max(0.001, dur))))
+        m = np.zeros((height, VIEW_W), dtype=np.float32)
+        m[:, :w] = 1.0
+        return m
+    return (VideoClip(make_rgb, duration=dur)
+            .set_mask(VideoClip(make_mask, ismask=True, duration=dur))
+            .set_position((0, bottom)))
