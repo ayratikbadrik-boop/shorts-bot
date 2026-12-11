@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import os, time
+import mimetypes, os, time
 import requests
 from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MADE_FOR_KIDS
 
@@ -45,6 +45,17 @@ def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
         t = t.lstrip("#").lower()
         if t and t not in tags:
             tags.append(t)
+    MAX_TAGS_LEN = 500
+    total = 0
+    truncated = []
+    for t in tags:
+        add = len(t) + 1
+        if total + add > MAX_TAGS_LEN:
+            print(f"YouTube: теги обрезаны до лимита {MAX_TAGS_LEN} символов")
+            break
+        truncated.append(t)
+        total += add
+    tags = truncated
     lang_code = "en" if is_en else "ru"
     resp = yt.videos().insert(part="snippet,status",
         body={"snippet": {"title": title[:95], "description": desc[:4900], "tags": tags,
@@ -59,8 +70,11 @@ def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
     print(f"YouTube: https://youtu.be/{vid}")
     if thumb_path and os.path.exists(thumb_path):
         try:
+            mime, _ = mimetypes.guess_type(thumb_path)
+            if mime not in ("image/jpeg", "image/png"):
+                mime = "image/jpeg"
             yt.thumbnails().set(videoId=vid,
-                media_body=MediaFileUpload(thumb_path, mimetype="image/jpeg")).execute(num_retries=3)
+                media_body=MediaFileUpload(thumb_path, mimetype=mime)).execute(num_retries=3)
             print("YouTube: обложка установлена")
         except Exception as e:
             print(f"YouTube: обложка не установилась ({str(e)[:140]})")
@@ -136,7 +150,7 @@ def publish_vk(path, title, desc):
         print(f"VK: wallpost=1 не удался ({str(e)[:120]}) — перехожу к ручной публикации")
 
     try:
-        upload_started = False  # сброс: загрузка ещё не начиналась
+        upload_started = False
         save = _save(False)
         video_id = _upload(save)
     except VkAmbiguous:
@@ -314,5 +328,6 @@ def send_tg(path, caption):
         j = r.json()
     except ValueError:
         raise RuntimeError("Telegram: ответ не JSON")
-    if not j.get("ok") or not ((j.get("result") or {}).get("video")):
+    res = j.get("result") or {}
+    if not j.get("ok") or not (res.get("video") or res.get("document")):
         raise RuntimeError(f"Telegram: {str(j)[:300]}")
