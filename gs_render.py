@@ -7,9 +7,10 @@ from PIL import Image
 from moviepy.editor import (AudioClip, AudioFileClip, CompositeAudioClip,
                             CompositeVideoClip, ImageClip, concatenate_videoclips)
 from gs_clips import _cover_crop, make_progress_bar
-from gs_config import (LOOP_TAIL, MUSIC_DUCK, MUSIC_VOLUME, POP_VOLUME, RENDER_BUFSIZE,
-                       RENDER_CRF, RENDER_FPS, RENDER_MAXRATE, RENDER_PRESET, VIEW_H, VIEW_W,
-                       WHOOSH_VOLUME, XF, ZOOM_AMOUNT)
+from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
+                       AUDIO_LOWPASS_HZ, LOOP_TAIL, MUSIC_DUCK, MUSIC_VOLUME, POP_VOLUME,
+                       RENDER_BUFSIZE, RENDER_CRF, RENDER_FPS, RENDER_MAXRATE, RENDER_PRESET,
+                       VIEW_H, VIEW_W, WHOOSH_VOLUME, XF, ZOOM_AMOUNT)
 from gs_sound import make_music, make_pop, make_whoosh
 
 
@@ -31,7 +32,14 @@ def _ffmpeg_exe():
 
 
 def normalize_audio(path):
-    """Однопроходный loudnorm в -14 LUFS. faststart и стерео 48k сохраняются.
+    """Финальная обработка звука: cleanup → loudnorm в -14 LUFS.
+
+    Порядок фильтров ВАЖЕН:
+      1) highpass — срезает низкочастотный гул от TTS (Silero/ElevenLabs)
+      2) lowpass — срезает «шип» выше 12 кГц
+      3) acompressor — выравнивает громкость между репликами диалога
+      4) loudnorm — финальная нормализация по EBU R128 до -14 LUFS
+    Компрессор идёт ДО loudnorm: иначе loudnorm «съест» динамику.
 
     ВАЖНО: -c:v copy — видео не перекодируется, только аудио. Поэтому
     потеря качества нулевая, а время — секунды. -movflags +faststart
@@ -42,11 +50,18 @@ def normalize_audio(path):
         return
     ff = _ffmpeg_exe()
     out = (path[:-4] if path.endswith(".mp4") else path) + "_ln.mp4"
+    af = (
+        f"highpass=f={int(AUDIO_HIGHPASS_HZ)},"
+        f"lowpass=f={int(AUDIO_LOWPASS_HZ)},"
+        f"acompressor=threshold={float(AUDIO_COMP_THRESHOLD_DB):.1f}dB:"
+        f"ratio={float(AUDIO_COMP_RATIO):.2f}:attack=5:release=120,"
+        f"loudnorm=I=-14:TP=-1.0:LRA=11"
+    )
     try:
         p = subprocess.run(
             [ff, "-y", "-i", path,
              "-c:v", "copy",
-             "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
+             "-af", af,
              "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
              "-movflags", "+faststart",
              out],
@@ -63,7 +78,7 @@ def normalize_audio(path):
         return
     if p.returncode == 0 and os.path.exists(out):
         shutil.move(out, path)
-        print("Звук выровнен до -14 LUFS")
+        print("Звук: cleanup + выровнен до -14 LUFS")
     else:
         print(f"loudnorm не удался ({p.stderr.decode('utf-8', 'ignore')[-300:]})")
         try: os.remove(out)
