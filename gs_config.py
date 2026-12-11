@@ -32,8 +32,9 @@ def _flag(name, default="on"):
 
 YA_API_KEY = _clean_env("YANDEX_API_KEY")
 FOLDER = _clean_env("YANDEX_FOLDER_ID")
-GPT_URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
-ART_URL = "https://ai.api.cloud.yandex.net/v1/images/generations"
+# URL можно переопределить через env — пригодится при смене эндпоинта Yandex Cloud.
+GPT_URL = _clean_env("YANDEX_GPT_URL") or "https://ai.api.cloud.yandex.net/v1/chat/completions"
+ART_URL = _clean_env("YANDEX_ART_URL") or "https://ai.api.cloud.yandex.net/v1/images/generations"
 HEADERS = {"Authorization": f"Api-Key {YA_API_KEY}"}
 
 # ---------- TTS backend ----------
