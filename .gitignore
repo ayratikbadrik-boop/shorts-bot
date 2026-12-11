@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.cache/
+run.log
+font.ttf
+thumb_font.ttf
+short_ru.mp4
+short_en.mp4
+*.tmp.mp4
+vk_tokens.json
+.env
