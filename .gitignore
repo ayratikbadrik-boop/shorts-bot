@@ -25,3 +25,4 @@ used_topics.txt
 *.key
 *.pem
 vk_tokens.json
+vk_new_refresh.txt
