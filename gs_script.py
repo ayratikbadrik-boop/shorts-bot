@@ -7,6 +7,15 @@ from gs_config import PROMPT_LIMIT, STYLES, USED_MEMORY
 from gs_topics import _daypart_msk, _pick_fallback_topic, looks_like_refusal
 from gs_utils import plain_text
 
+# Бюджет слов на весь сценарий (6 сцен × 2 реплики). ~2.5 слова/с TTS
+# даёт 36–52 с речи. Ниже 70 слов — ролик слишком короткий и «пустой»;
+# выше 140 — риск выйти за 60 с Shorts или обрезать TTS по MAX_SCENE_DUR.
+TOTAL_WORDS_BUDGET = (70, 140)
+
+
+def _words_count(scenes):
+    return sum(len(plain_text(s.get("text") or "").split()) for s in scenes)
+
 
 def make_title(topic):
     fallback = f"{topic} 🤓"
@@ -17,7 +26,7 @@ def make_title(topic):
 Без клише вида «вы не поверите», «шок», «секрет».
 По одному заголовку в строке, без нумерации и кавычек.""")
         titles = [t.strip().strip("«»\"") for t in raw.splitlines() if t.strip()]
-        titles = [t for t in titles if 10 <= len(t) <= 90]
+        titles = [t for t in titles if 10 <= len(t) <= 70]
         if titles:
             chosen = random.choice(titles[:3])
             print(f"Заголовок: {chosen}")
@@ -36,7 +45,7 @@ up to 60 characters each, with intrigue, a number or a question.
 No cliches like "you won't believe", "shocking", "secret".
 One title per line, no numbering or quotes.""")
         titles = [t.strip().strip("«»\"") for t in raw.splitlines() if t.strip()]
-        titles = [t for t in titles if 10 <= len(t) <= 90]
+        titles = [t for t in titles if 10 <= len(t) <= 70]
         if titles:
             chosen = random.choice(titles[:3])
             print(f"Заголовок EN: {chosen}")
@@ -122,7 +131,8 @@ def make_topic(used, wiki=None, holiday=None):
             last = "невалидный ответ"
             print(f"  Тема: попытка {attempt + 1} — невалидный ответ")
             continue
-        topic = raw.strip().splitlines()[0].strip(" «»\"") if raw.strip() else ""
+        first_line = next((l.strip() for l in raw.splitlines() if l.strip()), "")
+        topic = first_line.strip(" «»\"") if first_line else ""
         if not topic:
             last = "пустой ответ"
         elif looks_like_refusal(topic):
@@ -305,7 +315,7 @@ def _parse_scene_array(txt):
     return _try(cleaned[start:end + 1])
 
 
-def make_scenes(topic, story, style, char, wiki=None, holiday=None):
+def _build_scenes_prompt(topic, story, style, char, wiki, holiday, word_hint=""):
     wiki_line = ""
     if wiki:
         wiki_line = (f"\nФАКТ-ОСНОВА: «{wiki['title']}»: {wiki['extract']}\n"
@@ -314,7 +324,8 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
     if holiday:
         holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}). Факты и сюжет должны "
                         f"согласовываться с праздником. Подсказки: {holiday['tips']}.")
-    prompt = f"""Тема: {topic}. Сюжет видео: {story}{wiki_line}{holiday_line}
+    hint_line = f"\n{hint}" if (hint := word_hint) else ""
+    return f"""Тема: {topic}. Сюжет видео: {story}{wiki_line}{holiday_line}{hint_line}
 Главный персонаж: {char}. Стиль кадров: {style}
 Сценарий шортса 40-45 секунд, 6 сцен, познавательный ДИАЛОГ двух собеседников (без имён).
 Верни JSON-массив из 6 объектов:
@@ -327,16 +338,19 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
 Пример: [{{"text": "Почему кит не задыхается?\\nОн дышит через дыхало, — и запасает кислород!", "prompt": "огромный синий кит всплывает к поверхности, фонтан брызг, золотистое утро"}}]
 Только JSON, без пояснений."""
 
-    def ask(strict):
+
+def make_scenes(topic, story, style, char, wiki=None, holiday=None):
+    def ask(prompt_text, strict):
         sys_msg = "Ты — сценарист детских познавательных видео. Пиши только на русском. Отвечай ТОЛЬКО валидным JSON."
         if strict:
             sys_msg += " ПЕРВЫЙ СИМВОЛ — [, ПОСЛЕДНИЙ — ]."
-        return gpt(sys_msg, prompt, max_tokens=2200, temperature=0.4)
+        return gpt(sys_msg, prompt_text, max_tokens=2200, temperature=0.4)
 
+    prompt = _build_scenes_prompt(topic, story, style, char, wiki, holiday)
     raw = ""
     for attempt in range(3):
         try:
-            raw = ask(False)
+            raw = ask(prompt, False)
         except Exception as e:
             print(f"  Сценарий: попытка {attempt + 1} не удалась — {str(e)[:80]}")
             continue
@@ -348,7 +362,7 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
     if not scenes:
         print("ИИ не вернул JSON, переспрашиваю жёстче...")
         try:
-            raw2 = ask(True)
+            raw2 = ask(prompt, True)
             if not looks_like_refusal(raw2):
                 raw = raw2
                 scenes = _parse_scene_array(raw)
@@ -366,6 +380,27 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
             seen.add(key)
             uniq.append(s)
     good = uniq
+
+    # Бюджет слов: один перезапрос, если суммарно сильно перебрали.
+    lo, hi = TOTAL_WORDS_BUDGET
+    wc = _words_count(good)
+    if good and not (lo <= wc <= hi):
+        print(f"Сценарий: {wc} слов вне бюджета {lo}-{hi} — один перезапрос")
+        hint = (f"ВАЖНО: суммарно по всем 6 сценам ровно {lo}-{hi} слов "
+                f"(сейчас было {wc}). Держи бюджет строго.")
+        try:
+            raw2 = ask(_build_scenes_prompt(topic, story, style, char, wiki, holiday, hint), False)
+            if not looks_like_refusal(raw2):
+                retry = _parse_scene_array(raw2)
+                retry = [s for s in (retry or []) if _is_valid_scene(s)]
+                if retry and lo <= _words_count(retry) <= hi:
+                    good = retry
+                    print(f"Сценарий: перезапрос удался, {_words_count(good)} слов")
+                else:
+                    print(f"Сценарий: перезапрос не улучшил бюджет — оставляю как есть")
+        except Exception as e:
+            print(f"  Сценарий: перезапрос по бюджету не удался — {str(e)[:80]}")
+
     cta = next((s for s in good if _is_cta(s)), None)
     non_cta = [s for s in good if not _is_cta(s)]
     if len(non_cta) < 5:
