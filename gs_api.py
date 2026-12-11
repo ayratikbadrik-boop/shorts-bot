@@ -6,7 +6,21 @@ import requests
 from PIL import Image
 from gs_config import ART_URL, FOLDER, GPT_URL, HEADERS, PROMPT_LIMIT
 
-HARD_DEADLINE_SEC = 300
+# Раньше 300 с при timeout=180 не давало третьей попытке шанса
+# (3×180 = 540 > 300). 600 с оставляет запас на 3 полные попытки
+# и retry-паузы.
+HARD_DEADLINE_SEC = 600
+
+
+def _check_credentials():
+    """Ранняя валидация: 401 от API с непонятным «Api-Key » — плохой UX."""
+    if not FOLDER:
+        raise RuntimeError(
+            "YANDEX_FOLDER_ID не задан — запросы к Yandex Cloud API не имеют смысла")
+    auth = HEADERS.get("Authorization", "")
+    if auth == "Api-Key " or len(auth) <= len("Api-Key ") + 4:
+        raise RuntimeError(
+            "YANDEX_API_KEY не задан или слишком короткий — проверь секреты")
 
 
 def _retry_after_seconds(r, default=3, cap=30):
@@ -19,6 +33,7 @@ def _retry_after_seconds(r, default=3, cap=30):
 
 
 def gpt(system, prompt, max_tokens=1400, temperature=0.7):
+    _check_credentials()
     payload = {"model": f"gpt://{FOLDER}/yandexgpt-5.1", "temperature": temperature,
                "max_tokens": max_tokens,
                "messages": [{"role": "system", "content": system},
@@ -121,6 +136,7 @@ def _compose_prompt(scene_prompt, master, style):
 
 
 def flux(prompt, master="", style=""):
+    _check_credentials()
     limit = max(200, PROMPT_LIMIT)
     full = _compose_prompt(prompt, master, style)
     last_err = "нет ответа"
