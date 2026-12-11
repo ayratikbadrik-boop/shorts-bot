@@ -97,11 +97,48 @@ def vk_api(method, token, **p):
     return j["response"]
 
 
+def vk_refresh_user_token():
+    """Обновляет пользовательский токен VK ID по refresh-токену.
+    Возвращает свежий access_token или None (если обновление не удалось)."""
+    rt = (os.environ.get("VK_USER_REFRESH") or "").strip()
+    if not rt:
+        print("VK: VK_USER_REFRESH не задан — используем VK_USER_TOKEN как есть")
+        return None
+    try:
+        r = requests.post("https://id.vk.com/oauth2/auth", data={
+            "grant_type": "refresh_token",
+            "client_id": "54959094",
+            "refresh_token": rt,
+        }, timeout=30)
+        r.raise_for_status()
+        j = r.json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"VK: refresh токена не удался ({str(e)[:120]}) — используем VK_USER_TOKEN как есть")
+        return None
+    if j.get("error"):
+        print(f"VK: refresh токена отклонён: {str(j.get('error_description') or j)[:200]}")
+        return None
+    new_access = j.get("access_token")
+    if not new_access:
+        print(f"VK: в ответе refresh нет access_token: {str(j)[:200]}")
+        return None
+    print("VK: токен VK ID обновлён по refresh_token")
+    new_rt = j.get("refresh_token")
+    if new_rt and new_rt != rt:
+        # Редко, но бывает: VK выдал НОВЫЙ refresh-токен.
+        # Старый в секрете перестанет работать — его надо заменить.
+        print("!!! ВНИМАНИЕ: VK вернул НОВЫЙ refresh_token. "
+              "Обновите секрет VK_USER_REFRESH в GitHub, иначе следующая публикация упадёт. "
+              "Новый refresh напечатать сюда нельзя (лог публичный) — напишите мне, дам схему.")
+    return new_access
+
+
 def publish_vk(path, title, desc):
     if not COMMUNITY_TOKEN:
         raise RuntimeError("VK: не задан VK_COMMUNITY_TOKEN")
     if not GROUP:
         raise RuntimeError("VK: не задан VK_GROUP_ID")
+    user_token = vk_refresh_user_token() or USER_TOKEN
     upload_started = False
 
     def _denied15(e):
@@ -111,15 +148,14 @@ def publish_vk(path, title, desc):
         # КРИТИЧНО: video.save принимает ТОЛЬКО пользовательский токен.
         # Ключ сообщества (COMMUNITY_TOKEN) для этого метода не подходит —
         # VK вернёт error 5 "User authorization failed".
-        if not USER_TOKEN:
+        if not user_token:
             raise RuntimeError(
-                "VK: для video.save нужен VK_USER_TOKEN (пользовательский токен с правом video). "
-                "COMMUNITY_TOKEN для этого метода не подходит. "
-                "Создайте токен: VK ID -> Управление -> Работа с API -> права video.")
+                "VK: для video.save нужен пользовательский токен VK ID с правом video. "
+                "COMMUNITY_TOKEN для этого метода не подходит.")
         p = dict(group_id=GROUP, name=title[:120], description=desc[:9000])
         if wallpost:
             p["wallpost"] = 1
-        s = vk_api("video.save", USER_TOKEN, **p)
+        s = vk_api("video.save", user_token, **p)
         if not s.get("upload_url"):
             raise RuntimeError(f"VK: video.save не вернул upload_url: {str(s)[:200]}")
         return s
@@ -247,13 +283,14 @@ def publish_vk(path, title, desc):
 
 
 def publish_vk_clip(path, title, desc):
-    if not USER_TOKEN:
-        raise RuntimeError("VK clip: не задан VK_USER_TOKEN")
     if not GROUP:
         raise RuntimeError("VK clip: не задан VK_GROUP_ID")
+    user_token = vk_refresh_user_token() or USER_TOKEN
+    if not user_token:
+        raise RuntimeError("VK clip: не задан VK_USER_TOKEN")
     upload_started = False
 
-    s = vk_api("shortVideo.create", USER_TOKEN, owner_id=f"-{GROUP}")
+    s = vk_api("shortVideo.create", user_token, owner_id=f"-{GROUP}")
     if not isinstance(s, dict) or not s.get("upload_url"):
         raise RuntimeError(f"VK clip: shortVideo.create не вернул upload_url: {str(s)[:200]}")
     upload_url = s["upload_url"]
@@ -291,9 +328,9 @@ def publish_vk_clip(path, title, desc):
                     time.sleep(delay)
         raise last
 
-    _retry(lambda: vk_api("shortVideo.edit", USER_TOKEN, owner_id=f"-{GROUP}",
+    _retry(lambda: vk_api("shortVideo.edit", user_token, owner_id=f"-{GROUP}",
                           video_id=video_id, title=title[:120]))
-    _retry(lambda: vk_api("shortVideo.publish", USER_TOKEN, owner_id=f"-{GROUP}", video_id=video_id))
+    _retry(lambda: vk_api("shortVideo.publish", user_token, owner_id=f"-{GROUP}", video_id=video_id))
     print("VK clip: клип опубликован в Клипах сообщества")
 
 
