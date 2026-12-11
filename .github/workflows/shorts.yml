@@ -53,10 +53,128 @@ jobs:
 
       - name: Pre-fetch Silero models
         continue-on-error: true
-        timeout-minutes: 18
+        timeout-minutes: 8
         env:
           SILERO_REPO: ${{ vars.SILERO_REPO }}
         run: |
           python - <<'PY'
           import os, torch
-          repo = os.environ.get("SILERO_REPO") в getenv...
+          repo = os.environ.get("SILERO_REPO") or "snakers4/silero-models"
+          for lang, spk in [("ru", "v4_ru"), ("en", "v3_en")]:
+              torch.hub.load(repo, "silero_tts", language=lang,
+                             speaker=spk, trust_repo=True)
+              print(f"Silero {lang}: в кэше")
+          PY
+
+      - name: Restore generated images
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/images
+          key: images-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            images-
+
+      - name: Run generator
+        env:
+          YANDEX_API_KEY: ${{ secrets.YANDEX_API_KEY }}
+          YANDEX_FOLDER_ID: ${{ secrets.YANDEX_FOLDER_ID }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
+          VK_COMMUNITY_TOKEN: ${{ secrets.VK_COMMUNITY_TOKEN }}
+          VK_USER_TOKEN: ${{ secrets.VK_USER_TOKEN }}
+          VK_USER_REFRESH: ${{ secrets.VK_USER_REFRESH }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SILERO_SPEAKER: ${{ vars.TTS_VOICE }}
+          SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 }}
+          SILERO_SPEAKER_EN: ${{ vars.TTS_VOICE_EN }}
+          SILERO_SPEAKER2_EN: ${{ vars.TTS_VOICE2_EN }}
+          SILERO_REPO: ${{ vars.SILERO_REPO }}
+          SLOWDOWN: ${{ vars.SLOWDOWN || '0.97' }}
+          DIALOGUE_PAUSE: ${{ vars.DIALOGUE_PAUSE || '0.35' }}
+          LINK_DONATE: ${{ vars.LINK_DONATE }}
+          PARTNER_LINKS: ${{ vars.PARTNER_LINKS }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN_2: ${{ secrets.HF_TOKEN_2 }}
+          HF_I2V_SPACE: ${{ vars.HF_I2V_SPACE || 'zerogpu-aoti/wan2-2-fp8da-aoti-faster' }}
+          YT_UPLOAD: ${{ vars.YT_UPLOAD || 'on' }}
+          EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'on' }}
+          PLATFORMS: ${{ vars.PLATFORMS || 'vk,telegram,youtube' }}
+          YT_MADE_FOR_KIDS: ${{ vars.YT_MADE_FOR_KIDS || 'on' }}
+          THUMBNAIL: ${{ vars.THUMBNAIL || 'on' }}
+          THUMB_TEXT: ${{ vars.THUMB_TEXT || 'on' }}
+          THUMB_FONT: ${{ vars.THUMB_FONT || 'Lilita+One' }}
+          IMAGE_CACHE_DIR: ${{ vars.IMAGE_CACHE_DIR || '.cache/images' }}
+          ANSWER_TEASE: ${{ vars.ANSWER_TEASE || 'on' }}
+          HOLIDAY_WINDOW: ${{ vars.HOLIDAY_WINDOW || '21' }}
+          KEEP_VIDEO: '0'
+          KEEP_TMP: '0'
+        run: python generate_short.py
+
+      - name: Save generated images
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/images
+          key: images-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save used topics
+        if: always()
+        run: |
+          set -e
+          if [ ! -f used_topics.txt ]; then
+            echo "Журнала тем нет — пропускаем"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f used_topics.txt
+          if git diff --cached --quiet; then
+            echo "Изменений нет"
+            exit 0
+          fi
+          git commit -m "topic log"
+          git pull --rebase --autostash origin main || true
+          git push origin HEAD:main || echo "push не удался — не блокируем job"
+
+      - name: Save videos for review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-short-${{ github.run_id }}
+          path: |
+            short_ru.mp4
+            short_en.mp4
+            run.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Notify failure
+        if: failure()
+        continue-on-error: true
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
+            echo "Telegram не настроен — пропускаем уведомление"
+            exit 0
+          fi
+          python - <<'PY'
+          import os, requests
+          token = os.environ["TG_BOT_TOKEN"]
+          chat = os.environ["TG_CHAT_ID"]
+          url = os.environ["RUN_URL"]
+          text = f"shorts-bot: job упал\n{url}"
+          try:
+              requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                            data={"chat_id": chat, "text": text[:3900]},
+                            timeout=20).raise_for_status()
+              print("Уведомление отправлено")
+          except Exception as e:
+              print(f"Уведомление не удалось ({type(e).__name__}: {e})")
+          PY
