@@ -167,6 +167,30 @@ def publish_vk(path, title, desc):
     def _denied15(e):
         return isinstance(e, VkApiError) and str(e.code) == "15"
 
+    def _pick_token(test_method, **test_p):
+        """Определяет токен, который VK реально принимает для метода:
+        сначала ключ сообщества, при error 5 (токен не принят) —
+        пользовательский токен VK ID. Другие ошибки (сеть, права)
+        не считаем проблемой токена."""
+        for tok in (COMMUNITY_TOKEN, user_token):
+            if not tok:
+                continue
+            try:
+                vk_api(test_method, tok, **test_p)
+                return tok
+            except VkApiError as e:
+                if str(e.code) == "5":
+                    continue
+                break
+            except requests.RequestException:
+                break
+        return COMMUNITY_TOKEN
+
+    wall_token = _pick_token("wall.get", owner_id=f"-{GROUP}", count=1)
+    video_token = _pick_token("video.get", owner_id=f"-{GROUP}", count=1)
+    print(f"VK: стена — {'ключ сообщества' if wall_token == COMMUNITY_TOKEN else 'пользовательский токен'}, "
+          f"видео — {'ключ сообщества' if video_token == COMMUNITY_TOKEN else 'пользовательский токен'}")
+
     def _save(wallpost):
         # КРИТИЧНО: video.save принимает ТОЛЬКО пользовательский токен.
         # Ключ сообщества (COMMUNITY_TOKEN) для этого метода не подходит —
@@ -207,7 +231,7 @@ def publish_vk(path, title, desc):
         'Internal server error'. До 24 * 10 = 240 секунд."""
         for poll in range(max_polls):
             try:
-                v = vk_api("video.get", COMMUNITY_TOKEN, owner_id=f"-{GROUP}",
+                v = vk_api("video.get", video_token, owner_id=f"-{GROUP}",
                            videos=f"-{GROUP}_{vid}", count=1)
                 items = (v or {}).get("items") or []
                 if items and not int(items[0].get("processing") or 0):
@@ -259,7 +283,7 @@ def publish_vk(path, title, desc):
     attachment = f"video-{GROUP}_{video_id}"
 
     def _try_post():
-        resp = vk_api("wall.post", COMMUNITY_TOKEN, owner_id=f"-{GROUP}",
+        resp = vk_api("wall.post", wall_token, owner_id=f"-{GROUP}",
                       from_group=1, message=desc[:3900], attachments=attachment)
         pid = resp.get("post_id")
         if not pid:
@@ -270,7 +294,10 @@ def publish_vk(path, title, desc):
     last_err = None
     for attempt in range(3):
         if attempt:
-            time.sleep(3)
+            # error 10 чаще всего означает «видео ещё обрабатывается» —
+            # между попытками ждём дольше, чем при сетевых сбоях.
+            pause = 25 if (isinstance(last_err, VkApiError) and str(last_err.code) == "10") else 3
+            time.sleep(pause)
         try:
             pid = _try_post()
             break
@@ -292,13 +319,13 @@ def publish_vk(path, title, desc):
 
     time.sleep(3)
     try:
-        check = vk_api("wall.getById", COMMUNITY_TOKEN, posts=f"-{GROUP}_{pid}")
+        check = vk_api("wall.getById", wall_token, posts=f"-{GROUP}_{pid}")
         items = check.get("items") if isinstance(check, dict) else (check or [])
         atts = (items[0].get("attachments") if items else None) or []
         if any((a.get("type") == "video") for a in atts):
             return
         print("VK: пост без плеера — ждём обработку и перепощиваем")
-        vk_api("wall.delete", COMMUNITY_TOKEN, owner_id=f"-{GROUP}", post_id=pid)
+        vk_api("wall.delete", wall_token, owner_id=f"-{GROUP}", post_id=pid)
     except Exception as e:
         print(f"VK: проверка поста ({str(e)[:100]}) — считаем успех")
         return
