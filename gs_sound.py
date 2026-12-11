@@ -114,6 +114,11 @@ def make_whoosh(path, sr=44100):
     noise = rng.randn(n)
     smooth = np.convolve(noise, np.ones(60) / 60, mode="same")
     env = np.exp(-((t - dur / 2) / (dur / 3.2)) ** 2)
+    # 20 мс fade-in: убирает высокочастотный «тик» в самом начале,
+    # когда envelope ещё не нулевой. Финальный хвост не трогаем.
+    fade_in = min(n, int(0.02 * sr))
+    if fade_in > 0:
+        env[:fade_in] *= np.linspace(0.0, 1.0, fade_in)
     sig = smooth * env * 1.6
     peak = float(np.max(np.abs(sig))) or 1.0
     sig = sig / peak * 0.7
