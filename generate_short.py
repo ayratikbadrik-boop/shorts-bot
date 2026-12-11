@@ -201,14 +201,18 @@ def main():
         for c in clips + clips_en:
             try: c.close()
             except Exception: pass
-        _cleanup_output_videos(not published_any)
+        _cleanup_output_videos(keep=(not published_any) or bool(failures))
         if not KEEP_TMP:
             shutil.rmtree(tmp_ru, ignore_errors=True)
             if tmp_en:
                 shutil.rmtree(tmp_en, ignore_errors=True)
 
     if published_any:
-        save_used_topic(topic)
+        try:
+            save_used_topic(topic)
+        except Exception as e:
+            log.exception("save_used_topic упал: %s", e)
+            print(f"Журнал тем: не удалось сохранить ({type(e).__name__}: {e})")
 
     if crashed or not published_any:
         log.error("успешных публикаций нет: failures=%s", failures)
