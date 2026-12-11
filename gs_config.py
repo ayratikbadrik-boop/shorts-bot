@@ -36,6 +36,12 @@ GPT_URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
 ART_URL = "https://ai.api.cloud.yandex.net/v1/images/generations"
 HEADERS = {"Authorization": f"Api-Key {YA_API_KEY}"}
 
+# ---------- TTS backend ----------
+# "silero" — локально, бесплатно, есть точные тайминги (по умолчанию).
+# "elevenlabs" — платно (копейки за ролик), студийное звучание.
+# Тайминги субтитров сохраняются в обоих режимах.
+TTS_BACKEND = (_clean_env("TTS_BACKEND") or "silero").strip().lower()
+
 SILERO_SPEAKER = os.getenv("SILERO_SPEAKER") or "eugene"
 SILERO_SPEAKER2 = os.getenv("SILERO_SPEAKER2") or "xenia"
 EN_YOUTUBE = _flag("EN_YOUTUBE", "on")
@@ -91,10 +97,27 @@ MAX_SCENE_DUR = 14.0
 VIEW_W, VIEW_H = 1080, 1920
 PRE_CROP_W, PRE_CROP_H = 1290, 2295
 RENDER_FPS = max(15, min(60, _safe_int("RENDER_FPS", "30")))
-RENDER_CRF = "19"            # было "20", чуть выше качество
-RENDER_PRESET = "medium"     # было "veryfast", лучше сжатие на градиентах
-RENDER_MAXRATE = "8M"        # было "7M", с запасом на 1080p
-RENDER_BUFSIZE = "16M"       # было "14M"
+
+# ---------- Video render quality ----------
+# CRF 19 → 18: чуть больше деталей на градиентах неба/фонов.
+# preset medium → slow: заметно лучше сжатие, но рендер дольше ~40%.
+# Если CI не успевает — задайте секрет RENDER_PRESET=medium.
+# MAXRATE 8M → 14M: YouTube для 1080p рекомендует 12-15 Mbps;
+# на 8M будут артефакты на плавных градиентах.
+RENDER_CRF = (_clean_env("RENDER_CRF") or "18").strip()
+RENDER_PRESET = (_clean_env("RENDER_PRESET") or "slow").strip().lower()
+RENDER_MAXRATE = (_clean_env("RENDER_MAXRATE") or "14M").strip()
+RENDER_BUFSIZE = (_clean_env("RENDER_BUFSIZE") or "28M").strip()
+
+# ---------- Audio cleanup (в gs_render.normalize_audio, до loudnorm) ----------
+# Highpass убирает низкочастотный гул от TTS,
+# lowpass — «шип» выше 12 кГц,
+# компрессор выравнивает громкость между репликами диалога.
+AUDIO_HIGHPASS_HZ = _safe_int("AUDIO_HIGHPASS_HZ", "80")
+AUDIO_LOWPASS_HZ = _safe_int("AUDIO_LOWPASS_HZ", "12000")
+AUDIO_COMP_THRESHOLD_DB = _safe_float("AUDIO_COMP_THRESHOLD_DB", "-18.0")
+AUDIO_COMP_RATIO = _safe_float("AUDIO_COMP_RATIO", "2.5")
+
 _raw_img_cache = os.getenv("IMAGE_CACHE_DIR", ".cache/images")
 IMAGE_CACHE_DIR = "" if _raw_img_cache.lower() in ("", "off", "no", "0", "false") else _raw_img_cache
 HOOK_DUR = 1.8
