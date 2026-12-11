@@ -26,6 +26,16 @@ PAN_DY_FRACTION = 50 / 1280
 # поднять до 240–300 с, если CI позволяет по общему бюджету.
 HF_ANIM_DEADLINE_SEC = float(os.getenv("HF_ANIM_DEADLINE_SEC") or "180")
 
+# Плавность Ken Burns: длина затемнения на стыке сцен (секунды).
+# 0 — отключить затемнение полностью.
+KENBURNS_FADE = float(os.getenv("KENBURNS_FADE") or "0.15")
+
+
+def _ease(x):
+    """Sine ease-in-out: мягкий старт и мягкая остановка движения."""
+    x = min(max(x, 0.0), 1.0)
+    return 0.5 - 0.5 * np.cos(np.pi * x)
+
 
 def _cover_crop(img, target_w, target_h):
     scale = max(target_w / img.width, target_h / img.height)
@@ -158,18 +168,26 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
     try:
         mode = i % 4
         if ZOOM_AMOUNT > 0:
-            if mode == 0:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (t / d))
+            z = ZOOM_AMOUNT
+            if mode == 3:
+                # туда-обратно по синусу — «дыхание» кадра
+                zf = lambda t, d=dur, z=z: 1 + z * (0.5 + 0.5 * np.sin(np.pi * t / d))
             elif mode == 1:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (1 - t / d))
+                # зум-аут с плавным easing
+                zf = lambda t, d=dur, z=z: 1 + z - z * _ease(t / d)
             elif mode == 2:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * 0.6 + z * 0.4 * (t / d))
+                # старт с пол-зума, мягкий догон до полного
+                zf = lambda t, d=dur, z=z: 1 + z * (0.6 + 0.4 * _ease(t / d))
             else:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (0.5 + 0.5 * np.sin(np.pi * t / d)))
-        dx = int(VIEW_W * PAN_DX_FRACTION) * (1 if mode in (0, 2) else -1)
-        dy = int(VIEW_H * PAN_DY_FRACTION) * (1 if i % 2 == 0 else -1)
+                # классический зум-ин
+                zf = lambda t, d=dur, z=z: 1 + z * _ease(t / d)
+            base = base.resize(zf)
+        dx = VIEW_W * PAN_DX_FRACTION * (1 if mode in (0, 2) else -1)
+        dy = VIEW_H * PAN_DY_FRACTION * (1 if i % 2 == 0 else -1)
+        # Пан ходит по тому же easing, что и зум: движение синхронное,
+        # без int-округления — меньше дрожания на субпикселях.
         base = base.set_position(lambda t, d=dur, x=dx, y=dy:
-                                 (int(x * t / d), int(y * (1 - t / d))))
+                                 (x * _ease(t / d), y * (1 - _ease(t / d))))
 
         try:
             overlays = dynamic_captions(plain_text(scene["text"]), tmp, f"cap{i}", dur,
@@ -210,6 +228,10 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         if wm:
             layers.append(wm.set_position((VIEW_W - wm.w - 18, 20)))
         clip = CompositeVideoClip(layers, size=(VIEW_W, VIEW_H))
+        if KENBURNS_FADE > 0:
+            clip = clip.fx(vfx.fadein, KENBURNS_FADE)
+            if not is_last:
+                clip = clip.fx(vfx.fadeout, KENBURNS_FADE)
         clip._wav_path = wav_path
         ok = True
         return clip.set_audio(audio).set_duration(dur)
