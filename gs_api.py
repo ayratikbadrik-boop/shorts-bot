@@ -6,6 +6,9 @@ import requests
 from PIL import Image
 from gs_config import ART_URL, FOLDER, GPT_URL, HEADERS, PROMPT_LIMIT
 
+HARD_DEADLINE_SEC = 300
+
+
 def _retry_after_seconds(r, default=3, cap=30):
     """P1-4: уважаем Retry-After, если он есть в ответе API."""
     if r is not None:
@@ -21,25 +24,29 @@ def gpt(system, prompt, max_tokens=1400, temperature=0.7):
                "messages": [{"role": "system", "content": system},
                             {"role": "user", "content": prompt}]}
     last_err = "нет ответа"
-    t_all = time.time()  # >>> CHANGED
+    t_all = time.time()
     for attempt in range(3):
-        t_att = time.time()  # >>> CHANGED
+        if time.time() - t_all > HARD_DEADLINE_SEC:
+            raise RuntimeError(
+                f"YandexGPT: общий дедлайн {HARD_DEADLINE_SEC} с истёк за "
+                f"{time.time() - t_all:.0f} с. Причина: {last_err}")
+        t_att = time.time()
         r = None
         try:
             r = requests.post(GPT_URL, headers=HEADERS, json=payload, timeout=180)
             if r.status_code == 200:
-                content, finish = None, None  # >>> CHANGED
-                try:  # >>> CHANGED: расширенный except
+                content, finish = None, None
+                try:
                     j = r.json()
                     content = j["choices"][0]["message"]["content"]
                     finish = j["choices"][0].get("finish_reason")
                 except (ValueError, KeyError, IndexError, TypeError):
                     last_err = "HTTP 200, но невалидный ответ API"
                 if isinstance(content, str) and content.strip():
-                    if finish == "length":  # >>> CHANGED
+                    if finish == "length":
                         print("  ВНИМАНИЕ: ответ обрезан по лимиту токенов")
                     print(f"  GPT: OK за {time.time() - t_att:.2f} c "
-                          f"(суммарно {time.time() - t_all:.2f} c)")  # >>> CHANGED
+                          f"(суммарно {time.time() - t_all:.2f} c)")
                     return content
                 elif content is not None:
                     last_err = "пришёл пустой ответ"
@@ -50,14 +57,14 @@ def gpt(system, prompt, max_tokens=1400, temperature=0.7):
         except requests.RequestException as e:
             last_err = f"сеть: {e}"
         print(f"  GPT: попытка {attempt + 1} не удалась за "
-              f"{time.time() - t_att:.2f} c — {last_err}")  # >>> CHANGED
+              f"{time.time() - t_att:.2f} c — {last_err}")
         if attempt < 2:
             wait = _retry_after_seconds(r, default=3)
             print(f"  ждём {wait} c...")
             time.sleep(wait)
     raise RuntimeError(
         f"YandexGPT: попытки кончились за {time.time() - t_all:.2f} c. "
-        f"Причина: {last_err}")  # >>> CHANGED
+        f"Причина: {last_err}")
 
 
 QUALITY_BOOST = "яркий мультяшный стиль, сочные насыщенные цвета, мягкое красивое освещение, детализация, без текста и надписей"
@@ -67,23 +74,25 @@ def flux(prompt, master="", style=""):
     room = max(100, PROMPT_LIMIT - len(master) - len(style) - len(QUALITY_BOOST) - 6)
     full = f"{prompt[:room]}, {master}, {style}, {QUALITY_BOOST}"[:PROMPT_LIMIT].rstrip(", ")
     last_err = "нет ответа"
-    t_all = time.time()  # >>> CHANGED
+    t_all = time.time()
     for attempt in range(3):
-        t_att = time.time()  # >>> CHANGED
+        if time.time() - t_all > HARD_DEADLINE_SEC:
+            raise RuntimeError(
+                f"Alice AI ART: общий дедлайн {HARD_DEADLINE_SEC} с истёк за "
+                f"{time.time() - t_all:.0f} с. Причина: {last_err}")
+        t_att = time.time()
         r = None
         try:
             r = requests.post(ART_URL, headers=HEADERS, json={
                 "model": f"art://{FOLDER}/aliceai-image-art-3.0", "prompt": full}, timeout=180)
             if r.status_code == 200:
                 data = None
-                try:  # >>> CHANGED: расширенный except
+                try:
                     data = base64.b64decode(r.json()["data"][0]["b64_json"])
                 except (ValueError, KeyError, IndexError, TypeError, binascii.Error):
                     last_err = "HTTP 200, но невалидный ответ API"
                 if data is not None:
                     try:
-                        # P0-3: verify() на BytesIO бросает RuntimeError —
-                        # используем load(), она реально декодирует пиксели.
                         img = Image.open(io.BytesIO(data))
                         img.load()
                         if img.size[0] < 50 or img.size[1] < 50:
@@ -91,7 +100,7 @@ def flux(prompt, master="", style=""):
                         else:
                             print(f"  генерация кадра: OK за "
                                   f"{time.time() - t_att:.2f} c "
-                                  f"(суммарно {time.time() - t_all:.2f} c)")  # >>> CHANGED
+                                  f"(суммарно {time.time() - t_all:.2f} c)")
                             return data
                     except Exception:
                         last_err = "HTTP 200, но это не изображение"
@@ -102,14 +111,14 @@ def flux(prompt, master="", style=""):
         except requests.RequestException as e:
             last_err = f"сеть: {e}"
         print(f"  генерация кадра: попытка {attempt + 1} не удалась за "
-              f"{time.time() - t_att:.2f} c — {last_err}")  # >>> CHANGED
+              f"{time.time() - t_att:.2f} c — {last_err}")
         if attempt < 2:
             wait = _retry_after_seconds(r, default=3)
             print(f"  ждём {wait} c...")
             time.sleep(wait)
     raise RuntimeError(
         f"Alice AI ART: попытки кончились за {time.time() - t_all:.2f} c. "
-        f"Причина: {last_err}")  # >>> CHANGED
+        f"Причина: {last_err}")
 
 
 def _flux_safe(prompt, master="", style="", label=""):
@@ -122,6 +131,5 @@ def _flux_safe(prompt, master="", style="", label=""):
         except Exception as e:
             err = str(e)
             print(f"  {label or 'кадр'}: попытка {idx}/3 ({p[:60]}…) — {err[:120]}")
-            if "HTTP 400" not in err and "HTTP 422" not in err:
-                break
+            continue
     return None
