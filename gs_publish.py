@@ -108,10 +108,18 @@ def publish_vk(path, title, desc):
         return isinstance(e, VkApiError) and str(e.code) == "15"
 
     def _save(wallpost):
+        # КРИТИЧНО: video.save принимает ТОЛЬКО пользовательский токен.
+        # Ключ сообщества (COMMUNITY_TOKEN) для этого метода не подходит —
+        # VK вернёт error 5 "User authorization failed".
+        if not USER_TOKEN:
+            raise RuntimeError(
+                "VK: для video.save нужен VK_USER_TOKEN (пользовательский токен с правом video). "
+                "COMMUNITY_TOKEN для этого метода не подходит. "
+                "Создайте токен: VK ID -> Управление -> Работа с API -> права video.")
         p = dict(group_id=GROUP, name=title[:120], description=desc[:9000])
         if wallpost:
             p["wallpost"] = 1
-        s = vk_api("video.save", COMMUNITY_TOKEN, **p)
+        s = vk_api("video.save", USER_TOKEN, **p)
         if not s.get("upload_url"):
             raise RuntimeError(f"VK: video.save не вернул upload_url: {str(s)[:200]}")
         return s
