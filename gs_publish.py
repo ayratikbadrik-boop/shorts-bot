@@ -22,6 +22,12 @@ class PublishSkipped(RuntimeError):
     pass
 
 
+# Кэш на один запуск процесса: refresh-токен VK ID одноразовый, и два
+# refresh подряд (RU-публикация и EN-публикация) убивают сессию целиком.
+_access_cache = {"token": None}
+_refresh_cache = {"token": None}
+
+
 def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
     if not os.path.exists(path):
         raise PublishSkipped(f"YouTube: файл {path} отсутствует")
@@ -99,8 +105,17 @@ def vk_api(method, token, **p):
 
 def vk_refresh_user_token():
     """Обновляет пользовательский токен VK ID по refresh-токену.
-    Возвращает свежий access_token или None (если обновление не удалось)."""
-    rt = (os.environ.get("VK_USER_REFRESH") or "").strip()
+
+    VK ID: refresh-токен одноразовый — каждый обмен выдаёт НОВЫЙ refresh,
+    а старый немедленно инвалидируется. Поэтому:
+    1) access кэшируется на весь процесс (RU и EN публикуются с одним токеном);
+    2) новый refresh записывается в файл VK_NEW_REFRESH_FILE — отдельный
+       шаг workflow обновляет секрет VK_USER_REFRESH через GitHub API.
+    Печатать refresh в лог нельзя: лог публичного репозитория открыт.
+    """
+    if _access_cache["token"]:
+        return _access_cache["token"]
+    rt = _refresh_cache["token"] or (os.environ.get("VK_USER_REFRESH") or "").strip()
     if not rt:
         print("VK: VK_USER_REFRESH не задан — используем VK_USER_TOKEN как есть")
         return None
@@ -123,13 +138,21 @@ def vk_refresh_user_token():
         print(f"VK: в ответе refresh нет access_token: {str(j)[:200]}")
         return None
     print("VK: токен VK ID обновлён по refresh_token")
+    _access_cache["token"] = new_access
     new_rt = j.get("refresh_token")
     if new_rt and new_rt != rt:
-        # Редко, но бывает: VK выдал НОВЫЙ refresh-токен.
-        # Старый в секрете перестанет работать — его надо заменить.
-        print("!!! ВНИМАНИЕ: VK вернул НОВЫЙ refresh_token. "
-              "Обновите секрет VK_USER_REFRESH в GitHub, иначе следующая публикация упадёт. "
-              "Новый refresh напечатать сюда нельзя (лог публичный) — напишите мне, дам схему.")
+        _refresh_cache["token"] = new_rt
+        out = os.environ.get("VK_NEW_REFRESH_FILE") or "vk_new_refresh.txt"
+        try:
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(new_rt)
+            print("!!! ВНИМАНИЕ: VK выдал НОВЫЙ refresh_token — старый больше НЕ работает. "
+                  f"Новый записан в файл {out}: шаг 'Rotate VK refresh token' обновит "
+                  "секрет VK_USER_REFRESH. Если этот шаг не сработает — следующий "
+                  "запуск потребует повторной авторизации VK ID.")
+        except OSError as e:
+            print(f"!!! НОВЫЙ refresh_token записать не удалось ({str(e)[:80]}). "
+                  "Старый уже недействителен — следующий запуск потребует повторной авторизации.")
     return new_access
 
 
@@ -178,6 +201,26 @@ def publish_vk(path, title, desc):
         print("VK: видео загружено")
         return video_id
 
+    def _wait_processed(vid, max_polls=24, interval=10):
+        """Ждёт окончания обработки видео. Свежезагруженное видео не готово
+        к публикации: wall.post по такому вложению падает error 10
+        'Internal server error'. До 24 * 10 = 240 секунд."""
+        for poll in range(max_polls):
+            try:
+                v = vk_api("video.get", COMMUNITY_TOKEN, owner_id=f"-{GROUP}",
+                           videos=f"-{GROUP}_{vid}", count=1)
+                items = (v or {}).get("items") or []
+                if items and not int(items[0].get("processing") or 0):
+                    return True
+            except VkApiError as e:
+                print(f"VK: проверка #{poll + 1}/{max_polls} — VkApiError {e.code}: {e.msg[:80]}")
+            except requests.RequestException as e:
+                print(f"VK: проверка #{poll + 1}/{max_polls} — сеть: {str(e)[:80]}")
+            if poll + 1 < max_polls:
+                time.sleep(interval)
+        print(f"VK: обработка не завершилась за {max_polls * interval} с")
+        return False
+
     try:
         save = _save(True)
         _upload(save)
@@ -210,6 +253,9 @@ def publish_vk(path, title, desc):
             raise VkAmbiguous("VK: сеть во время загрузки — статус неизвестен")
         raise
 
+    # Ждём обработки ПЕРЕД постом — именно её не хватало в прошлый раз.
+    _wait_processed(video_id)
+
     attachment = f"video-{GROUP}_{video_id}"
 
     def _try_post():
@@ -220,23 +266,6 @@ def publish_vk(path, title, desc):
             raise RuntimeError(f"VK: wall.post не вернул post_id: {str(resp)[:200]}")
         print("VK: видео опубликовано на стене группы")
         return pid
-
-    def _wait_processed(max_polls=12, interval=5):
-        for poll in range(max_polls):
-            try:
-                v = vk_api("video.get", COMMUNITY_TOKEN, owner_id=f"-{GROUP}",
-                           videos=f"-{GROUP}_{video_id}", count=1)
-                items = (v or {}).get("items") or []
-                if items and not int(items[0].get("processing") or 0):
-                    return True
-            except VkApiError as e:
-                print(f"VK: проверка #{poll + 1}/{max_polls} — VkApiError {e.code}: {e.msg[:80]}")
-            except requests.RequestException as e:
-                print(f"VK: проверка #{poll + 1}/{max_polls} — сеть: {str(e)[:80]}")
-            if poll + 1 < max_polls:
-                time.sleep(interval)
-        print(f"VK: обработка не завершилась за {max_polls * interval} с")
-        return False
 
     last_err = None
     for attempt in range(3):
@@ -273,7 +302,7 @@ def publish_vk(path, title, desc):
     except Exception as e:
         print(f"VK: проверка поста ({str(e)[:100]}) — считаем успех")
         return
-    if _wait_processed():
+    if _wait_processed(video_id, max_polls=12, interval=5):
         try:
             _try_post()
         except Exception as e:
