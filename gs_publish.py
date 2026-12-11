@@ -8,8 +8,8 @@ from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MAD
 # Способ публикации в VK:
 # "wall"   — пост на стене (по умолчанию);
 # "clip"   — Клипы; если VK откажет — автоматический переход в полуручной режим;
-# "manual" — сразу полуручной режим: бот грузит видео и присылает в Telegram
-#            ссылку и текст, пост публикует человек.
+# "manual" — сразу полуручной режим: бот грузит видео в раздел Видео группы,
+#            пост на стене публикует человек.
 VK_MODE = (os.environ.get("VK_MODE") or "wall").strip().lower()
 
 
@@ -163,21 +163,6 @@ def vk_refresh_user_token():
             print(f"!!! НОВЫЙ refresh_token записать не удалось ({str(e)[:80]}). "
                   "Старый уже недействителен — следующий запуск потребует повторной авторизации.")
     return new_access
-
-
-def _tg_message(text):
-    """Короткое сообщение в Telegram (для уведомлений). Не мешает основному
-    потоку: ошибка отправки не роняет публикацию."""
-    if not (TG and TG_CHAT):
-        print(f"TG: Telegram не настроен — сообщение не отправлено:\n{text[:500]}")
-        return
-    try:
-        requests.post(f"https://api.telegram.org/bot{TG}/sendMessage",
-                      data={"chat_id": TG_CHAT, "text": text[:3900]},
-                      timeout=30).raise_for_status()
-        print("TG: уведомление отправлено")
-    except Exception as e:
-        print(f"TG: уведомление не отправлено ({str(e)[:100]})")
 
 
 def publish_vk(path, title, desc):
@@ -437,7 +422,7 @@ def publish_vk(path, title, desc):
 def publish_vk_manual(path, title, desc):
     """Полуручной режим: бот грузит видео в раздел Видео группы (это
     работает даже с VK ID-токеном), а пост на стене публикует человек —
-    ссылку на видео и готовый текст бот присылает в Telegram."""
+    видео в группе появится свежим, сверху списка."""
     if not GROUP:
         raise RuntimeError("VK manual: не задан VK_GROUP_ID")
     if not (COMMUNITY_TOKEN or USER_TOKEN):
@@ -479,7 +464,7 @@ def publish_vk_manual(path, title, desc):
         vid = ((j.get("video_id") if isinstance(j, dict) else None) or vid)
         if not vid:
             raise VkAmbiguous(f"VK manual: загрузка прошла, но video_id не найден: {str(j)[:200]}")
-        print(f"VK manual: видео загружено (video_id={vid})")
+        print(f"VK manual: видео загружено (video_id={vid}) — https://vk.com/video-{GROUP}_{vid}")
     except VkAmbiguous:
         raise
     except requests.RequestException:
@@ -487,16 +472,7 @@ def publish_vk_manual(path, title, desc):
             raise VkAmbiguous("VK manual: сеть во время загрузки — статус неизвестен") from None
         raise
 
-    link = f"https://vk.com/video-{GROUP}_{vid}"
-    _tg_message(
-        "🎬 Видео готово к публикации в VK\n"
-        f"{link}\n\n"
-        "Как опубликовать:\n"
-        "1. Откройте группу → «Написать запись»\n"
-        "2. Скрепка → «Видео» → выберите это видео\n"
-        "3. Скопируйте текст ниже в поле записи:\n\n"
-        f"{title[:100]}\n\n{desc[:2800]}")
-    print("VK manual: ссылка и текст отправлены в Telegram")
+    print("VK manual: видео в разделе Видео группы — пост опубликуйте вручную")
 
 
 def publish_vk_clip(path, title, desc):
@@ -514,7 +490,7 @@ def publish_vk_clip(path, title, desc):
                    file_size=int(os.path.getsize(path)), v="5.199")
     except VkApiError as e:
         # Метод недоступен этому токену/приложению (error 3, 1051 и т. п.)
-        # — переходим в полуручной режим: загрузка видео + уведомление в TG.
+        # — переходим в полуручной режим: загрузка видео без уведомлений.
         print(f"VK clip: shortVideo.create недоступен (error {e.code}: {e.msg[:100]}) "
               "— перехожу в полуручной режим")
         return publish_vk_manual(path, title, desc)
