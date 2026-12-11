@@ -32,19 +32,13 @@ def _flag(name, default="on"):
 
 YA_API_KEY = _clean_env("YANDEX_API_KEY")
 FOLDER = _clean_env("YANDEX_FOLDER_ID")
-# URL можно переопределить через env — пригодится при смене эндпоинта Yandex Cloud.
 GPT_URL = _clean_env("YANDEX_GPT_URL") or "https://ai.api.cloud.yandex.net/v1/chat/completions"
 ART_URL = _clean_env("YANDEX_ART_URL") or "https://ai.api.cloud.yandex.net/v1/images/generations"
 HEADERS = {"Authorization": f"Api-Key {YA_API_KEY}"}
 
 # ---------- TTS backend ----------
-# "yandex" — Yandex SpeechKit (рекомендуется для РФ: живо, без VPN, ~0.8 ₽/ролик).
-# "silero" — локально, бесплатно, fallback.
 TTS_BACKEND = (_clean_env("TTS_BACKEND") or "yandex").strip().lower()
 
-# Голоса SpeechKit (список: https://yandex.cloud/ru/docs/speechkit/tts/voices)
-# RU: filipp (M) / alena (Ж) — хорошо ставят ударения и числа.
-# EN: john (M) — единственный en-US голос в API v1.
 YANDEX_VOICE_RU = _clean_env("YANDEX_VOICE_RU") or "filipp"
 YANDEX_VOICE_RU2 = _clean_env("YANDEX_VOICE_RU2") or "alena"
 YANDEX_VOICE_EN = _clean_env("YANDEX_VOICE_EN") or "john"
@@ -99,28 +93,15 @@ POP_VOLUME = 0.35
 WHOOSH_VOLUME = 0.28
 CAPTION_WORDS = 4
 MAX_SCENE_DUR = 14.0
-# 1080x1920 (Shorts full HD). Прежние 720x1280 → 1080x1920 дают заметный
-# прирост детализации на телефонах. Все пиксельные размеры ниже
-# масштабированы ×1.5 от прежних 720p, чтобы композиция выглядела так же.
 VIEW_W, VIEW_H = 1080, 1920
 PRE_CROP_W, PRE_CROP_H = 1290, 2295
 RENDER_FPS = max(15, min(60, _safe_int("RENDER_FPS", "30")))
 
-# ---------- Video render quality ----------
-# CRF 19 → 18: чуть больше деталей на градиентах неба/фонов.
-# preset medium → slow: заметно лучше сжатие, но рендер дольше ~40%.
-# Если CI не успевает — задайте секрет RENDER_PRESET=medium.
-# MAXRATE 8M → 14M: YouTube для 1080p рекомендует 12-15 Mbps;
-# на 8M будут артефакты на плавных градиентах.
 RENDER_CRF = (_clean_env("RENDER_CRF") or "18").strip()
 RENDER_PRESET = (_clean_env("RENDER_PRESET") or "slow").strip().lower()
 RENDER_MAXRATE = (_clean_env("RENDER_MAXRATE") or "14M").strip()
 RENDER_BUFSIZE = (_clean_env("RENDER_BUFSIZE") or "28M").strip()
 
-# ---------- Audio cleanup (в gs_render.normalize_audio, до loudnorm) ----------
-# Highpass убирает низкочастотный гул от TTS,
-# lowpass — «шип» выше 12 кГц,
-# компрессор выравнивает громкость между репликами диалога.
 AUDIO_HIGHPASS_HZ = _safe_int("AUDIO_HIGHPASS_HZ", "80")
 AUDIO_LOWPASS_HZ = _safe_int("AUDIO_LOWPASS_HZ", "12000")
 AUDIO_COMP_THRESHOLD_DB = _safe_float("AUDIO_COMP_THRESHOLD_DB", "-18.0")
@@ -129,35 +110,33 @@ AUDIO_COMP_RATIO = _safe_float("AUDIO_COMP_RATIO", "2.5")
 _raw_img_cache = os.getenv("IMAGE_CACHE_DIR", ".cache/images")
 IMAGE_CACHE_DIR = "" if _raw_img_cache.lower() in ("", "off", "no", "0", "false") else _raw_img_cache
 HOOK_DUR = 1.8
-HOOK_SIZE = 72               # было 48
-HOOK_Y = 260                 # было 173
+HOOK_SIZE = 72
+HOOK_Y = 260
 CTA_DUR = 2.4
-CTA_SIZE = 63                # было 42
-CTA_Y = 1515                 # было 1010
-TEASE_Y = 225                # было 150
-TEASE_SIZE = 60              # было hardcoded 40 в gs_captions
+CTA_SIZE = 63
+CTA_Y = 1515
+TEASE_Y = 225
+TEASE_SIZE = 60
 MUSIC_DUCK = 0.55
-CAPTION_SIZE = 84            # было 56
+CAPTION_SIZE = 84
 CAPTION_ACTIVE = (255, 210, 0, 255)
 CAPTION_KEY = (255, 140, 40, 255)
 CAPTION_IDLE = (255, 255, 255, 255)
 CAPTION_BG = (12, 12, 18, 150)
 CAPTION_POP = 0.12
 CAPTION_Y = 0.62
-# Ширина переноса строки субтитров: 86% ширины кадра — пропорционально
-# масштабируется с VIEW_W, поэтому одинаково выглядит и на 720p, и на 1080p.
 CAPTION_MAX_W = int(VIEW_W * 0.86)
 CTA_MAX_W = int(VIEW_W * 0.72)
 TEASE_MAX_W = int(VIEW_W * 0.78)
 LOGO_PATH = "logo.png"
 WATERMARK_OPACITY = 0.7
-WATERMARK_SIZE = 165         # было 110
+WATERMARK_SIZE = 165
 USED_TOPICS_FILE = "used_topics.txt"
 USED_MEMORY = 200
 PROMPT_LIMIT = _safe_int("PROMPT_LIMIT", "500")
-PROGRESS_HEIGHT = 9          # было 6
-PROGRESS_MARGIN = 27         # было 18
-THUMB_W, THUMB_H = 1280, 720     # обложка YouTube — отдельный размер, не трогаем
+PROGRESS_HEIGHT = 9
+PROGRESS_MARGIN = 27
+THUMB_W, THUMB_H = 1280, 720
 THUMB_MAX_BYTES = 2 * 1024 * 1024
 THUMB_ON = _flag("THUMBNAIL", "on")
 THUMB_TEXT = _flag("THUMB_TEXT", "on")
