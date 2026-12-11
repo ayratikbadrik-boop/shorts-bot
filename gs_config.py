@@ -37,10 +37,17 @@ ART_URL = "https://ai.api.cloud.yandex.net/v1/images/generations"
 HEADERS = {"Authorization": f"Api-Key {YA_API_KEY}"}
 
 # ---------- TTS backend ----------
-# "silero" — локально, бесплатно, есть точные тайминги (по умолчанию).
-# "elevenlabs" — платно (копейки за ролик), студийное звучание.
-# Тайминги субтитров сохраняются в обоих режимах.
-TTS_BACKEND = (_clean_env("TTS_BACKEND") or "silero").strip().lower()
+# "yandex" — Yandex SpeechKit (рекомендуется для РФ: живо, без VPN, ~0.8 ₽/ролик).
+# "silero" — локально, бесплатно, fallback.
+TTS_BACKEND = (_clean_env("TTS_BACKEND") or "yandex").strip().lower()
+
+# Голоса SpeechKit (список: https://yandex.cloud/ru/docs/speechkit/tts/voices)
+# RU: filipp (M) / alena (Ж) — хорошо ставят ударения и числа.
+# EN: john (M) — единственный en-US голос в API v1.
+YANDEX_VOICE_RU = _clean_env("YANDEX_VOICE_RU") or "filipp"
+YANDEX_VOICE_RU2 = _clean_env("YANDEX_VOICE_RU2") or "alena"
+YANDEX_VOICE_EN = _clean_env("YANDEX_VOICE_EN") or "john"
+YANDEX_VOICE_EN2 = _clean_env("YANDEX_VOICE_EN2") or "john"
 
 SILERO_SPEAKER = os.getenv("SILERO_SPEAKER") or "eugene"
 SILERO_SPEAKER2 = os.getenv("SILERO_SPEAKER2") or "xenia"
