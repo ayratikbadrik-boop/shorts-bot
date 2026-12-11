@@ -102,6 +102,7 @@ jobs:
           HF_I2V_SPACE: ${{ vars.HF_I2V_SPACE || 'zerogpu-aoti/wan2-2-fp8da-aoti-faster' }}
           HF_ANIM_DEADLINE_SEC: ${{ vars.HF_ANIM_DEADLINE_SEC || '180' }}   # дедлайн оживления сцены 1
           KENBURNS_FADE: ${{ vars.KENBURNS_FADE || '0.15' }}                # длина затемнения на стыках
+          VK_MODE: ${{ vars.VK_MODE || 'wall' }}                            # способ публикации VK: wall / clip
           VK_DEBUG_NO_ATTACH: ${{ vars.VK_DEBUG_NO_ATTACH || '0' }}         # диагностика поста без вложения
           YT_UPLOAD: ${{ vars.YT_UPLOAD || 'on' }}
           EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'on' }}
