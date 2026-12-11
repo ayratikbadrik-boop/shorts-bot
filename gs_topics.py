@@ -102,12 +102,11 @@ def _daypart_msk():
     return "ночь", DAYPART_DIRECTIONS["ночь"]
 
 
-# Спорные фразы ("не буду", "не получается", "извини") считаем отказом
-# только в начале ответа: в легитимной теме вида "Почему у некоторых не
-# получается..." они встречаются в середине — и отсеивать её было бы ошибкой.
+# Короткие "не буду" убраны: тема от первого лица ребёнка ("Я не буду
+# есть брокколи") — легитимна. Оставляем только явные маркеры отказа.
 _REFUSAL_STARTERS = [
     "не могу ответить", "не могу помочь", "не могу выполнить", "не могу обсуждать",
-    "не буду", "не умею", "извини", "извините",
+    "не буду отвечать", "не умею",
     "as an ai", "i can't", "i cannot", "i won't",
 ]
 _REFUSAL_ANYWHERE = [
@@ -126,7 +125,7 @@ def looks_like_refusal(text):
     if any(p in t for p in _REFUSAL_ANYWHERE):
         return True
     head = t.lstrip('"«\'—- ')
-    for w in _LEADING_FILLERS:  # "Я не буду..." -> "не буду..."
+    for w in _LEADING_FILLERS:
         if head.startswith(w):
             head = head[len(w):]
             break
@@ -188,31 +187,43 @@ def wiki_seed():
     return None
 
 
-def read_used_topics():
+def _compact_used_topics_if_needed():
+    """Усекает журнал до USED_MEMORY*2 записей. Побочный эффект вынесен
+    из read_used_topics в отдельную функцию, чтобы чтение не модифицировало
+    файл (например, когда его читает дашборд/тесты)."""
     try:
         with open(USED_TOPICS_FILE, encoding="utf-8") as f:
             lines = [t.strip() for t in f.read().splitlines() if t.strip()]
+    except (FileNotFoundError, OSError):
+        return
+    if len(lines) <= USED_MEMORY * 2:
+        return
+    lines = lines[-USED_MEMORY * 2:]
+    tmp_path = USED_TOPICS_FILE + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp_path, USED_TOPICS_FILE)
+        print(f"Журнал тем усечён до последних {USED_MEMORY * 2}")
+    except OSError as e:
+        print(f"Усечение журнала не удалось ({e})")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def read_used_topics():
+    """Только читает. Компактация — в save_used_topic."""
+    try:
+        with open(USED_TOPICS_FILE, encoding="utf-8") as f:
+            return [t.strip() for t in f.read().splitlines() if t.strip()]
     except FileNotFoundError:
         return []
     except OSError as e:
         print(f"Журнал тем недоступен ({e}) — стартую с пустого списка")
         return []
-    if len(lines) > USED_MEMORY * 2:
-        lines = lines[-USED_MEMORY * 2:]
-        tmp_path = USED_TOPICS_FILE + ".tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
-            os.replace(tmp_path, USED_TOPICS_FILE)
-            print(f"Журнал тем усечён до последних {USED_MEMORY * 2}")
-        except OSError as e:
-            print(f"Усечение журнала не удалось ({e})")
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError:
-                pass
-    return lines
 
 
 def save_used_topic(topic):
@@ -238,3 +249,4 @@ def save_used_topic(topic):
                 os.remove(tmp_path)
         except OSError:
             pass
+    _compact_used_topics_if_needed()
