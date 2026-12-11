@@ -31,6 +31,22 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      # ffmpeg — страховка: normalize_audio/_ffmpeg_exe() падает на
+      # системный ffmpeg, если imageio-ffmpeg почему-то не встал.
+      # Установка быстрая, на уже-установленном раннере — no-op.
+      - name: Ensure ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n1
+
+      # pip upgrade — избегаем редких проблем со старым pip на
+      # бинарниках torch+cpu.
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
       # Install dependencies ДО Pre-fetch: на чистом ubuntu-latest нет
       # torch, и import torch в Pre-fetch падал бы ModuleNotFoundError
       # на каждом прогоне.
@@ -41,19 +57,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/torch
-          # Ключ привязан к пину репозитория Silero: сменили пин в
-          # vars.SILERO_REPO — кэш пересобрался сам, вручную ничего
-          # править не нужно.
           key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}
 
-      # Pre-fetch — оптимизация, а не требование. Если сеть до GitHub/HF
-      # моргнёт, скрипт сам подтянет модели в get_silero() (hot-path).
-      # Падать здесь раньше времени нет смысла: к моменту первого tts()
-      # хитч обычно уже проходит, а actions/cache@v4 в конце jobа
-      # сохранит то, что успело скачаться, — следующий прогон подхватит
-      # из кэша. Худший случай: «предзагрузка не удалась, качаем в
-      # hot-path» — либо получится, либо внятный RuntimeError из
-      # get_silero с type(e).__name__.
       - name: Pre-fetch Silero models
         continue-on-error: true
         timeout-minutes: 8
@@ -93,7 +98,6 @@ jobs:
           SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 }}
           SILERO_SPEAKER_EN: ${{ vars.TTS_VOICE_EN }}
           SILERO_SPEAKER2_EN: ${{ vars.TTS_VOICE2_EN }}
-          # Пин репозитория Silero — кэш моделей привязан к этому значению.
           SILERO_REPO: ${{ vars.SILERO_REPO }}
           SLOWDOWN: ${{ vars.SLOWDOWN || '0.97' }}
           DIALOGUE_PAUSE: ${{ vars.DIALOGUE_PAUSE || '0.35' }}
@@ -101,7 +105,9 @@ jobs:
           PARTNER_LINKS: ${{ vars.PARTNER_LINKS }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_TOKEN_2: ${{ secrets.HF_TOKEN_2 }}
-          HF_I2V_SPACE: zerogpu-aoti/wan2-2-fp8da-aoti-faster
+          # HF_I2V_SPACE: значение по умолчанию совпадает с gs_config;
+          # vars-override позволяет менять Space без правки workflow.
+          HF_I2V_SPACE: ${{ vars.HF_I2V_SPACE || 'zerogpu-aoti/wan2-2-fp8da-aoti-faster' }}
           YT_UPLOAD: ${{ vars.YT_UPLOAD || 'on' }}
           EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'on' }}
           PLATFORMS: ${{ vars.PLATFORMS || 'vk,telegram,youtube' }}
@@ -112,11 +118,7 @@ jobs:
           IMAGE_CACHE_DIR: ${{ vars.IMAGE_CACHE_DIR || '.cache/images' }}
           ANSWER_TEASE: ${{ vars.ANSWER_TEASE || 'on' }}
           HOLIDAY_WINDOW: ${{ vars.HOLIDAY_WINDOW || '21' }}
-          # KEEP_VIDEO=0 → на полном успехе скрипт удаляет short_*.mp4.
-          # При частичном сбое (не все платформы) файлы сохраняются,
-          # чтобы попасть в artifacts ниже.
           KEEP_VIDEO: '0'
-          # KEEP_TMP=1 — не удалять tmp-директории (для отладки рендера).
           KEEP_TMP: '0'
         run: python generate_short.py
 
@@ -138,16 +140,17 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add used_topics.txt
+          # used_topics.txt прописан в .gitignore (журнал локальный),
+          # но в CI его нужно коммитить в репозиторий как состояние
+          # между прогонами. -f (force) игнорирует .gitignore, иначе
+          # git add упадёт с кодом 1 под set -e.
+          git add -f used_topics.txt
           if git diff --cached --quiet; then
             echo "Изменений нет"
             exit 0
           fi
           git commit -m "topic log"
-          # Ретрай с rebase на случай параллельного пуша (ручной dispatch
-          # во время планового запуска). Внешний push в main не теряем.
           git pull --rebase --autostash origin main || true
-          # Пуш всегда в main, даже если dispatch был с другой ветки.
           git push origin HEAD:main || echo "push не удался — не блокируем job"
 
       - name: Save videos for review
@@ -158,7 +161,33 @@ jobs:
           path: |
             short_ru.mp4
             short_en.mp4
+            run.log
           retention-days: 7
-          # Без этой строки шаг падает, когда на полном успехе файлы
-          # уже удалены _cleanup_output_videos (KEEP_VIDEO=0).
           if-no-files-found: ignore
+
+      - name: Notify failure
+        if: failure()
+        continue-on-error: true
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
+            echo "Telegram не настроен — пропускаем уведомление"
+            exit 0
+          fi
+          python - <<'PY'
+          import os, requests
+          token = os.environ["TG_BOT_TOKEN"]
+          chat = os.environ["TG_CHAT_ID"]
+          url = os.environ["RUN_URL"]
+          text = f"shorts-bot: job упал\n{url}"
+          try:
+              requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                            data={"chat_id": chat, "text": text[:3900]},
+                            timeout=20).raise_for_status()
+              print("Уведомление отправлено")
+          except Exception as e:
+              print(f"Уведомление не удалось ({type(e).__name__}: {e})")
+          PY
