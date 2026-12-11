@@ -10,6 +10,8 @@ env/
 .cache/
 *.tmp
 *.log
+tmp_ru/
+tmp_en/
 
 # Сгенерированные артефакты
 short_ru.mp4
@@ -18,7 +20,7 @@ font.ttf
 thumb_font.ttf
 used_topics.txt
 
-# Секреты (если вдруг появятся локальные файлы)
+# Секреты
 .env
 *.key
 *.pem
