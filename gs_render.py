@@ -14,7 +14,6 @@ from gs_sound import make_music, make_pop, make_whoosh
 
 
 def _silent_audio(duration=60.0):
-    # было: lambda t: 0  → moviepy ждёт массив на канал, лучше явный массив
     return AudioClip(lambda t: np.zeros(2, dtype=np.float32),
                      duration=duration, fps=44100).set_start(0)
 
@@ -39,7 +38,7 @@ def normalize_audio(path):
              "-c:v", "copy",
              "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
              "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-             "-movflags", "+faststart",          # <-- важно: иначе faststart теряется
+             "-movflags", "+faststart",
              out],
             capture_output=True, timeout=180)
     except subprocess.TimeoutExpired:
@@ -107,10 +106,10 @@ def _get_voice_envelope(clips, total_dur, xf, fps=44100):
     return env
 
 
-def _duck_music_wav(music_path, voice_env, volume, tmp, fps=44100, duck=MUSIC_DUCK):
+def _duck_music_wav(music_path, voice_env, volume, tmp, fps=44100, duck=MUSIC_DUCK, duration=None):
     if not os.path.exists(music_path):
         print(f"WARN: музыки нет ({music_path}) — работаю без фона")
-        return _silent_audio()
+        return _silent_audio(duration or 60.0)
     if duck <= 0 or voice_env is None:
         return AudioFileClip(music_path).volumex(volume).set_start(0)
     try:
@@ -147,7 +146,7 @@ def _duck_music_wav(music_path, voice_env, volume, tmp, fps=44100, duck=MUSIC_DU
         print(f"Приглушение музыки не удалось ({type(e).__name__}: {e}) — обычный фон")
         if os.path.exists(music_path):
             return AudioFileClip(music_path).volumex(volume).set_start(0)
-        return _silent_audio()
+        return _silent_audio(duration or 60.0)
 
 
 def assemble_and_render(clips, tmp, out_path):
@@ -204,7 +203,8 @@ def assemble_and_render(clips, tmp, out_path):
         music_path = os.path.join(tmp, "music.wav")
         make_music(final.duration + 0.5, music_path)
         voice_env = _get_voice_envelope(clips, final.duration, XF)
-        music = _track(_duck_music_wav(music_path, voice_env, MUSIC_VOLUME, tmp))
+        music = _track(_duck_music_wav(music_path, voice_env, MUSIC_VOLUME, tmp,
+                                       duration=final.duration))
         parts = ([final.audio] if final.audio is not None else []) + [music] + pops + whooshes
         final = _track(final.set_audio(CompositeAudioClip(parts)))
         orig_audio = final.audio
@@ -218,22 +218,21 @@ def assemble_and_render(clips, tmp, out_path):
         tmp_out = out_path + ".tmp.mp4"
         print(f"Итоговая длительность: {final.duration:.1f} с (цель 38-50)")
         try:
-            # --- ключевая правка: типы, preset через аргумент, явный audio_bitrate ---
             final.write_videofile(
                 tmp_out,
                 fps=RENDER_FPS,
                 codec="libx264",
                 audio_codec="aac",
-                audio_bitrate="192k",                       # было по умолчанию
-                preset=str(RENDER_PRESET),                  # вынесено из ffmpeg_params
-                threads=os.cpu_count(),                     # ускорение x264
+                audio_bitrate="192k",
+                preset=str(RENDER_PRESET),
+                threads=os.cpu_count(),
                 ffmpeg_params=[
-                    "-crf",     str(RENDER_CRF),            # <-- str() обязателен
+                    "-crf",     str(RENDER_CRF),
                     "-pix_fmt", "yuv420p",
                     "-profile:v", "high",
                     "-level",   "4.1",
-                    "-maxrate", str(RENDER_MAXRATE),        # <-- str() обязателен
-                    "-bufsize", str(RENDER_BUFSIZE),        # <-- str() обязателен
+                    "-maxrate", str(RENDER_MAXRATE),
+                    "-bufsize", str(RENDER_BUFSIZE),
                     "-color_primaries", "bt709",
                     "-color_trc",       "bt709",
                     "-colorspace",      "bt709",
