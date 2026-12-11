@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import os, shutil, subprocess, wave
+import os, shutil, subprocess, time, wave
 import numpy as np
 from PIL import Image
 from moviepy.editor import (AudioClip, AudioFileClip, CompositeAudioClip,
@@ -45,6 +45,10 @@ def normalize_audio(path):
     потеря качества нулевая, а время — секунды. -movflags +faststart
     обязателен: без него теряется moov-atom в начале, и видео грузится
     в плеере медленно.
+
+    -loglevel error — обязателен: без него ffmpeg льёт прогресс в stderr,
+    а capture_output=True держит pipe фиксированного размера. На длинных
+    роликах pipe переполняется и subprocess.run уходит в TimeoutExpired.
     """
     if not os.path.exists(path):
         return
@@ -59,7 +63,7 @@ def normalize_audio(path):
     )
     try:
         p = subprocess.run(
-            [ff, "-y", "-i", path,
+            [ff, "-y", "-loglevel", "error", "-i", path,
              "-c:v", "copy",
              "-af", af,
              "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
@@ -209,6 +213,7 @@ def assemble_and_render(clips, tmp, out_path):
     if not clips:
         raise RuntimeError("assemble_and_render: пустой список клипов")
     resources = []
+    t_render_start = time.time()
 
     def _track(c):
         # Регистрирует клип в resources: всё, что создали, закроется в finally.
@@ -366,7 +371,8 @@ def assemble_and_render(clips, tmp, out_path):
             size_mib = os.path.getsize(out_path) // 1024 // 1024
         except OSError:
             size_mib = -1
-        print(f"Файл готов: {out_path} ({size_mib} MiB)")
+        elapsed = time.time() - t_render_start
+        print(f"Файл готов: {out_path} ({size_mib} MiB), рендер {elapsed:.1f} c")
     finally:
         # Закрываем ВСЁ, что зарегистрировали через _track(). На CI это
         # критично: moviepy не закрывает AudioFileClip/VideoFileClip сам,
