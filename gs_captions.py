@@ -139,6 +139,12 @@ def _is_keyword(w):
 
 
 def caption_frame(words, active_idx, font):
+    """Рендер плашки субтитров.
+
+    Обводка 4 px (было 3) + двойная тень вместо одной — субтитры
+    уверенно читаются на светлом фоне (небо, снег), где раньше
+    белый текст «плавал».
+    """
     if not words:
         return Image.new("RGBA", (10, 10), (0, 0, 0, 0))
     lines = wrap_words(words, font)
@@ -163,9 +169,11 @@ def caption_frame(words, active_idx, font):
                 col = CAPTION_KEY
             else:
                 col = CAPTION_IDLE
-            d.text((x + 2, y + 4), w.upper(), font=font, fill=(0, 0, 0, 120))
+            # Двойная тень + толстая обводка: объём и читаемость на светлом фоне.
+            d.text((x + 3, y + 5), w.upper(), font=font, fill=(0, 0, 0, 100))
+            d.text((x + 1, y + 2), w.upper(), font=font, fill=(0, 0, 0, 160))
             d.text((x, y), w.upper(), font=font, fill=col,
-                   stroke_width=3, stroke_fill=(0, 0, 0, 220))
+                   stroke_width=4, stroke_fill=(0, 0, 0, 240))
             x += font.getlength(w.upper() + " ")
             idx += 1
         y += lh
