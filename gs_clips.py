@@ -149,21 +149,15 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
     ok = False
     try:
         mode = i % 4
-        # Ланчос-ресемплинг для зумов: дефолтный бикубик в moviepy даёт
-        # заметное «мыло» на градиентах неба/фонов при 1080p.
         if ZOOM_AMOUNT > 0:
             if mode == 0:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (t / d),
-                                   resizer=Image.LANCZOS)
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (t / d))
             elif mode == 1:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (1 - t / d),
-                                   resizer=Image.LANCZOS)
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (1 - t / d))
             elif mode == 2:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * 0.6 + z * 0.4 * (t / d),
-                                   resizer=Image.LANCZOS)
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * 0.6 + z * 0.4 * (t / d))
             else:
-                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (0.5 + 0.5 * np.sin(np.pi * t / d)),
-                                   resizer=Image.LANCZOS)
+                base = base.resize(lambda t, d=dur, z=ZOOM_AMOUNT: 1 + z * (0.5 + 0.5 * np.sin(np.pi * t / d)))
         dx = int(VIEW_W * PAN_DX_FRACTION) * (1 if mode in (0, 2) else -1)
         dy = int(VIEW_H * PAN_DY_FRACTION) * (1 if i % 2 == 0 else -1)
         base = base.set_position(lambda t, d=dur, x=dx, y=dy:
