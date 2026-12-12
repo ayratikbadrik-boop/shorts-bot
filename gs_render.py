@@ -5,6 +5,10 @@
 #
 # Ducking музыки переведён на нативный sidechaincompress FFmpeg:
 # голосовая дорожка собирается как ключ, музыка приглушается динамически.
+# Один label нельзя потреблять дважды, поэтому голос разделяется asplit:
+# одна ветка идёт в микс, вторая (с apad до длины ролика) — ключом
+# sidechaincompress. Без apad компрессор завершится по концу голоса
+# и музыкальный хвост отрежется.
 
 import os, shutil, subprocess, time
 from PIL import Image
@@ -16,7 +20,13 @@ from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS
                        XF, ZOOM_AMOUNT)
 from gs_sound import make_music, make_pop, make_whoosh
 
+# Раньше дефолт был "slow": на 2 ядрах CI это давало 16+ минут рендера.
+# veryfast при том же CRF почти не теряет в качестве, но в разы быстрее.
+# Переменная RENDER_PRESET в окружении по-прежнему перекрывает этот дефолт.
 RENDER_PRESET = (os.getenv("RENDER_PRESET") or "veryfast").strip().lower()
+
+# Жёсткий потолок итоговой длительности, сек. 0 = не обрезать.
+# Включается переменной MAX_TOTAL_SEC=50 в окружении/workflow.
 MAX_TOTAL_SEC = max(0.0, float(os.getenv("MAX_TOTAL_SEC") or "0"))
 
 
@@ -28,6 +38,8 @@ def _ffmpeg_exe():
         return "ffmpeg"
 
 
+# _run_ffmpeg всегда добавляет путь к ffmpeg первым аргументом —
+# в передаваемых списках его НЕТ (иначе будет дубликат).
 def _run_ffmpeg(args, timeout=900, what="ffmpeg"):
     ff = _ffmpeg_exe()
     try:
@@ -40,7 +52,12 @@ def _run_ffmpeg(args, timeout=900, what="ffmpeg"):
 
 
 def normalize_audio(path):
-    """Финальная обработка звука: cleanup → loudnorm в -14 LUFS."""
+    """Финальная обработка звука: cleanup → loudnorm в -14 LUFS.
+
+    Порядок фильтров ВАЖЕН: highpass → lowpass → acompressor → loudnorm.
+    Компрессор идёт ДО loudnorm: иначе loudnorm «съест» динамику.
+    -c:v copy — видео не перекодируется, время — секунды.
+    """
     if not os.path.exists(path):
         return
     ff = _ffmpeg_exe()
@@ -81,6 +98,7 @@ def normalize_audio(path):
 
 
 def _render_scene(clip, path):
+    # Промежуточный рендер сцены: качество с запасом (crf 14), пресет быстрый.
     clip.write_videofile(
         path, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
         audio_bitrate="192k", preset="veryfast", threads=os.cpu_count(),
@@ -89,7 +107,7 @@ def _render_scene(clip, path):
 
 
 def _make_tail(tmp):
-    """Хвост петли: зум первого кадра через zoompan."""
+    """Хвост петли: зум первого кадра через zoompan — вместо moviepy-resize."""
     src = os.path.join(tmp, "loop_tail.png")
     fade = min(0.4, LOOP_TAIL / 2)
     frames = max(1, int(round(LOOP_TAIL * RENDER_FPS)))
@@ -108,6 +126,7 @@ def _make_tail(tmp):
 
 
 def _make_bar(tmp):
+    """Жёлтая полоска-прогресс: статичный PNG, сдвигается overlay-выражением."""
     p = os.path.join(tmp, "bar.png")
     Image.new("RGB", (VIEW_W, PROGRESS_HEIGHT), (255, 210, 0)).save(p)
     return p
@@ -118,10 +137,9 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
                                whoosh_path, whooshes, duck_amount=MUSIC_DUCK):
     """Микс с нативным sidechain ducking.
 
-    Голосовые дорожки сцен собираются в единый voice-поток.
-    Этот voice-поток служит sidechain-ключом для музыки: когда есть голос,
-    sidechaincompress приглушает музыку. Затем voice и уже приглушённая
-    музыка смешиваются вместе с pop/whoosh.
+    Голосовые дорожки сцен собираются в единый voice-поток. Одна ветка
+    голоса идёт в микс, вторая (растянутая apad на всю длину ролика) —
+    sidechain-ключом: где есть голос, музыка приглушается.
     """
     args = ["-y", "-loglevel", "error"]
     voice_inputs = []
@@ -150,15 +168,15 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
         )
         voice_labels.append(f"[{label}]")
 
+    # Сборный голосовой поток.
     n_voice = len(voice_labels)
     if n_voice == 1:
-        voice_mix = f"{voice_labels[0]}anull[voice]"
+        fc.append(f"{voice_labels[0]}anull[vm]")
     else:
-        voice_mix = (f"{''.join(voice_labels)}"
-                     f"amix=inputs={n_voice}:normalize=0:duration=longest[voice]")
-    fc.append(voice_mix)
+        fc.append(f"{''.join(voice_labels)}"
+                  f"amix=inputs={n_voice}:normalize=0:duration=longest[vm]")
 
-    labels = ["[voice]"]
+    labels = []
     idx = len(voice_inputs)
 
     if music_path and os.path.exists(music_path):
@@ -170,12 +188,19 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
         # ratio = 0.55 → 5 (заметное приглушение, близкое к прежнему поведению)
         ratio = max(1, int(round(duck_amount * 9))) if duck_amount > 0 else 8
         if duck_amount > 0:
+            # Один label нельзя потреблять дважды — поэтому asplit.
+            # apad дотягивает ключ до конца ролика, иначе sidechaincompress
+            # завершится по концу голоса и музыкальный хвост отрежется.
+            fc.append("[vm]asplit=2[voice][voice_raw]")
+            fc.append(f"[voice_raw]apad=whole_len={int(total * 44100)}[voice_key]")
             fc.append(
-                f"[music][voice]sidechaincompress="
+                f"[music][voice_key]sidechaincompress="
                 f"threshold=0.03:ratio={ratio}:attack=20:release=400[music_ducked]"
             )
+            labels.append("[voice]")
             labels.append("[music_ducked]")
         else:
+            labels.append("[vm]")
             labels.append("[music]")
         idx += 1
 
@@ -203,6 +228,8 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     head = "".join(labels)
     tail_f = (f"afade=t=out:st={max(0.0, total - 0.5):.3f}:d=0.5,"
               f"atrim=0:{total:.3f},asetpts=N/SR/TB[fa]")
+    # normalize=0 отключает деление громкости на число входов (ffmpeg >= 4.4).
+    # Старые сборки — запасной вариант: обычный amix + компенсация громкости.
     attempts = [
         f"{head}amix=inputs={n_in}:normalize=0:duration=longest[mix];[mix]{tail_f}",
         f"{head}amix=inputs={n_in}:duration=longest[mix];[mix]volume={n_in},{tail_f}",
@@ -246,6 +273,7 @@ def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
                   f"offset={off:.3f}[xt]")
         prev = "[xt]"
     y = VIEW_H - PROGRESS_HEIGHT - PROGRESS_MARGIN
+    # Полоса выезжает слева: x = W*t/total - W (от -W при t=0 до 0 при t=total).
     fc.append(f"{prev}[{bi}:v]overlay=x='{VIEW_W}*t/{total:.3f}-{VIEW_W}'"
               f":y={y}:eof_action=repeat[vb]")
 
@@ -317,6 +345,7 @@ def assemble_and_render(clips, tmp, out_path):
               f"жёстко обрезаю хвост (хвост петли уходит первым)")
         total = MAX_TOTAL_SEC
 
+    # Звук: музыка (ducking делает sidechaincompress в миксе).
     music_path = os.path.join(tmp, "music.wav")
     make_music(total + 0.5, music_path)
 
