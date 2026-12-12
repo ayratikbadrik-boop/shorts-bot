@@ -20,14 +20,33 @@ from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS
                        XF, ZOOM_AMOUNT)
 from gs_sound import make_music, make_pop, make_whoosh
 
+_PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast",
+            "medium", "slow", "slower", "veryslow"}
+
+
+def _env_float(name, default):
+    """Устойчивый парсинг float из env: битое значение — fallback, не краш импорта."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"{name}={raw!r} не число — использую {default}")
+        return default
+
+
 # Раньше дефолт был "slow": на 2 ядрах CI это давало 16+ минут рендера.
 # veryfast при том же CRF почти не теряет в качестве, но в разы быстрее.
 # Переменная RENDER_PRESET в окружении по-прежнему перекрывает этот дефолт.
 RENDER_PRESET = (os.getenv("RENDER_PRESET") or "veryfast").strip().lower()
+if RENDER_PRESET not in _PRESETS:
+    print(f"RENDER_PRESET={RENDER_PRESET!r} неизвестен — использую veryfast")
+    RENDER_PRESET = "veryfast"
 
 # Жёсткий потолок итоговой длительности, сек. 0 = не обрезать.
 # Включается переменной MAX_TOTAL_SEC=50 в окружении/workflow.
-MAX_TOTAL_SEC = max(0.0, float(os.getenv("MAX_TOTAL_SEC") or "0"))
+MAX_TOTAL_SEC = max(0.0, _env_float("MAX_TOTAL_SEC", 0.0))
 
 
 def _ffmpeg_exe():
@@ -99,6 +118,10 @@ def normalize_audio(path):
 
 def _render_scene(clip, path):
     # Промежуточный рендер сцены: качество с запасом (crf 14), пресет быстрый.
+    # preset здесь зафиксирован на veryfast намеренно: сцена рендерится в
+    # crf 14, а финальную сборку потом всё равно делает RENDER_PRESET.
+    # Менять здесь пресет вслед за env не нужно — это замедлит все сцены
+    # без выигрыша в качестве (финальный xfade/overlay всё равно пережмёт).
     clip.write_videofile(
         path, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
         audio_bitrate="192k", preset="veryfast", threads=os.cpu_count(),
@@ -140,6 +163,12 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     Голосовые дорожки сцен собираются в единый voice-поток. Одна ветка
     голоса идёт в микс, вторая (растянутая apad на всю длину ролика) —
     sidechain-ключом: где есть голос, музыка приглушается.
+
+    ВАЖНО: fc содержит producer-фильтры для всех меток, которые потом
+    потребляет amix ([voice], [music_ducked], [pf0], [wf0] и т.д.).
+    Раньше эти producer'ы собирались в fc, но в filter_complex не попадали —
+    ffmpeg падал с 'Invalid stream specifier: voice', потому что amix
+    ссылался на поток, которого в том же графе нет.
     """
     args = ["-y", "-loglevel", "error"]
     voice_inputs = []
@@ -224,15 +253,26 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     _fx(pop_path, pops, "p")
     _fx(whoosh_path, whooshes, "w")
 
-    n_in = len(labels)
-    head = "".join(labels)
     tail_f = (f"afade=t=out:st={max(0.0, total - 0.5):.3f}:d=0.5,"
               f"atrim=0:{total:.3f},asetpts=N/SR/TB[fa]")
+
+    prefix = ";".join(fc) + ";" if fc else ""
+
+    # Если микшировать не с чем (нет музыки и эффектов) — гоним голос напрямую.
+    if not labels:
+        _run_ffmpeg(args + ["-filter_complex", f"{prefix}[vm]{tail_f}",
+                            "-map", "[fa]", "-ar", "44100", "-ac", "2",
+                            "-c:a", "pcm_s16le", out_wav],
+                    what="микс звука (только голос)")
+        return
+
+    n_in = len(labels)
+    head = "".join(labels)
     # normalize=0 отключает деление громкости на число входов (ffmpeg >= 4.4).
     # Старые сборки — запасной вариант: обычный amix + компенсация громкости.
     attempts = [
-        f"{head}amix=inputs={n_in}:normalize=0:duration=longest[mix];[mix]{tail_f}",
-        f"{head}amix=inputs={n_in}:duration=longest[mix];[mix]volume={n_in},{tail_f}",
+        f"{prefix}{head}amix=inputs={n_in}:normalize=0:duration=longest[mix];[mix]{tail_f}",
+        f"{prefix}{head}amix=inputs={n_in}:duration=longest[mix];[mix]volume={n_in},{tail_f}",
     ]
     last_err = None
     for expr in attempts:
