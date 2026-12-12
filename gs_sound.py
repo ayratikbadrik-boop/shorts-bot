@@ -107,21 +107,35 @@ def make_pop(path, sr=44100):
 
 
 def make_whoosh(path, sr=44100):
-    dur = 0.35
+    """Sine-sweep whoosh: мягкий музыкальный переход вместо шума.
+
+    Свип от 900 Гц вниз до 180 Гц за 0.5 с. Звучит как «вдох» —
+    плавное скольжение частоты, без резких шумовых всплесков.
+    Добавлена лёгкая вторая гармоника (0.25) для «телесности»,
+    медленный fade-in (60 мс) и fade-out (120 мс) — края мягкие.
+
+    Заменяет штатный шумовой whoosh, который звучал жёстко на
+    стыках сцен. Формула экспоненциального свипа:
+        phase = 2π·f₀·(k^t - 1)/ln(k), где k = (f_end/f_start)^(1/dur)
+    """
+    dur = 0.5
     n = int(sr * dur)
     t = np.linspace(0, dur, n, endpoint=False)
-    rng = np.random.RandomState(13)
-    noise = rng.randn(n)
-    smooth = np.convolve(noise, np.ones(60) / 60, mode="same")
-    env = np.exp(-((t - dur / 2) / (dur / 3.2)) ** 2)
-    # 20 мс fade-in: убирает высокочастотный «тик» в самом начале,
-    # когда envelope ещё не нулевой. Финальный хвост не трогаем.
-    fade_in = min(n, int(0.02 * sr))
+    f_start, f_end = 900.0, 180.0
+    k = (f_end / f_start) ** (1.0 / dur)
+    phase = 2 * np.pi * f_start * (k ** t - 1) / np.log(k)
+    sig = np.sin(phase)
+    sig += 0.25 * np.sin(2 * phase)
+    env = np.exp(-((t - dur * 0.45) / (dur / 2.8)) ** 2)
+    fade_in = int(0.06 * sr)
+    fade_out = int(0.12 * sr)
     if fade_in > 0:
         env[:fade_in] *= np.linspace(0.0, 1.0, fade_in)
-    sig = smooth * env * 1.6
+    if fade_out > 0:
+        env[-fade_out:] *= np.linspace(1.0, 0.0, fade_out)
+    sig = sig * env
     peak = float(np.max(np.abs(sig))) or 1.0
-    sig = sig / peak * 0.7
+    sig = sig / peak * 0.55
     pcm = (np.stack([sig, sig], axis=1) * 32767).astype(np.int16)
     with wave.open(path, "wb") as w:
         w.setnchannels(2)
