@@ -134,7 +134,7 @@ RENDER_BUFSIZE = _clean_env("RENDER_BUFSIZE") or "28M"
 # Раньше MAX_TOTAL_SEC задавался в workflow, но нигде не читался —
 # при 6 сценах по 14 с ролик мог уйти за 60 с и перестать быть Short'ом.
 # gs_render.py должен импортировать MAX_TOTAL_SEC отсюда и делать ffmpeg -t.
-MAX_TOTAL_SEC = max(10, min(58, _safe_int("MAX_TOTAL_SEC", "50")))
+MAX_TOTAL_SEC = max(10, min(60, _safe_int("MAX_TOTAL_SEC", "58")))
 
 AUDIO_HIGHPASS_HZ = _safe_int("AUDIO_HIGHPASS_HZ", "80")
 AUDIO_LOWPASS_HZ = _safe_int("AUDIO_LOWPASS_HZ", "12000")
