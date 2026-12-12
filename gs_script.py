@@ -496,6 +496,15 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
 
 
 def make_scenes_en(scenes):
+    """Перевод сцен на английский: 3 попытки с диагностикой каждой.
+
+    Раньше функция сдавалась после одного ретрая и во всех ветках провала
+    возвращала None молча — на YouTube тихо уходила русская версия.
+    Теперь каждая попытка называет причину: не JSON / не то число сцен /
+    сцены без текста / отказ модели. max_tokens поднят: переведённый
+    JSON длиннее русского, при 2200 токенах возможна обрезка ответа
+    (обрезанный JSON не парсится — это была самая вероятная причина).
+    """
     ru = json.dumps(scenes, ensure_ascii=False)
     prompt = f"""Here is a kids' educational short video script (JSON):
 {ru}
@@ -509,28 +518,40 @@ Return ONLY a JSON array of {len(scenes)} objects."""
         sys_msg = "You are a translator for children's educational videos. Answer ONLY with valid JSON."
         if strict:
             sys_msg += " FIRST character must be [, LAST — ]."
-        return gpt(sys_msg, prompt, max_tokens=2200, temperature=0.4)
+        return gpt(sys_msg, prompt, max_tokens=3000, temperature=0.4)
 
-    try:
-        raw = ask(False)
+    out = None
+    last_reason = "неизвестно"
+    for attempt in range(3):
+        try:
+            raw = ask(strict=(attempt > 0))
+        except Exception as e:
+            last_reason = f"ошибка запроса: {str(e)[:80]}"
+            print(f"  EN-перевод: попытка {attempt + 1} не удалась — {last_reason}")
+            continue
         if looks_like_refusal(raw):
-            raw = ""
+            last_reason = "отказ модели"
+            print(f"  EN-перевод: попытка {attempt + 1} — отказ модели")
+            continue
         out = _parse_scene_array(raw)
         if not out:
-            print("Английский перевод не в JSON, переспрашиваю...")
-            raw = ask(True)
-            if looks_like_refusal(raw):
-                raw = ""
-            out = _parse_scene_array(raw)
-    except Exception as e:
-        print(f"Английский сценарий не вышел ({str(e)[:80]})")
-        return None
+            last_reason = "ответ не в JSON"
+            print(f"  EN-перевод: попытка {attempt + 1} — {last_reason}")
+            continue
+        if len(out) != len(scenes):
+            last_reason = f"вернулось сцен {len(out)} вместо {len(scenes)}"
+            print(f"  EN-перевод: попытка {attempt + 1} — {last_reason}")
+            out = None
+            continue
+        if not all(isinstance(s, dict) and isinstance(s.get("text"), str)
+                   and s["text"].strip() for s in out):
+            last_reason = "сцены без текста"
+            print(f"  EN-перевод: попытка {attempt + 1} — {last_reason}")
+            out = None
+            continue
+        break
     if not out:
-        return None
-    if len(out) != len(scenes):
-        return None
-    if not all(isinstance(s, dict) and isinstance(s.get("text"), str)
-               and s["text"].strip() for s in out):
+        print(f"EN-перевод: не удался за 3 попытки ({last_reason}) — YouTube пойдёт с русской")
         return None
     for s in out:
         s["text"] = (s.get("text") or "").replace("+", "")
