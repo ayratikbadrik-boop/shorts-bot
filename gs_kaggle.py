@@ -469,32 +469,51 @@ def _push_kernel(api, user, slug, code):
         raise RuntimeError("не удалось запушить ядро: предыдущие версии не освободились")
 
 
+def _extract_status(st):
+    """Достаёт строку статуса из любого формата ответа kernels_status().
+
+    Разные версии пакета kaggle возвращают: dict с полем 'status',
+    объект с атрибутом .status, или enum. Все варианты сводим к строке
+    в нижнем регистре — раньше код вызывал .lower() прямо на объекте
+    KernelWorkerStatus и падал с AttributeError, вылетая из цикла
+    ожидания (ядро при этом продолжало работать впустую).
+    """
+    if st is None:
+        return ""
+    if isinstance(st, dict):
+        st = st.get("status")
+    else:
+        st = getattr(st, "status", st)
+    if st is None:
+        return ""
+    if hasattr(st, "value"):          # enum → его строковое значение
+        st = st.value
+    return str(st).strip().lower()
+
+
 def _wait_kernel(api, user, slug, deadline_min):
     """Пулинг статуса ядра. Возвращает 'complete' / 'error' / 'timeout'.
 
-    API kaggle менял сигнатуру: в новых версиях kernels_status() принимает
-    один аргумент 'user/slug', в старых — два (user, slug). Пробуем новый
-    формат, при TypeError откатываемся на старый — иначе каждая попытка
-    падает в общий except и цикл выгорает всё окно ожидания впустую
-    (ядро при этом отрабатывает нормально, а раннер отдаёт ложный timeout).
-
+    Разные версии kaggle: kernels_status('user/slug') или
+    kernels_status(user, slug) — пробуем оба формата.
     409 при статус-запросе — сервер занят предыдущей версией ядра,
-    это не фатально, продолжаем ждать.
+    ждём дальше. Любая ошибка статуса не прерывает ожидание: ядро
+    может нормально дойти до complete, даже если API флапает.
 
-    Статусы 'cancel_acknowledged'/'cancel_requested' — Kaggle отдаёт их
-    как enum-строки; после .lower() там подчёркивания, которых нет в
-    старом точном сравнении. Используем подстроку 'cancel', чтобы ловить
-    любую формулировку.
+    Статусы 'cancel_acknowledged'/'cancel_requested' ловим подстрокой
+    'cancel' — после .lower() там подчёркивания, которых нет в точном
+    сравнении.
     """
     t0 = time.time()
     budget = deadline_min * 60
+    last_status = ""
     while time.time() - t0 < budget:
         try:
             try:
                 st = api.kernels_status(f"{user}/{slug}")   # новые версии kaggle
             except TypeError:
                 st = api.kernels_status(user, slug)          # старые версии kaggle
-            status = getattr(st, "status", None) or (st.get("status") if isinstance(st, dict) else None)
+            status = _extract_status(st)
         except Exception as e:
             msg = str(e)
             if "409" in msg:
@@ -503,8 +522,10 @@ def _wait_kernel(api, user, slug, deadline_min):
             print(f"Kaggle: статус недоступен ({type(e).__name__}: {msg[:80]})")
             time.sleep(30)
             continue
-        status = (status or "").lower()
-        if status == "complete" or "complete" in status:
+        if status and status != last_status:
+            print(f"Kaggle: статус ядра — {status}")
+            last_status = status
+        if "complete" in status:
             return "complete"
         if "error" in status or "cancel" in status:
             return "error"
