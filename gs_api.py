@@ -20,6 +20,15 @@ _DEFAULT_FALLBACK_PROMPT = (
     "добрые персонажи, простые формы"
 )
 
+# FIX: fallback-эндпоинты для GPT. GitHub Actions иногда не может
+# достучаться до ai.api.cloud.yandex.net (Network is unreachable).
+# llm.api.cloud.yandex.net — нативный эндпоинт YandexGPT, часто доступен
+# там, где первый заблокирован. Порядок: сначала GPT_URL из env/конфига,
+# потом резервные.
+_GPT_URL_FALLBACKS = [
+    "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
+]
+
 
 def _check_credentials() -> None:
     if not FOLDER:
@@ -48,6 +57,16 @@ def _retry_after_seconds(
     return default
 
 
+def _is_connection_error(exc: Exception) -> bool:
+    """True для ошибок, при которых хост недоступен на уровне TCP."""
+    if isinstance(exc, requests.ConnectionError):
+        s = str(exc).lower()
+        return any(m in s for m in ("network is unreachable", "failed to establish",
+                                    "name or service not known", "nodename nor servname",
+                                    "connection refused", "connection timed out"))
+    return False
+
+
 def _post_with_retry(
     url: str,
     payload: dict,
@@ -56,57 +75,86 @@ def _post_with_retry(
     parser: Callable[[requests.Response], Any],
     max_attempts: int = 3,
     timeout_per_attempt: int = 120,
+    url_fallbacks: Optional[List[str]] = None,
 ) -> Any:
+    """POST с повторами и автоматическим fallback между эндпоинтами.
+
+    FIX: если первичный URL недоступен на уровне TCP (Network is
+    unreachable), пробуем резервные из url_fallbacks. Это критично для
+    GitHub Actions, где ai.api.cloud.yandex.net может быть заблокирован,
+    а llm.api.cloud.yandex.net — доступен.
+    """
     _check_credentials()
+
+    all_urls = [url] + [u for u in (url_fallbacks or []) if u and u != url]
     last_err = "нет ответа"
     t_all = time.time()
 
-    for attempt in range(1, max_attempts + 1):
-        remaining = HARD_DEADLINE_SEC - (time.time() - t_all)
-        if remaining <= 0:
-            raise RuntimeError(
-                f"{label}: общий дедлайн {HARD_DEADLINE_SEC} с истёк за "
-                f"{time.time() - t_all:.0f} с. Причина: {last_err}"
-            )
+    for url_idx, current_url in enumerate(all_urls):
+        is_fallback = url_idx > 0
+        # На резервный эндпоинт даём меньше попыток, чтобы не растягивать
+        # общий дедлайн, если и он недоступен.
+        attempts_for_url = max_attempts if not is_fallback else 1
+        if is_fallback:
+            print(f"  {label}: переключаюсь на резервный эндпоинт {current_url}")
 
-        t_att = time.time()
-        r: Optional[requests.Response] = None
-        try:
-            r = requests.post(
-                url,
-                headers=HEADERS,
-                json=payload,
-                timeout=min(timeout_per_attempt, remaining),
-            )
-            if r.status_code == 200:
-                try:
-                    result = parser(r)
-                except ValueError as e:
-                    last_err = str(e) or "HTTP 200, но невалидный ответ API"
-                else:
-                    print(
-                        f"  {label}: OK за {time.time() - t_att:.2f} c "
-                        f"(суммарно {time.time() - t_all:.2f} c)"
-                    )
-                    return result
-            elif 400 <= r.status_code < 500 and r.status_code != 429:
-                raise RuntimeError(f"{label} HTTP {r.status_code}: {r.text[:300]}")
-            else:
-                last_err = f"HTTP {r.status_code}: {r.text[:200]}"
-        except requests.RequestException as e:
-            last_err = f"сеть: {e}"
-
-        print(
-            f"  {label}: попытка {attempt}/{max_attempts} не удалась за "
-            f"{time.time() - t_att:.2f} c — {last_err}"
-        )
-        if attempt < max_attempts:
+        for attempt in range(1, attempts_for_url + 1):
             remaining = HARD_DEADLINE_SEC - (time.time() - t_all)
             if remaining <= 0:
-                break
-            wait = min(_retry_after_seconds(r, default=3), remaining)
-            print(f"  ждём {wait:.1f} c...")
-            time.sleep(wait)
+                raise RuntimeError(
+                    f"{label}: общий дедлайн {HARD_DEADLINE_SEC} с истёк за "
+                    f"{time.time() - t_all:.0f} с. Причина: {last_err}"
+                )
+
+            t_att = time.time()
+            r: Optional[requests.Response] = None
+            try:
+                r = requests.post(
+                    current_url,
+                    headers=HEADERS,
+                    json=payload,
+                    timeout=min(timeout_per_attempt, remaining),
+                )
+                if r.status_code == 200:
+                    try:
+                        result = parser(r)
+                    except ValueError as e:
+                        last_err = str(e) or "HTTP 200, но невалидный ответ API"
+                    else:
+                        print(
+                            f"  {label}: OK за {time.time() - t_att:.2f} c "
+                            f"(суммарно {time.time() - t_all:.2f} c)"
+                        )
+                        return result
+                elif 400 <= r.status_code < 500 and r.status_code != 429:
+                    raise RuntimeError(f"{label} HTTP {r.status_code}: {r.text[:300]}")
+                else:
+                    last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+            except requests.RequestException as e:
+                last_err = f"сеть: {e}"
+                # FIX: при connection-ошибке сразу уходим на следующий
+                # эндпоинт, не тратя попытки на заведомо недоступный хост.
+                if _is_connection_error(e):
+                    print(f"  {label}: {current_url} недоступен ({last_err[:120]})")
+                    if is_fallback:
+                        # уже на резервном — дальше некуда
+                        break
+                    # переходим к следующему url из all_urls
+                    break
+            except RuntimeError:
+                raise
+
+            print(
+                f"  {label}: попытка {attempt}/{attempts_for_url} не удалась за "
+                f"{time.time() - t_att:.2f} c — {last_err}"
+            )
+            if attempt < attempts_for_url:
+                remaining = HARD_DEADLINE_SEC - (time.time() - t_all)
+                if remaining <= 0:
+                    break
+                wait = min(_retry_after_seconds(r, default=3), remaining)
+                print(f"  ждём {wait:.1f} c...")
+                time.sleep(wait)
 
     raise RuntimeError(
         f"{label}: попытки кончились за {time.time() - t_all:.2f} c. "
@@ -117,15 +165,6 @@ def _post_with_retry(
 def _parse_gpt_response(
     r: requests.Response, strict_truncation: bool = False
 ) -> str:
-    """FIX: `finish_reason=length` теперь может валить попытку.
-
-    Старое поведение (strict_truncation=False) — warning и возврат
-    усечённого текста. Это правильно для free-text (заголовки, описания),
-    но если вызывающий парсит JSON — усечённый JSON даст непонятную
-    ошибку глубоко в caller'е. `strict_truncation=True` превращает
-    усечение в ValueError → _post_with_retry сделает retry (может помочь,
-    если причина — случайный «дополнительный» токен).
-    """
     try:
         j = r.json()
         content = j["choices"][0]["message"]["content"]
@@ -154,10 +193,10 @@ def gpt(
     *,
     strict_truncation: bool = False,
 ) -> str:
-    """Вызов YandexGPT.
+    """Вызов YandexGPT с автоматическим fallback между эндпоинтами.
 
-    ``strict_truncation=True`` — усечённый ответ считается ошибкой и
-    ретраится. Включайте, если результат парсится как JSON.
+    Если GPT_URL недоступен (Network is unreachable в GitHub Actions),
+    автоматически пробует llm.api.cloud.yandex.net.
     """
     payload = {
         "model": f"gpt://{FOLDER}/yandexgpt-5.1",
@@ -172,7 +211,13 @@ def gpt(
     def _parser(r: requests.Response) -> str:
         return _parse_gpt_response(r, strict_truncation=strict_truncation)
 
-    return _post_with_retry(GPT_URL, payload, label="YandexGPT", parser=_parser)
+    return _post_with_retry(
+        GPT_URL,
+        payload,
+        label="YandexGPT",
+        parser=_parser,
+        url_fallbacks=_GPT_URL_FALLBACKS,
+    )
 
 
 def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
