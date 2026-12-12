@@ -66,7 +66,7 @@ HF_ANIM_DEADLINE_SEC = _env_float("HF_ANIM_DEADLINE_SEC", 180.0)
 
 # ---------- ART-санитизация промтов ----------
 
-# Имя реального человека: два и более слова с заглавной буквы подряд,
+# Имя реального человека: два и более слова с заглавной буквой подряд,
 # кириллицей или латиницей («Андрей Макаревич», «Макаревич, Андрей»).
 # Пары слов типа «Новый Год» под паттерн тоже попадают — для ART это
 # безопасно и на картинки не влияет.
@@ -272,7 +272,7 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
     подсчёта ключа кеша, чтобы кешировался обезличенный вариант.
 
     Санитизация каждого источника выполняется ровно один раз: если
-    img_prompt наследуется из master (у сцены нет своего prompt), повторно
+    img_prompt наследуется от master (у сцены нет своего prompt), повторно
     master уже не обрабатываем — иначе в логе дублируется сообщение.
     """
     img_path = os.path.join(tmp, f"img{i}.png")
@@ -604,7 +604,10 @@ def animate_first_scene(image_path, prompt, tmp):
     return None
 
 
-def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
+def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index=0):
+    """Оживлённая сцена поверх готового клипа. cap_index выбирает правильные
+    файлы таймингов субтитров (cap_t{cap_index}.json) и уникальные имена
+    временных плашек — раньше функция обслуживала только сцену 1."""
     dur = source_clip.duration
     anim = VideoFileClip(anim_path)
     ok = False
@@ -621,13 +624,14 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
         except Exception:
             pass
         try:
-            overlays = dynamic_captions(plain_text(text), tmp, "cap0a", dur,
-                                        timing_path=os.path.join(tmp, "cap_t0.json"))
+            overlays = dynamic_captions(plain_text(text), tmp, f"cap{cap_index}a", dur,
+                                        timing_path=os.path.join(tmp, f"cap_t{cap_index}.json"))
         except Exception as e:
-            print(f"Субтитры анимации не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
+            print(f"Субтитры анимации сцены {cap_index + 1} не собрались "
+                  f"({type(e).__name__}: {str(e)[:80]}) — без плашек")
             overlays = []
         layers = [anim, vignette_clip(dur, tmp)] + overlays
-        hook = _hook_overlay(text, dur, tmp, "hook0a", hook_text=hook_text)
+        hook = _hook_overlay(text, dur, tmp, f"hook{cap_index}a", hook_text=hook_text)
         if hook:
             layers.append(hook)
         wm = watermark_clip(dur, tmp)
