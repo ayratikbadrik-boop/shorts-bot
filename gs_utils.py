@@ -1,18 +1,25 @@
 # -*- coding: utf-8 -*-
-# Часть проекта generate_short (разбивка из одного файла)
+# Утилиты для работы с текстом и видео
 
 import re
+from moviepy.editor import VideoFileClip
 
-# Слова, которые GPT любит писать перед двоеточием ("Факт: ...") — это не спикеры.
-# Если такой ярлык встретится, его нужно СРЕЗАТЬ, иначе он попадёт в TTS
-# и субтитры как обычный текст реплики.
+# Слова, которые GPT любит писать перед двоеточием ("Факт: ...") — это не спикеры
 _NOT_SPEAKERS = {"факт", "внимание", "итог", "вывод", "кстати", "совет", "ответ",
-                 "вопрос", "интересно", "важно", "привет", "итак", "например",
-                 "запомни", "секрет", "правда", "фокус", "проверь"}
+                "вопрос", "интересно", "важно", "привет", "итак", "например",
+                "запомни", "секрет", "правда", "фокус", "проверь"}
 
 _SPEAKER_RE = re.compile(
-    r"^([А-ЯЁA-Z][а-яёa-zА-ЯЁa-zA-Z\-]{0,19}(?:\s[А-ЯЁA-Z][а-яёa-zА-ЯЁa-zA-Z\-]{0,19})?)\s*:\s*(.+)$")
+    r"^([А-ЯЁA-Z][а-яёa-zА-ЯЁa-zA-z\-]{0,19}(?:\s[А-ЯЁA-Z][а-яёa-zА-ЯЁa-zA-z\-]{0,19})?)\s*:\s*(.+)$")
 
+def safe_videoclip(path, **kwargs):
+    """Безопасное чтение видеофайла с обрезкой последнего кадра"""
+    clip = VideoFileClip(path, **kwargs)
+    fps = clip.fps or 30
+    dur = clip.duration - 1.0 / fps  # Обрезаем последний кадр
+    if dur > 0.05:
+        clip = clip.subclip(0, dur)
+    return clip
 
 def dialogue_lines(text):
     out = []
@@ -24,16 +31,14 @@ def dialogue_lines(text):
         if m and m.group(1).strip().lower() not in _NOT_SPEAKERS:
             out.append((m.group(1).strip().lower(), m.group(2).strip()))
         elif m and m.group(1).strip().lower() in _NOT_SPEAKERS:
-            # Ярлык-не-спикер ("Факт: ...", "Итог: ...") — срезаем префикс.
+            # Ярлык-не-спикер ("Факт: ...", "Итог: ...") — срезаем префикс
             out.append((None, m.group(2).strip()))
         else:
             out.append((None, line))
     return out
 
-
 def plain_text(text):
     return " ".join(line for _, line in dialogue_lines(text)).replace("+", "")
-
 
 def _scene_hook(text):
     lines = [line for _, line in dialogue_lines(text or "") if line.strip()]
