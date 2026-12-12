@@ -2,24 +2,50 @@
 # Часть проекта generate_short (разбивка из одного файла)
 
 import base64, binascii, io, time
+from typing import Any, Callable, List, Optional
+
 import requests
 from PIL import Image
+
 from gs_config import ART_URL, FOLDER, GPT_URL, HEADERS, PROMPT_LIMIT
 
 # 3 попытки × timeout 120 с + 2 паузы по ≤30 с = 420 с — ровно дедлайн.
 # При превышении — ошибка с понятной причиной, а не «job killed».
 HARD_DEADLINE_SEC = 420
+MIN_PROMPT_LIMIT = 200
+MIN_API_KEY_LEN = 8
+
+QUALITY_BOOST = "яркий мультяшный стиль, без текста"
+
+# Нейтральный fallback для третьей стратегии в _flux_safe.
+# Если домен проекта не про классы — переопределите параметром fallback_prompt.
+_DEFAULT_FALLBACK_PROMPT = (
+    "яркая мультяшная сцена в классе: мягкий свет, тёплые цвета, "
+    "добрые персонажи, простые формы"
+)
 
 
-def _check_credentials():
+def _check_credentials() -> None:
     if not FOLDER:
-        raise RuntimeError("YANDEX_FOLDER_ID не задан — запросы к Yandex Cloud API не имеют смысла")
-    auth = HEADERS.get("Authorization", "")
-    if auth == "Api-Key " or len(auth) <= len("Api-Key ") + 4:
-        raise RuntimeError("YANDEX_API_KEY не задан или слишком короткий — проверь секреты")
+        raise RuntimeError(
+            "YANDEX_FOLDER_ID не задан — запросы к Yandex Cloud API не имеют смысла"
+        )
+    # requests шлёт заголовки регистронезависимо, но dict — нет.
+    auth = HEADERS.get("Authorization") or HEADERS.get("authorization") or ""
+    if not auth.startswith("Api-Key "):
+        raise RuntimeError(
+            "YANDEX_API_KEY не задан — в HEADERS нет 'Authorization: Api-Key ...'"
+        )
+    key = auth[len("Api-Key "):].strip()
+    if len(key) < MIN_API_KEY_LEN:
+        raise RuntimeError(
+            f"YANDEX_API_KEY слишком короткий ({len(key)} симв.) — проверь секреты"
+        )
 
 
-def _retry_after_seconds(r, default=3, cap=30):
+def _retry_after_seconds(
+    r: Optional[requests.Response], default: float = 3, cap: int = 30
+) -> float:
     """P1-4: уважаем Retry-After, если он есть в ответе API."""
     if r is not None:
         ra = r.headers.get("Retry-After")
@@ -28,67 +54,129 @@ def _retry_after_seconds(r, default=3, cap=30):
     return default
 
 
-def gpt(system, prompt, max_tokens=1400, temperature=0.7):
+def _post_with_retry(
+    url: str,
+    payload: dict,
+    *,
+    label: str,
+    parser: Callable[[requests.Response], Any],
+    max_attempts: int = 3,
+    timeout_per_attempt: int = 120,
+) -> Any:
+    """POST с повторами, уважением Retry-After и жёстким общим дедлайном.
+
+    ``parser`` вызывается только на HTTP 200; должен вернуть результат или
+    бросить ``ValueError`` с причиной — тогда попытка считается неудачной
+    и повторяется. 4xx (кроме 429) не ретраятся: это ошибка запроса,
+    а не временная проблема.
+
+    Жёсткость дедлайна обеспечивается тем, что в ``requests.post`` уходит
+    ``timeout=min(timeout_per_attempt, remaining)``. Раньше проверка была
+    только на входе в попытку, и последняя могла вылезти за 420 с.
+    """
     _check_credentials()
-    payload = {"model": f"gpt://{FOLDER}/yandexgpt-5.1", "temperature": temperature,
-               "max_tokens": max_tokens,
-               "messages": [{"role": "system", "content": system},
-                            {"role": "user", "content": prompt}]}
     last_err = "нет ответа"
     t_all = time.time()
-    for attempt in range(3):
-        if time.time() - t_all > HARD_DEADLINE_SEC:
+
+    for attempt in range(1, max_attempts + 1):
+        remaining = HARD_DEADLINE_SEC - (time.time() - t_all)
+        if remaining <= 0:
             raise RuntimeError(
-                f"YandexGPT: общий дедлайн {HARD_DEADLINE_SEC} с истёк за "
-                f"{time.time() - t_all:.0f} с. Причина: {last_err}")
+                f"{label}: общий дедлайн {HARD_DEADLINE_SEC} с истёк за "
+                f"{time.time() - t_all:.0f} с. Причина: {last_err}"
+            )
+
         t_att = time.time()
-        r = None
+        r: Optional[requests.Response] = None
         try:
-            r = requests.post(GPT_URL, headers=HEADERS, json=payload, timeout=120)
+            r = requests.post(
+                url,
+                headers=HEADERS,
+                json=payload,
+                timeout=min(timeout_per_attempt, remaining),
+            )
             if r.status_code == 200:
-                content, finish = None, None
                 try:
-                    j = r.json()
-                    content = j["choices"][0]["message"]["content"]
-                    finish = j["choices"][0].get("finish_reason")
-                except (ValueError, KeyError, IndexError, TypeError):
-                    last_err = "HTTP 200, но невалидный ответ API"
-                if isinstance(content, str) and content.strip():
-                    if finish == "length":
-                        print("  ВНИМАНИЕ: ответ обрезан по лимиту токенов")
-                    print(f"  GPT: OK за {time.time() - t_att:.2f} c "
-                          f"(суммарно {time.time() - t_all:.2f} c)")
-                    return content
-                elif content is not None:
-                    last_err = "пришёл пустой ответ"
+                    result = parser(r)
+                except ValueError as e:
+                    last_err = str(e) or "HTTP 200, но невалидный ответ API"
+                else:
+                    print(
+                        f"  {label}: OK за {time.time() - t_att:.2f} c "
+                        f"(суммарно {time.time() - t_all:.2f} c)"
+                    )
+                    return result
             elif 400 <= r.status_code < 500 and r.status_code != 429:
-                raise RuntimeError(f"YandexGPT HTTP {r.status_code}: {r.text[:300]}")
+                raise RuntimeError(f"{label} HTTP {r.status_code}: {r.text[:300]}")
             else:
                 last_err = f"HTTP {r.status_code}: {r.text[:200]}"
         except requests.RequestException as e:
             last_err = f"сеть: {e}"
-        print(f"  GPT: попытка {attempt + 1} не удалась за "
-              f"{time.time() - t_att:.2f} c — {last_err}")
-        if attempt < 2:
+
+        print(
+            f"  {label}: попытка {attempt}/{max_attempts} не удалась за "
+            f"{time.time() - t_att:.2f} c — {last_err}"
+        )
+        if attempt < max_attempts:
             wait = _retry_after_seconds(r, default=3)
             print(f"  ждём {wait} c...")
             time.sleep(wait)
+
     raise RuntimeError(
-        f"YandexGPT: попытки кончились за {time.time() - t_all:.2f} c. "
-        f"Причина: {last_err}")
+        f"{label}: попытки кончились за {time.time() - t_all:.2f} c. "
+        f"Причина: {last_err}"
+    )
 
 
-QUALITY_BOOST = "яркий мультяшный стиль, без текста"
+def _parse_gpt_response(r: requests.Response) -> str:
+    try:
+        j = r.json()
+        content = j["choices"][0]["message"]["content"]
+        finish = j["choices"][0].get("finish_reason")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        raise ValueError("HTTP 200, но невалидный ответ API")
+    # content=None раньше проваливался между ветками и оставлял last_err
+    # от предыдущей попытки — итоговая ошибка врала о причине.
+    if content is None:
+        raise ValueError("пришёл пустой ответ (content=null)")
+    if not isinstance(content, str):
+        raise ValueError(f"неожиданный тип content: {type(content).__name__}")
+    if not content.strip():
+        raise ValueError("пришёл пустой ответ")
+    if finish == "length":
+        print("  ВНИМАНИЕ: ответ обрезан по лимиту токенов")
+    return content
 
 
-def _compose_prompt(scene_prompt, master, style):
-    """Собирает промт под PROMPT_LIMIT с приоритетом scene > master > style > quality."""
+def gpt(
+    system: str, prompt: str, max_tokens: int = 1400, temperature: float = 0.7
+) -> str:
+    payload = {
+        "model": f"gpt://{FOLDER}/yandexgpt-5.1",
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    return _post_with_retry(
+        GPT_URL, payload, label="YandexGPT", parser=_parse_gpt_response
+    )
+
+
+def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
+    """Собирает промт под PROMPT_LIMIT с приоритетом scene > master > style > quality.
+
+    Если сцена длинная и master/style не влезли — печатает предупреждение,
+    чтобы при отладке «почему картинка не в стиле» не лезть в код.
+    """
     scene = (scene_prompt or "").strip().rstrip(", ")
     master = (master or "").strip().rstrip(", ")
     style = (style or "").strip().rstrip(", ")
     quality = QUALITY_BOOST.strip().rstrip(", ")
 
-    limit = max(200, PROMPT_LIMIT)
+    limit = max(MIN_PROMPT_LIMIT, PROMPT_LIMIT)
     sep = 2
 
     min_master = 50 if master else 0
@@ -96,84 +184,73 @@ def _compose_prompt(scene_prompt, master, style):
     min_quality = 25 if quality else 0
     reserve_tail = min_master + min_style + min_quality + 3 * sep
 
-    parts = []
+    parts: List[str] = []
     used = 0
 
-    def push(chunk, reserve=0, floor=0):
+    def push(chunk: str, reserve: int = 0, floor: int = 0) -> bool:
         nonlocal used
         if not chunk:
-            return
+            return False
         s = sep if parts else 0
         room = limit - used - s - reserve
         if room < floor:
-            return
+            return False
         piece = chunk if len(chunk) <= room else chunk[:room].rstrip(", ")
         if piece:
             parts.append(piece)
             used += s + len(piece)
+            return True
+        return False
 
     scene_cap = max(160, limit - reserve_tail)
     push(scene[:scene_cap].rstrip(", ") if scene else "")
-    push(master, reserve=min_style + min_quality, floor=20)
-    push(style, reserve=min_quality, floor=20)
+    pushed_master = push(master, reserve=min_style + min_quality, floor=20)
+    pushed_style = push(style, reserve=min_quality, floor=20)
     push(quality, floor=15)
+
+    if master and not pushed_master:
+        print("  промт: master не влез, сцена заняла весь бюджет")
+    if style and not pushed_style:
+        print("  промт: style не влез, сцена+master заняли весь бюджет")
 
     return ", ".join(parts)[:limit].rstrip(", ")
 
 
-def flux(prompt, master="", style=""):
-    _check_credentials()
-    limit = max(200, PROMPT_LIMIT)
+def flux(prompt: str, master: str = "", style: str = "") -> bytes:
     full = _compose_prompt(prompt, master, style)
-    last_err = "нет ответа"
-    t_all = time.time()
-    for attempt in range(3):
-        if time.time() - t_all > HARD_DEADLINE_SEC:
-            raise RuntimeError(
-                f"Alice AI ART: общий дедлайн {HARD_DEADLINE_SEC} с истёк за "
-                f"{time.time() - t_all:.0f} с. Причина: {last_err}")
-        t_att = time.time()
-        r = None
+    limit = max(MIN_PROMPT_LIMIT, PROMPT_LIMIT)
+
+    def _parse(r: requests.Response) -> bytes:
         try:
-            r = requests.post(ART_URL, headers=HEADERS, json={
-                "model": f"art://{FOLDER}/aliceai-image-art-3.0", "prompt": full}, timeout=120)
-            if r.status_code == 200:
-                data = None
-                try:
-                    data = base64.b64decode(r.json()["data"][0]["b64_json"])
-                except (ValueError, KeyError, IndexError, TypeError, binascii.Error):
-                    last_err = "HTTP 200, но невалидный ответ API"
-                if data is not None:
-                    try:
-                        img = Image.open(io.BytesIO(data))
-                        img.load()
-                        if img.size[0] < 50 or img.size[1] < 50:
-                            last_err = "пришла картинка меньше 50 px"
-                        else:
-                            print(f"  генерация кадра: OK за "
-                                  f"{time.time() - t_att:.2f} c "
-                                  f"(промт {len(full)}/{limit} симв.)")
-                            return data
-                    except Exception:
-                        last_err = "HTTP 200, но это не изображение"
-            elif 400 <= r.status_code < 500 and r.status_code != 429:
-                raise RuntimeError(f"Alice AI ART HTTP {r.status_code}: {r.text[:300]}")
-            else:
-                last_err = f"HTTP {r.status_code}: {r.text[:200]}"
-        except requests.RequestException as e:
-            last_err = f"сеть: {e}"
-        print(f"  генерация кадра: попытка {attempt + 1} не удалась за "
-              f"{time.time() - t_att:.2f} c — {last_err}")
-        if attempt < 2:
-            wait = _retry_after_seconds(r, default=3)
-            print(f"  ждём {wait} c...")
-            time.sleep(wait)
-    raise RuntimeError(
-        f"Alice AI ART: попытки кончились за {time.time() - t_all:.2f} c. "
-        f"Причина: {last_err}")
+            raw = r.json()
+            data = base64.b64decode(raw["data"][0]["b64_json"])
+        except (ValueError, KeyError, IndexError, TypeError, binascii.Error):
+            raise ValueError("HTTP 200, но невалидный ответ API")
+        try:
+            img = Image.open(io.BytesIO(data))
+            img.load()
+        except Exception:
+            raise ValueError("HTTP 200, но это не изображение")
+        if img.size[0] < 50 or img.size[1] < 50:
+            raise ValueError("пришла картинка меньше 50 px")
+        print(f"  промт {len(full)}/{limit} симв.")
+        return data
+
+    return _post_with_retry(
+        ART_URL,
+        {"model": f"art://{FOLDER}/aliceai-image-art-3.0", "prompt": full},
+        label="Alice AI ART",
+        parser=_parse,
+    )
 
 
-def _flux_safe(prompt, master="", style="", label=""):
+def _flux_safe(
+    prompt: str,
+    master: str = "",
+    style: str = "",
+    label: str = "",
+    fallback_prompt: Optional[str] = None,
+) -> Optional[bytes]:
     """Три стратегии на один кадр.
 
     Первые две попытки сохраняют master и style. Третья — полностью
@@ -182,19 +259,21 @@ def _flux_safe(prompt, master="", style="", label=""):
     master всё равно дописывается к промту через _compose_prompt.
     Ошибка печатается до 300 символов: тело JSON содержит "type" с
     кодом причины — обрезка на 120 символах его прятала.
+
+    ``fallback_prompt`` можно переопределить, если домен проекта не про
+    классы (по умолчанию — нейтральная «классная» сцена).
     """
     scene = (prompt or "").strip()
+    fb = fallback_prompt or _DEFAULT_FALLBACK_PROMPT
     attempts = [
-        (scene, master),
-        (scene[:120], master),
-        ("яркая мультяшная сцена в классе: мягкий свет, тёплые цвета, "
-         "добрые персонажи, простые формы", ""),
+        (scene, master, style),
+        (scene[:120], master, style),
+        (fb, "", ""),
     ]
-    for idx, (p, m) in enumerate(attempts, 1):
+    for idx, (p, m, s) in enumerate(attempts, 1):
         try:
-            return flux(p, m, "" if idx == 3 else style)
+            return flux(p, m, s)
         except Exception as e:
             err = str(e)
             print(f"  {label or 'кадр'}: попытка {idx}/3 ({p[:60]}…) — {err[:300]}")
-            continue
     return None
