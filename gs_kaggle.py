@@ -41,9 +41,6 @@ CODE_HARD_LIMIT = 950_000
 _FRAME_QUALITY_TIERS = [(85, 896), (75, 768), (65, 640), (60, 560)]
 
 # FIX: аварийный tier на случай, если даже минимальный штатный не влез.
-# Раньше _force_payload использовал те же (60, 560), что и последний
-# штатный tier, и генерировал идентичный по размеру код — то есть
-# никогда не помогал, а RuntimeError срабатывал всегда.
 _FORCE_QUALITY, _FORCE_SIDE = 50, 480
 
 _MOTION_SUFFIX = (", the scene stays consistent, the character remains in "
@@ -61,8 +58,6 @@ class KaggleSkipped(Exception):
 
 
 def _env_int(name, default):
-    # FIX: срезаем кавычки/пробелы как в gs_publish._env_int. Раньше
-    # KAGGLE_I2V_STEPS='"40"' уезжал в дефолт с ложным WARN.
     raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
     if not raw:
         return default
@@ -134,13 +129,7 @@ def _frame_b64(path, max_side, quality):
 
 
 def _model_local_dir():
-    """OPT: путь к весам модели, если они залиты как Kaggle Dataset.
-    Позволяет не качать ~5 ГБ с HF при каждом запуске ядра.
-
-    Конвенция: датасет <user>/<slug>, файлы модели лежат в корне
-    датасета → /kaggle/input/<slug>/. Если у вас другая раскладка —
-    задайте KAGGLE_MODEL_DIR с точным путём внутри /kaggle/input/.
-    """
+    """OPT: путь к весам модели, если они залиты как Kaggle Dataset."""
     override = (os.getenv("KAGGLE_MODEL_DIR") or "").strip()
     if override:
         return override
@@ -178,18 +167,6 @@ def _translate_all(items):
 
 
 def _build_payload(items):
-    """Каскад качества по фактическому размеру кода ядра.
-
-    FIX: раньше сравнивали PAYLOAD_BUDGET=700 КБ с суммой base64-строк
-    кадров. После json.dumps + base64.encode всего payload (ещё +33%
-    к base64) реальный размер кода ядра ~953 КБ — уже выше CODE_HARD_LIMIT
-    (950 КБ). То есть каскад никогда не выигрывал, всегда срабатывал
-    _force_payload с минимальным качеством. Теперь кодируем код ядра
-    целиком на каждом tier и сравниваем с лимитом напрямую.
-
-    Возвращает (payload, code) — code уже собран, чтобы не кодировать
-    base64 дважды.
-    """
     translated = _translate_all(items)
     base = _payload_base()
     payload = None
@@ -210,9 +187,6 @@ def _build_payload(items):
 
 def _force_payload(items):
     translated = _translate_all(items)
-    # FIX: (50, 480) сильнее последнего штатного tier (60, 560).
-    # Раньше здесь стояли те же (560, 60) и _force_payload давал
-    # побайтово тот же код — аварийный сценарий не срабатывал.
     frames = [{"img_b64": _frame_b64(p, _FORCE_SIDE, _FORCE_QUALITY),
                "prompt": tp}
               for (p, _), tp in zip(items, translated)]
@@ -234,13 +208,17 @@ def log(*a):
     print(*a, flush=True)
 
 log("GPU:", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "НЕТ")
+if torch.cuda.is_available():
+    try:
+        props = torch.cuda.get_device_properties(0)
+        log(f"GPU RAM: {props.total_memory / 1024**3:.1f} ГБ, "
+            f"CPU RAM: {os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024**3:.1f} ГБ")
+    except Exception:
+        pass
 log(f"конфиг: steps={PAYLOAD['steps']} frames={PAYLOAD['num_frames']} "
     f"{PAYLOAD['width']}x{PAYLOAD['height']} RIFE={'вкл' if PAYLOAD['rife'] else 'выкл'}")
 
-# FIX: ставим только отсутствующие пакеты. Раньше pip install без пина
-# мог перетереть предустановленные в образе Kaggle версии diffusers,
-# и сигнатура decode_timestep или имя LTXImageToVideoPipeline расходились
-# с кодом. Теперь — минимум изменений.
+# FIX: ставим только отсутствующие пакеты.
 def _has(name):
     try:
         __import__(name)
@@ -348,8 +326,6 @@ def rife_2x(frames):
 
 t0 = time.time()
 
-# OPT: если веса LTX залиты как Kaggle Dataset, грузим локально —
-# экономит ~5–10 минут на загрузке с HF при каждом запуске.
 model_path = PAYLOAD.get("local_model_dir") or PAYLOAD["model"]
 if PAYLOAD.get("local_model_dir") and not os.path.isdir(PAYLOAD["local_model_dir"]):
     log(f"local_model_dir {PAYLOAD['local_model_dir']} не найден — "
@@ -357,32 +333,44 @@ if PAYLOAD.get("local_model_dir") and not os.path.isdir(PAYLOAD["local_model_dir
     model_path = PAYLOAD["model"]
 log("загружаю модель", model_path, "...")
 
-# FIX: low_cpu_mem_usage=True — стриминг шардов через accelerate,
-# пик RAM падает с ~13 ГБ до ~4–5 ГБ. Без этого на T4 OOM-killer
-# убивает процесс на ~4/6 checkpoint shards (у Kaggle ~13 ГБ RAM).
-pipe = PipeCls.from_pretrained(
-    model_path,
-    torch_dtype=torch.float16,
-    low_cpu_mem_usage=True,
-)
-
+# FIX: OOM-killer на 4/6 checkpoint shards на T4 (13 ГБ RAM).
+# low_cpu_mem_usage стримит шарды, но пик RAM всё равно ~10 ГБ,
+# потому что ВСЕ веса лежат в RAM перед pipe.to("cuda").
+#
+# device_map="auto" заставляет accelerate размещать каждый слой сразу
+# на GPU (или CPU если GPU не хватает), пик RAM = размер одного шарда
+# (~2 ГБ). Плюс убран pipe.to("cuda") — с device_map он не нужен и
+# конфликтует.
+#
+# Fallback: если device_map не сработал (старая версия diffusers или
+# пайплайн не поддерживает) — переходим на sequential_cpu_offload,
+# он грузит по одному компоненту и пик RAM минимальный (медленнее в 2-3x).
+loaded_with = None
+pipe = None
 try:
-    pipe.to("cuda")
-    log(f"модель полностью на GPU за {time.time() - t0:.0f} c")
-except Exception as e:
-    if "out of memory" in str(e).lower() or "cuda" in str(e).lower():
-        log(f"CUDA OOM при переносе на GPU ({type(e).__name__}) — "
-            f"перезагружаю с model_cpu_offload")
-        del pipe
-        torch.cuda.empty_cache()
+    log("попытка 1: device_map=auto + low_cpu_mem_usage=True")
+    pipe = PipeCls.from_pretrained(
+        model_path,
+        torch_dtype=torch.float16,
+        low_cpu_mem_usage=True,
+        device_map="auto",
+    )
+    loaded_with = "device_map=auto"
+    log(f"модель загружена за {time.time() - t0:.0f} c (device_map=auto)")
+except Exception as e1:
+    log(f"device_map=auto не сработал ({type(e1).__name__}: {str(e1)[:200]}) — "
+        f"пробую sequential_cpu_offload")
+    try:
         pipe = PipeCls.from_pretrained(
             model_path,
             torch_dtype=torch.float16,
             low_cpu_mem_usage=True,
         )
-        pipe.enable_model_cpu_offload()
-        log(f"модель с CPU-offload за {time.time() - t0:.0f} c")
-    else:
+        pipe.enable_sequential_cpu_offload()
+        loaded_with = "sequential_cpu_offload"
+        log(f"модель загружена за {time.time() - t0:.0f} c (sequential offload)")
+    except Exception as e2:
+        log(f"sequential_cpu_offload тоже не сработал ({type(e2).__name__}: {str(e2)[:200]})")
         raise
 
 try:
@@ -436,9 +424,11 @@ for idx, item in enumerate(PAYLOAD["frames"]):
         log(f"клип {idx + 1} не удался: {type(e).__name__}: {str(e)[:200]}")
 
 with open("batch_result.json", "w") as f:
-    json.dump({"results": results, "fps_out": PAYLOAD["fps_out"]}, f,
+    json.dump({"results": results, "fps_out": PAYLOAD["fps_out"],
+               "loaded_with": loaded_with}, f,
               ensure_ascii=False, indent=1)
-log("Готово:", sum(1 for r in results if r["ok"]), "из", len(results))
+log("Готово:", sum(1 for r in results if r["ok"]), "из", len(results),
+    f"(loaded_with={loaded_with})")
 """
 
 
@@ -459,11 +449,6 @@ def _api():
         from kaggle.api.kaggle_api_extended import KaggleApi
     except ImportError:
         raise KaggleSkipped("пакет kaggle не установлен")
-    # FIX: setdefault не перезаписывает уже существующие в окружении
-    # переменные. Если у пользователя в ~/.bashrc или в env контейнера
-    # лежали старые/чужие KAGGLE_USERNAME/KAGGLE_KEY — api.authenticate()
-    # падал на 401/403, и это выглядело как «Kaggle не подключается».
-    # Присваиваем жёстко те значения, которые видит раннер.
     os.environ["KAGGLE_USERNAME"] = user
     os.environ["KAGGLE_KEY"] = key
     api = KaggleApi()
@@ -473,19 +458,12 @@ def _api():
 
 def _push_kernel(api, user, slug, code):
     with tempfile.TemporaryDirectory() as kd:
-        # OPT: если задан KAGGLE_MODEL_DATASET — подключаем его как источник.
-        # Ядро увидит веса в /kaggle/input/<slug>/ без загрузки с HF.
         dataset_sources = []
         ds = (os.getenv("KAGGLE_MODEL_DATASET") or "").strip()
         if ds:
             dataset_sources.append(ds)
         meta = {
             "id": f"{user}/{slug}",
-            # FIX: Kaggle генерирует URL-слаг из поля "title", а не из "id".
-            # Если title не задан — Kaggle берёт его из дефолта и слаг
-            # получается другим, чем в id. При повторном пуше Kaggle
-            # воспринимает это как создание нового ядра с занятым именем
-            # и возвращает 409 Conflict. Явно дублируем slug в title.
             "title": slug,
             "licenses": [{"name": "apache-2.0"}],
             "language": "python",
@@ -510,15 +488,11 @@ def _push_kernel(api, user, slug, code):
                 return
             except Exception as e:
                 msg = str(e)
-                # FIX: 409 — конфликт слага или параллельный пуш.
                 if "409" in msg or "conflict" in msg.lower():
                     print(f"Kaggle: 409 (предыдущая версия ещё работает), "
                           f"жду 60 с ({attempt + 1}/3)")
                     time.sleep(60)
                     continue
-                # FIX: 400 по размеру кода — раньше просто пробрасывалось,
-                # и пользователь видел «непонятную» ошибку Kaggle API.
-                # Теперь явно сообщаем причину.
                 low = msg.lower()
                 if "400" in msg and ("megabyte" in low or "size" in low
                                      or "too large" in low or "payload" in low):
@@ -527,8 +501,6 @@ def _push_kernel(api, user, slug, code):
                         f"({len(code) // 1024} КБ > лимита 1 МБ). "
                         f"Уменьшите батч кадров или агрессивнее сжимайте их."
                     ) from e
-                # FIX: 401/403 — проблема с ключами. Даём понятный текст
-                # вместо голого стектрейса от Kaggle API.
                 if "401" in msg or "403" in msg or "unauthor" in low or "forbidden" in low:
                     raise RuntimeError(
                         f"Kaggle отклонил ключи (401/403). Проверьте "
@@ -540,15 +512,7 @@ def _push_kernel(api, user, slug, code):
 
 
 def _extract_status(st):
-    """Достаёт строковое имя статуса ядра.
-
-    FIX: в текущей версии kaggle API `status` — это IntEnum, где
-    .value = 0/1/2/3 (queued/running/complete/error). Старый код
-    возвращал str(.value) → "0", "1", и _wait_kernel не узнавал
-    ни complete, ни error, уходя в timeout. Теперь приоритет:
-    .name (строка, "QUEUED"/"RUNNING"/"COMPLETE"/"ERROR") → .value
-    (если это StrEnum или старая версия kaggle) → str(st).
-    """
+    """Достаёт строковое имя статуса ядра (IntEnum → .name)."""
     if st is None:
         return ""
     if isinstance(st, dict):
@@ -557,11 +521,9 @@ def _extract_status(st):
         st = getattr(st, "status", st)
     if st is None:
         return ""
-    # Сначала .name — у IntEnum это "QUEUED"/"RUNNING"/"COMPLETE"/"ERROR".
     name = getattr(st, "name", None)
     if name:
         return str(name).strip().lower()
-    # Потом .value — на случай, если это StrEnum или старая версия kaggle.
     val = getattr(st, "value", None)
     if val is not None:
         return str(val).strip().lower()
@@ -569,33 +531,29 @@ def _extract_status(st):
 
 
 def _dump_kernel_log(api, user, slug, tail_chars=3000):
-    """FIX: при error/таймауте тянем хвост лога + batch_result.json.
-    batch_result содержит per-clip ошибки — раньше они были видны
-    только если ядро дошло до записи файла, а на error-статусе мы
-    сюда попадали без этого контекста.
+    """FIX: ищем ЛЮБОЙ *.log в output, а не только три захардкоженных имени.
+
+    kaggle>=1.8 складывает лог в {slug}.log (например
+    "shorts-i2v-runner.log"), поэтому старый поиск runner.log / log.txt /
+    output.log всегда возвращал «не найден», и мы не видели причину падения.
     """
     try:
         with tempfile.TemporaryDirectory() as td:
-            # FIX: в kaggle>=1.8 сигнатура kernels_output(kernel, path=...),
-            # где kernel — строка "user/slug". Старый вызов
-            # api.kernels_output(user, slug, path=td) давал
-            # TypeError: got multiple values for argument 'path'.
             api.kernels_output(f"{user}/{slug}", path=td)
-            # хвост лога
-            log_found = False
-            for name in ("runner.log", "log.txt", "output.log"):
-                p = os.path.join(td, name)
-                if os.path.exists(p):
-                    with open(p, encoding="utf-8", errors="ignore") as f:
-                        tail = f.read()[-tail_chars:]
-                    print(f"Kaggle: хвост лога ядра ({name}, последние "
-                          f"{tail_chars} симв.):\n{tail}")
-                    log_found = True
-                    break
-            if not log_found:
-                print(f"Kaggle: лог ядра не найден среди output (файлы: "
-                      f"{os.listdir(td)[:20]})")
-            # per-clip ошибки
+            files = os.listdir(td) if os.path.isdir(td) else []
+            print(f"Kaggle: файлы в output ядра: {files[:20]}")
+
+            log_candidates = [os.path.join(td, f) for f in files if f.endswith(".log")]
+            if log_candidates:
+                log_path = max(log_candidates, key=lambda p: os.path.getsize(p))
+                with open(log_path, encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                tail = content[-tail_chars:]
+                print(f"Kaggle: хвост лога ядра ({os.path.basename(log_path)}, "
+                      f"последние {tail_chars} симв.):\n{tail}")
+            else:
+                print(f"Kaggle: лог ядра не найден среди output (файлы: {files[:20]})")
+
             br = os.path.join(td, "batch_result.json")
             if os.path.exists(br):
                 try:
@@ -614,11 +572,7 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
 
 
 def _wait_kernel(api, user, slug, deadline_min):
-    """Пулинг статуса ядра. Возвращает 'complete' / 'error' / 'timeout'.
-
-    FIX: порядок проверок — сначала error/cancel, потом complete.
-    Иначе гипотетический статус 'complete_with_errors' уйдёт в success.
-    """
+    """Пулинг статуса ядра."""
     t0 = time.time()
     budget = max(60, deadline_min * 60)
     last_status = ""
@@ -640,8 +594,6 @@ def _wait_kernel(api, user, slug, deadline_min):
         if status and status != last_status:
             print(f"Kaggle: статус ядра — {status}")
             last_status = status
-        # FIX: сначала ошибки/отмены — иначе 'complete_*' с ошибкой
-        # может пройти как успех.
         if "error" in status or "cancel" in status:
             _dump_kernel_log(api, user, slug)
             return "error"
@@ -653,7 +605,6 @@ def _wait_kernel(api, user, slug, deadline_min):
 
 def _pull_output(api, user, slug, dst):
     os.makedirs(dst, exist_ok=True)
-    # FIX: в kaggle>=1.8 сигнатура kernels_output(kernel, path=...).
     api.kernels_output(f"{user}/{slug}", path=dst)
 
 
@@ -678,8 +629,6 @@ def animate_scenes_batch(items, out_dir):
                 f"{CODE_HARD_LIMIT // 1024} КБ — слишком много или больших кадров в батче")
     _push_kernel(api, user, slug, code)
 
-    # FIX: max(1, ...) — при KAGGLE_MAX_WAIT_MIN=0 раньше был мгновенный
-    # timeout (бюджет 0, цикл не выполняется ни разу).
     deadline_min = max(1, _env_int("KAGGLE_MAX_WAIT_MIN", 45))
     status = _wait_kernel(api, user, slug, deadline_min)
     if status != "complete":
@@ -698,6 +647,8 @@ def animate_scenes_batch(items, out_dir):
         for r in res.get("results", []):
             if not r.get("ok"):
                 print(f"Kaggle: клип {r.get('i')} не удался в ядре: {r.get('err')}")
+        if res.get("loaded_with"):
+            print(f"Kaggle: модель загружена через {res['loaded_with']}")
 
         os.makedirs(out_dir, exist_ok=True)
         out_paths = []
