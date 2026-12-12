@@ -15,6 +15,9 @@ HARD_DEADLINE_SEC = 420
 MIN_PROMPT_LIMIT = 200
 MIN_API_KEY_LEN = 8
 
+# QUALITY_BOOST применяется внутри _compose_prompt (см. flux → _compose_prompt).
+# Импортировать его в gs_script.py не нужно: сценарий только формирует
+# scene-описание, а стилевой хвост добавляет image-API здесь.
 QUALITY_BOOST = "яркий мультяшный стиль, без текста"
 
 # Нейтральный fallback для третьей стратегии в _flux_safe.
@@ -71,8 +74,9 @@ def _post_with_retry(
     а не временная проблема.
 
     Жёсткость дедлайна обеспечивается тем, что в ``requests.post`` уходит
-    ``timeout=min(timeout_per_attempt, remaining)``. Раньше проверка была
-    только на входе в попытку, и последняя могла вылезти за 420 с.
+    ``timeout=min(timeout_per_attempt, remaining)``, а пауза между попытками
+    ограничена тем же ``remaining``. Раньше проверка была только на входе
+    в попытку, и последняя могла вылезти за 420 с.
     """
     _check_credentials()
     last_err = "нет ответа"
@@ -118,8 +122,13 @@ def _post_with_retry(
             f"{time.time() - t_att:.2f} c — {last_err}"
         )
         if attempt < max_attempts:
-            wait = _retry_after_seconds(r, default=3)
-            print(f"  ждём {wait} c...")
+            # Пауза не должна выводить за общий дедлайн: иначе последняя
+            # попытка стартует уже после HARD_DEADLINE_SEC.
+            remaining = HARD_DEADLINE_SEC - (time.time() - t_all)
+            if remaining <= 0:
+                break
+            wait = min(_retry_after_seconds(r, default=3), remaining)
+            print(f"  ждём {wait:.1f} c...")
             time.sleep(wait)
 
     raise RuntimeError(
@@ -168,8 +177,10 @@ def gpt(
 def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
     """Собирает промт под PROMPT_LIMIT с приоритетом scene > master > style > quality.
 
-    Если сцена длинная и master/style не влезли — печатает предупреждение,
-    чтобы при отладке «почему картинка не в стиле» не лезть в код.
+    QUALITY_BOOST добавляется здесь, а не в gs_script: сценарий не должен
+    знать про стилевой хвост image-API. Если сцена длинная и master/style
+    не влезли — печатает предупреждение, чтобы при отладке «почему картинка
+    не в стиле» не лезть в код.
     """
     scene = (scene_prompt or "").strip().rstrip(", ")
     master = (master or "").strip().rstrip(", ")
