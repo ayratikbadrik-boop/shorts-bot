@@ -472,6 +472,12 @@ def _push_kernel(api, user, slug, code):
 def _wait_kernel(api, user, slug, deadline_min):
     """Пулинг статуса ядра. Возвращает 'complete' / 'error' / 'timeout'.
 
+    API kaggle менял сигнатуру: в новых версиях kernels_status() принимает
+    один аргумент 'user/slug', в старых — два (user, slug). Пробуем новый
+    формат, при TypeError откатываемся на старый — иначе каждая попытка
+    падает в общий except и цикл выгорает всё окно ожидания впустую
+    (ядро при этом отрабатывает нормально, а раннер отдаёт ложный timeout).
+
     409 при статус-запросе — сервер занят предыдущей версией ядра,
     это не фатально, продолжаем ждать.
 
@@ -484,7 +490,10 @@ def _wait_kernel(api, user, slug, deadline_min):
     budget = deadline_min * 60
     while time.time() - t0 < budget:
         try:
-            st = api.kernels_status(user, slug)
+            try:
+                st = api.kernels_status(f"{user}/{slug}")   # новые версии kaggle
+            except TypeError:
+                st = api.kernels_status(user, slug)          # старые версии kaggle
             status = getattr(st, "status", None) or (st.get("status") if isinstance(st, dict) else None)
         except Exception as e:
             msg = str(e)
@@ -516,9 +525,9 @@ def animate_scenes_batch(items, out_dir):
     items — список кортежей (image_path, prompt).
     Возвращает список путей к mp4 (или None для неоживлённых сцен).
 
-    Тайминги при 6 кадрах и steps=32: модель ~4 мин + генерация ~4 мин/кадр
-    + RIFE ~1 мин/кадр ≈ 32–35 мин на всё. Против ~17 мин на каждый
-    отдельный запуск ядра (6 × 17 = 102 мин) — выигрыш ~3x.
+    Тайминги при 6 кадрах и steps=24: модель ~4 мин + генерация ~3 мин/кадр
+    + RIFE ~1 мин/кадр ≈ 25–30 мин на всё. Против ~17 мин на каждый
+    отдельный запуск ядра (6 × 17 = 102 мин) — выигрыш ~3–4x.
     """
     if not items:
         return []
