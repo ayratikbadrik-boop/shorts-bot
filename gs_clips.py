@@ -214,7 +214,12 @@ def _zoompan_base_still_motion(img_path, dur, i, out_path):
     config = RenderConfig(
         width=VIEW_W,
         height=VIEW_H,
-        crf=14,
+        # OPT: crf 18 вместо 14. Этот base.mp4 потом пережимается дважды
+        # (scene.mp4 в gs_render._render_scene → final.mp4 в _build_video).
+        # Точность crf 14 в промежуточном файле полностью съедается этими
+        # перекодированиями, но времени рендера base отнимает на 20–25%
+        # больше. crf 18 не даёт видимой разницы после двух пережимов.
+        crf=18,
         preset="veryfast",
         fps=RENDER_FPS,
         ffmpeg_binary=_ffmpeg_exe(),
@@ -247,9 +252,10 @@ def _zoompan_base_ffmpeg(img_path, dur, i, out_path):
           f":x='iw/2-(iw/zoom/2)+{dx:.1f}*{e}'"
           f":y='ih/2-(ih/zoom/2)+{dy:.1f}*(1-{e})'"
           f":d={N}:s={VIEW_W}x{VIEW_H}:fps={RENDER_FPS}")
+    # OPT: -crf 18 вместо 14 — та же логика, что в _zoompan_base_still_motion.
     args = [_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", img_path,
             "-vf", vf, "-frames:v", str(N),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
             "-pix_fmt", "yuv420p", out_path]
     p = subprocess.run(args, capture_output=True, timeout=300)
     if p.returncode != 0:
@@ -409,7 +415,11 @@ def _prepare_audio(scene, i, tmp, lang):
         if dur < raw_dur:
             audio = audio.subclip(0, dur)
     except Exception as e:
-        print(f"Сцена {i}: TTS упал ({type(e).__name__}: {str(e)[:100]}) — плейсхолдер 2.5 с")
+        # КРИТИЧНО: сцена уходит в финал БЕЗ голоса (только музыка) —
+        # _wav_path=None, в аудио-микс сцена не попадёт. Прогон останется
+        # зелёным. Печатаем громко, чтобы при разборе лога сразу видеть.
+        print(f"!!! Сцена {i}: TTS упал ({type(e).__name__}: {str(e)[:100]}) — "
+              f"плейсхолдер 2.5 с ТИШИНЫ, сцена уйдёт в финал БЕЗ ГОЛОСА")
         if audio is not None:
             try: audio.close()
             except Exception: pass
