@@ -167,6 +167,11 @@ def main():
                         if PARTNERS: desc_yt += f"\n\n{PARTNERS}"
                         desc_yt += "\n\n" + tags_en
                         print("Английская версия готова: short_en.mp4")
+                else:
+                    # make_scenes_en вернул пусто: раньше это проходило молча,
+                    # и на YouTube тихо уходила русская версия. Теперь лог честный.
+                    log.warning("make_scenes_en вернул пусто — YouTube пойдёт с русской")
+                    print("EN-версия: перевод сцен не получен — YouTube пойдёт с русской")
             except Exception as e:
                 log.exception("EN версия не собралась — YouTube пойдёт с русской")
                 print(f"EN версия не собралась ({type(e).__name__}: {str(e)[:120]}) — YouTube пойдёт с русской")
