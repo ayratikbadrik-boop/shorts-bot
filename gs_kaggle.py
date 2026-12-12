@@ -356,7 +356,15 @@ if PAYLOAD.get("local_model_dir") and not os.path.isdir(PAYLOAD["local_model_dir
         f"fallback на {PAYLOAD['model']}")
     model_path = PAYLOAD["model"]
 log("загружаю модель", model_path, "...")
-pipe = PipeCls.from_pretrained(model_path, torch_dtype=torch.float16)
+
+# FIX: low_cpu_mem_usage=True — стриминг шардов через accelerate,
+# пик RAM падает с ~13 ГБ до ~4–5 ГБ. Без этого на T4 OOM-killer
+# убивает процесс на ~4/6 checkpoint shards (у Kaggle ~13 ГБ RAM).
+pipe = PipeCls.from_pretrained(
+    model_path,
+    torch_dtype=torch.float16,
+    low_cpu_mem_usage=True,
+)
 
 try:
     pipe.to("cuda")
@@ -367,7 +375,11 @@ except Exception as e:
             f"перезагружаю с model_cpu_offload")
         del pipe
         torch.cuda.empty_cache()
-        pipe = PipeCls.from_pretrained(model_path, torch_dtype=torch.float16)
+        pipe = PipeCls.from_pretrained(
+            model_path,
+            torch_dtype=torch.float16,
+            low_cpu_mem_usage=True,
+        )
         pipe.enable_model_cpu_offload()
         log(f"модель с CPU-offload за {time.time() - t0:.0f} c")
     else:
@@ -564,7 +576,11 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
     """
     try:
         with tempfile.TemporaryDirectory() as td:
-            api.kernels_output(user, slug, path=td)
+            # FIX: в kaggle>=1.8 сигнатура kernels_output(kernel, path=...),
+            # где kernel — строка "user/slug". Старый вызов
+            # api.kernels_output(user, slug, path=td) давал
+            # TypeError: got multiple values for argument 'path'.
+            api.kernels_output(f"{user}/{slug}", path=td)
             # хвост лога
             log_found = False
             for name in ("runner.log", "log.txt", "output.log"):
@@ -637,7 +653,8 @@ def _wait_kernel(api, user, slug, deadline_min):
 
 def _pull_output(api, user, slug, dst):
     os.makedirs(dst, exist_ok=True)
-    api.kernels_output(user, slug, path=dst)
+    # FIX: в kaggle>=1.8 сигнатура kernels_output(kernel, path=...).
+    api.kernels_output(f"{user}/{slug}", path=dst)
 
 
 # ---------- Публичный API ----------
