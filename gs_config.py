@@ -69,8 +69,11 @@ TEASE_PAUSE = 0.4
 TEASE_RU_LABEL = "…А ВОТ ТУТ ИНТЕРЕСНО"
 TEASE_EN_LABEL = "…AND HERE'S THE FUN PART"
 LOOP_TAIL = 0.8
-DONATE = os.getenv("LINK_DONATE") or ""
-PARTNERS = os.getenv("PARTNER_LINKS") or ""
+
+# FIX: было сырым os.getenv — кавычки/пробелы уезжали в описание ролика
+DONATE = _clean_env("LINK_DONATE")
+PARTNERS = _clean_env("PARTNER_LINKS")
+
 CHANNELS = "\n".join([
     "🎬 Наш YouTube: https://youtube.com/@kinomultyashka",
     "📺 Наш RuTube: https://rutube.ru/channel/39556618",
@@ -88,7 +91,10 @@ COMMUNITY_TOKEN = _clean_env("VK_COMMUNITY_TOKEN")
 USER_TOKEN = _clean_env("VK_USER_TOKEN")
 V = "5.199"
 TG, TG_CHAT = _clean_env("TG_BOT_TOKEN"), _clean_env("TG_CHAT_ID")
-YT_MADE_FOR_KIDS = (os.getenv("YT_MADE_FOR_KIDS", "on") or "on").lower() in ("on", "1", "true", "yes")
+
+# FIX: было сырым .lower() — YT_MADE_FOR_KIDS='"on"' молча давал False
+YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "on")
+
 # Раньше был голый .strip() — HF_I2V_SPACE="off" в кавычках уходил в
 # animate_first_scene как URL "'off'", три фейла по 0.5 с и статика.
 HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
@@ -113,6 +119,12 @@ RENDER_FPS = max(15, min(60, _safe_int("RENDER_FPS", "30")))
 RENDER_CRF = _safe_int("RENDER_CRF", "18")
 RENDER_MAXRATE = (_clean_env("RENDER_MAXRATE") or "14M").strip()
 RENDER_BUFSIZE = (_clean_env("RENDER_BUFSIZE") or "28M").strip()
+
+# FIX: жёсткий потолок длительности ролика (Shorts ≤ 60 с, лучше ≤ 58 с).
+# Раньше MAX_TOTAL_SEC задавался в workflow, но нигде не читался —
+# при 6 сценах по 14 с ролик мог уйти за 60 с и перестать быть Short'ом.
+# gs_render.py должен импортировать MAX_TOTAL_SEC отсюда и делать ffmpeg -t.
+MAX_TOTAL_SEC = max(10, min(58, _safe_int("MAX_TOTAL_SEC", "50")))
 
 AUDIO_HIGHPASS_HZ = _safe_int("AUDIO_HIGHPASS_HZ", "80")
 AUDIO_LOWPASS_HZ = _safe_int("AUDIO_LOWPASS_HZ", "12000")
