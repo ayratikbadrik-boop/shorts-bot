@@ -1,15 +1,23 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# Ken Burns теперь делает ffmpeg (zoompan с easing): тяжёлый покадровый
-# resize большой картинки в MoviePy заменён на быстрый видеокодек.
-# Поверх базы по-прежнему накладываются субтитры/плашки/водяной знак.
+# Ken Burns теперь делает still-motion (субпиксельный зум/пан с easing),
+# а не «сырой» ffmpeg zoompan. Это убирает остаточную дрожь на медленных
+# движениях. Поверх базы по-прежнему накладываются субтитры/плашки/водяной знак.
 
 import hashlib, json, os, shutil, subprocess, time
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 from moviepy.editor import (AudioClip, AudioFileClip, CompositeVideoClip, ImageClip,
                             VideoClip, VideoFileClip, vfx)
+
+try:
+    from still_motion import KenBurns, RenderConfig
+    _STILL_MOTION_AVAILABLE = True
+except ImportError:
+    _STILL_MOTION_AVAILABLE = False
+    print("still-motion не установлен — Ken Burns останется на ffmpeg zoompan")
+
 from gs_api import _flux_safe
 from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
@@ -61,23 +69,74 @@ def _cover_crop(img, target_w, target_h):
     return img.crop((left, top, left + target_w, top + target_h))
 
 
-def _zoompan_base(img_path, dur, i, out_path):
-    """Ken Burns силами ffmpeg: зум + пан с синус-переходом.
+def _zoompan_base_still_motion(img_path, dur, i, out_path):
+    """Ken Burns через still-motion: субпиксельный зум/пан с easing.
 
-    Апскейл в 2 раза перед zoompan — чтобы субпиксельное движение не
-    дрожало (известная болячка zoompan на целых пикселях).
+    still-motion сам делает временный апскейл перед zoompan и даунскейл после,
+    поэтому движение остаётся плавным на финальном разрешении.
     """
+    z = max(0.0, float(ZOOM_AMOUNT))
+    mode = i % 4
+
+    # Четыре режима движения, аналогичные прежней логике.
+    if mode == 0:      # классический зум-ин
+        zoom_start, zoom_end = 1.0, 1.0 + z
+        focus = (0.5, 0.5)
+        focus_end = (0.5 + PAN_DX_FRACTION, 0.5 - PAN_DY_FRACTION)
+    elif mode == 1:    # зум-аут
+        zoom_start, zoom_end = 1.0 + z, 1.0
+        focus = (0.5 - PAN_DX_FRACTION, 0.5 + PAN_DY_FRACTION)
+        focus_end = (0.5, 0.5)
+    elif mode == 2:    # старт с пол-зума, мягкий догон
+        zoom_start, zoom_end = 1.0 + z * 0.6, 1.0 + z
+        focus = (0.5 + PAN_DX_FRACTION, 0.5 - PAN_DY_FRACTION)
+        focus_end = (0.5 - PAN_DX_FRACTION, 0.5 + PAN_DY_FRACTION)
+    else:              # туда-обратно «дыхание»
+        zoom_start, zoom_end = 1.0 + z * 0.5, 1.0 + z
+        focus = (0.5, 0.5)
+        focus_end = (0.5 + PAN_DX_FRACTION, 0.5 + PAN_DY_FRACTION)
+
+    clip = KenBurns(
+        image=img_path,
+        duration=dur,
+        zoom_start=zoom_start,
+        zoom_end=zoom_end,
+        focus=focus,
+        focus_end=focus_end,
+        easing="ease-in-out",
+    )
+    config = RenderConfig(
+        crf=14,
+        preset="veryfast",
+        fps=RENDER_FPS,
+        size=(VIEW_W, VIEW_H),
+        ffmpeg_binary=_ffmpeg_exe(),
+    )
+    clip.render(out_path, config=config)
+
+
+def _zoompan_base(img_path, dur, i, out_path):
+    """Ken Burns: still-motion, если доступен; иначе — прежний ffmpeg zoompan."""
+    if _STILL_MOTION_AVAILABLE:
+        try:
+            _zoompan_base_still_motion(img_path, dur, i, out_path)
+            return
+        except Exception as e:
+            print(f"still-motion не сработал ({type(e).__name__}: {str(e)[:80]}) — "
+                  f"падаю обратно на ffmpeg zoompan")
+
+    # ---- fallback: прежний ffmpeg zoompan (оставлен без изменений) ----
     N = max(2, int(round(dur * RENDER_FPS)))
     z = max(0.0, float(ZOOM_AMOUNT))
     e = f"(0.5-0.5*cos(PI*on/{N}))"
     mode = i % 4
-    if mode == 0:      # классический зум-ин
+    if mode == 0:
         zexpr = f"1+{z:.6f}*{e}"
-    elif mode == 1:    # зум-аут
+    elif mode == 1:
         zexpr = f"1+{z:.6f}-{z:.6f}*{e}"
-    elif mode == 2:    # старт с пол-зума, мягкий догон
+    elif mode == 2:
         zexpr = f"1+{z:.6f}*(0.6+0.4*{e})"
-    else:              # туда-обратно «дыхание»
+    else:
         zexpr = f"1+{z:.6f}*(0.5+0.5*sin(PI*on/{N}))"
     sgn_x = 1 if mode in (0, 2) else -1
     sgn_y = 1 if i % 2 == 0 else -1
@@ -198,8 +257,6 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         if raw_dur > MAX_SCENE_DUR:
             print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю")
         dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
-        # subclip оборачивает ИСХОДНЫЙ AudioFileClip: закрывать оригинал нельзя,
-        # иначе в финальном миксе reader станет None и рендер упадёт.
         if dur < raw_dur:
             audio = audio.subclip(0, dur)
     except Exception as e:
@@ -212,7 +269,7 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         wav_path = None
         dur = 2.5
 
-    # Ken Burns: ffmpeg zoompan. Если не вышел — статичная картинка.
+    # Ken Burns: still-motion (или fallback на ffmpeg zoompan).
     base_path = os.path.join(tmp, f"base{i}.mp4")
     base = None
     try:
@@ -377,8 +434,6 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
         scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
         anim = anim.resize(scale).set_position(("center", "center"))
         if anim.duration < dur:
-            # loop оборачивает исходный VideoFileClip: закрывать оригинал нельзя —
-            # иначе рендер упадёт так же, как падал на обрезке озвучки.
             anim = anim.loop(duration=dur)
         anim = anim.set_duration(dur)
         try:
