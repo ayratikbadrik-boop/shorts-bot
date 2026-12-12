@@ -52,7 +52,7 @@ jobs:
         run: |
           python - <<'PY'
           import importlib.util
-          # "nacl" — это import-имя пакета pynacl, нужного шагу "Rotate VK refresh token".
+          # "nacl" — import-имя пакета pynacl. Нужен шагу "Rotate VK refresh token".
           # Если pynacl не поставился — падаем ЗДЕСЬ, а не после 90 минут генерации.
           missing = [m for m in ("kaggle", "moviepy", "still_motion", "nacl")
                      if not importlib.util.find_spec(m)]
@@ -130,7 +130,7 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
-          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '35' }}
+          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '50' }}
           KAGGLE_I2V_STEPS: '24'
           KAGGLE_RIFE: ${{ vars.KAGGLE_RIFE || '1' }}
           KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}
