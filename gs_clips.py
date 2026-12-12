@@ -459,8 +459,38 @@ def _log_raw_response(e, context):
 
 
 def animate_first_scene(image_path, prompt, tmp):
+    """Оживление первой сцены. Основной путь — Kaggle GPU, фолбэк — HF Space.
+
+    Порядок обратный прежнему: Space (ZeroGPU ~5 мин GPU в день) стала
+    ненадёжной, а Kaggle (~30 ч в неделю) — стабильной, поэтому Kaggle
+    идёт первым. Если Kaggle-секреты не заданы (KaggleSkipped) или ядро
+    упало — включается старый путь через Space. Если и Space выключена
+    (HF_I2V_SPACE пуст/off) — сцена остаётся статичной.
+    """
+    start = time.time()
+    prompt = (prompt or "").strip() or \
+        "gentle cartoon animation, subtle movement, smooth motion"
+
+    # ---------- Основной путь: Kaggle ----------
+    try:
+        from gs_kaggle import animate_kaggle, KaggleSkipped
+    except ImportError as e:
+        print(f"Kaggle: gs_kaggle.py не импортировался ({e}) — пробую Space")
+    else:
+        out = os.path.join(tmp, "scene1_anim.mp4")
+        try:
+            kaggle_path = animate_kaggle(image_path, prompt[:500], out)
+            if kaggle_path and os.path.exists(kaggle_path):
+                print(f"Сцена 1 оживлена через Kaggle ({time.time() - start:.0f} c)")
+                return kaggle_path
+        except KaggleSkipped as e:
+            print(f"Kaggle: пропущен ({e}) — пробую Space")
+        except Exception as e:
+            print(f"Kaggle: не удалось ({type(e).__name__}: {str(e)[:120]}) — пробую Space")
+
+    # ---------- Фолбэк: HF Space ----------
     if not HF_I2V_SPACE or HF_I2V_SPACE.lower() in ("off", "no", "0", "false"):
-        print("Оживление отключено (HF_I2V_SPACE пуст или off)")
+        print("Space отключена (HF_I2V_SPACE пуст или off) — сцена останется статичной")
         return None
     try:
         from gradio_client import Client
@@ -483,7 +513,6 @@ def animate_first_scene(image_path, prompt, tmp):
         t = (os.environ.get(name) or "").strip()
         if t:
             tokens.append((name, t))
-    start = time.time()
     last_err = None
     HARD_DEADLINE = HF_ANIM_DEADLINE_SEC
     for attempt in range(3):
@@ -521,7 +550,7 @@ def animate_first_scene(image_path, prompt, tmp):
             try:
                 job = client.submit(
                     input_image=handle_file(image_path),
-                    prompt=(prompt or "gentle cartoon animation, subtle movement, smooth motion")[:400],
+                    prompt=prompt[:400],
                     # randomize_seed=True переопределял seed=42; фиксируем сид,
                     # чтобы прогоны были воспроизводимы.
                     steps=6, duration_seconds=4.0, guidance_scale=1, guidance_scale_2=1,
@@ -571,32 +600,8 @@ def animate_first_scene(image_path, prompt, tmp):
                 print("Оживление: быстрый отказ — вероятно signature/auth, "
                       "retry не поможет")
                 break
-
-    # ---------- Каскад: Space не сработал — пробуем Kaggle ----------
-    # Ленивый импорт: проблемы Kaggle-части не роняют импорт модуля,
-    # а отсутствие gs_kaggle.py просто оставляет статичную сцену.
-    try:
-        from gs_kaggle import animate_kaggle, KaggleSkipped
-    except ImportError as e:
-        print(f"Kaggle: gs_kaggle.py не импортировался ({e}) — остаётся статика")
-        return None
-    out = os.path.join(tmp, "scene1_anim.mp4")
-    try:
-        print(f"Оживление: пробую Kaggle (Space последняя причина: {last_err})")
-        kaggle_path = animate_kaggle(image_path,
-                                     (prompt or "gentle cartoon animation, subtle movement, smooth motion")[:500],
-                                     out)
-        if kaggle_path and os.path.exists(kaggle_path):
-            print(f"Сцена 1 оживлена через Kaggle (общий {time.time() - start:.0f} c)")
-            return kaggle_path
-        return None
-    except KaggleSkipped as e:
-        print(f"Kaggle: пропущен ({e}) — сцена останется статичной")
-        return None
-    except Exception as e:
-        print(f"Kaggle: не удалось ({type(e).__name__}: {str(e)[:120]}) — "
-              f"сцена останется статичной")
-        return None
+    print(f"Space не сработала (последняя причина: {last_err}) — сцена останется статичной")
+    return None
 
 
 def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
