@@ -173,13 +173,18 @@ def _translate_all(items):
     Кэш по `prompt.strip()[:500]` безопасен: ровно эта строка уходит в LTX.
     К каждому переводу добавляется якорь согласованности (_MOTION_SUFFIX) —
     против дрифта/исчезновения персонажа.
+
+    FIX: суффикс добавляется ПОСЛЕ обрезки перевода, а не вместе с ним.
+    Раньше `(_translate_en(p) + _MOTION_SUFFIX)[:600]` на длинном переводе
+    (450+ символов) отрезал хвост якоря, и anti-drift ослаблялся. Теперь
+    перевод режется до 460, суффикс (~140 симв.) идёт целиком.
     """
     cache = {}
     translated = []
     for _, prompt in items:
         p = (prompt or "").strip()[:500]
         if p not in cache:
-            cache[p] = (_translate_en(p) + _MOTION_SUFFIX)[:600]
+            cache[p] = _translate_en(p)[:460] + _MOTION_SUFFIX
         translated.append(cache[p])
     return translated
 
@@ -491,6 +496,32 @@ def _extract_status(st):
     return str(st).strip().lower()
 
 
+def _dump_kernel_log(api, user, slug, tail_chars=3000):
+    """FIX: при статусе error вытягиваем хвост лога ядра для диагностики.
+
+    kernels_output кладёт в dst все файлы из /kaggle/working, включая
+    runner.log (Kaggle обычно отдаёт stdout как runner.log). Если файла
+    нет или API упал — просто печатаем, что не удалось. Это диагностика,
+    не влияет на основной поток (мы всё равно уходим в RuntimeError).
+    """
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            api.kernels_output(user, slug, path=td)
+            for name in ("runner.log", "log.txt", "output.log"):
+                p = os.path.join(td, name)
+                if os.path.exists(p):
+                    with open(p, encoding="utf-8", errors="ignore") as f:
+                        tail = f.read()[-tail_chars:]
+                    print(f"Kaggle: хвост лога ядра ({name}, последние "
+                          f"{tail_chars} симв.):\n{tail}")
+                    return
+            print(f"Kaggle: лог ядра не найден среди output (файлы: "
+                  f"{os.listdir(td)[:20]})")
+    except Exception as e:
+        print(f"Kaggle: лог ядра вытянуть не удалось "
+              f"({type(e).__name__}: {str(e)[:120]})")
+
+
 def _wait_kernel(api, user, slug, deadline_min):
     """Пулинг статуса ядра. Возвращает 'complete' / 'error' / 'timeout'.
 
@@ -528,6 +559,9 @@ def _wait_kernel(api, user, slug, deadline_min):
         if "complete" in status:
             return "complete"
         if "error" in status or "cancel" in status:
+            # FIX: на ошибке вытягиваем лог ядра — иначе в run.log
+            # остаётся только «ядро завершилось со статусом error».
+            _dump_kernel_log(api, user, slug)
             return "error"
         time.sleep(20)
     return "timeout"
