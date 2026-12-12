@@ -5,6 +5,10 @@
 #   torch==2.2.2+cpu  — стабильная версия, проверенная с silero_tts
 #                       (не «последняя» — пин осознанный)
 #   decorator==4.4.2  — moviepy 1.0.3 требует <5, иначе ResolutionImpossible
+#   still-motion>=0.1.2 — молодой пакет (Beta, один мейнтейнер, нет provenance).
+#                       Пин диапазоном <1.0; раз в месяц смотреть глазами на
+#                       github.com/tomastimelock/still-motion (маленький, 34 КБ).
+#                       Fallback на ffmpeg zoompan вшит в gs_clips.py.
 #
 # ВАЖНО: связка pillow==9.5.0 + torch==2.2.2 работает на Python 3.10–3.11.
 # На 3.12 у Pillow 9.5.0 нет wheels — pip полезнет собирать из исходников
@@ -72,7 +76,9 @@ torch==2.2.2+cpu
 
 # --- Ken Burns через still-motion (субпиксельный zoompan) ---
 # Заменяет «сырой» ffmpeg zoompan в gs_clips.py. still-motion делает
-# временный апскейл (×4 по умолчанию) перед zoompan и даунскейл после,
-# превращая дискретные шаги в субпиксельное движение на финальном разрешении.
-# Требует ffmpeg в PATH (в CI он уже устанавливается отдельным шагом).
+# временный апскейл (×4 по умолчанию, temp_scale_factor) перед zoompan
+# и даунскейл после, превращая дискретные шаги в субпиксельное движение.
+# ffmpeg передаётся явно через RenderConfig(ffmpeg_binary=...) из
+# gs_clips.py — добавлять ffmpeg в PATH отдельно не нужно.
+# Если рендер сцен станет дольше бюджета — уменьшить temp_scale_factor до 2.
 still-motion>=0.1.2,<1.0
