@@ -27,7 +27,12 @@ def _safe_int(name, default):
 
 
 def _flag(name, default="on"):
-    return (os.getenv(name, default) or default).strip().lower() not in ("off", "0", "no", "false")
+    """Флаг off/0/no/false с очисткой кавычек и пробелов.
+
+    Раньше был прямой os.getenv().strip() — кавычки не снимались,
+    и KEEP_TMP='"off"' не отключал флаг, а молча оставался True.
+    """
+    return (_clean_env(name) or default).strip().lower() not in ("off", "0", "no", "false")
 
 
 YA_API_KEY = _clean_env("YANDEX_API_KEY")
@@ -44,19 +49,17 @@ YANDEX_VOICE_RU2 = _clean_env("YANDEX_VOICE_RU2") or "alena"
 YANDEX_VOICE_EN = _clean_env("YANDEX_VOICE_EN") or "john"
 YANDEX_VOICE_EN2 = _clean_env("YANDEX_VOICE_EN2") or "john"
 
-SILERO_SPEAKER = os.getenv("SILERO_SPEAKER") or "eugene"
-SILERO_SPEAKER2 = os.getenv("SILERO_SPEAKER2") or "xenia"
+# Silero и THUMB_FONT раньше читались сырым os.getenv — trailing whitespace
+# или кавычки уходили как есть в TTS и в URL Google Fonts.
+SILERO_SPEAKER = _clean_env("SILERO_SPEAKER") or "eugene"
+SILERO_SPEAKER2 = _clean_env("SILERO_SPEAKER2") or "xenia"
 EN_YOUTUBE = _flag("EN_YOUTUBE", "on")
-SILERO_SPEAKER_EN = os.getenv("SILERO_SPEAKER_EN") or "en_0"
-SILERO_SPEAKER2_EN = os.getenv("SILERO_SPEAKER2_EN") or "en_1"
+SILERO_SPEAKER_EN = _clean_env("SILERO_SPEAKER_EN") or "en_0"
+SILERO_SPEAKER2_EN = _clean_env("SILERO_SPEAKER2_EN") or "en_1"
 SLOWDOWN = max(0.5, min(2.0, _safe_float("SLOWDOWN", "0.97")))
 DIALOGUE_PAUSE = max(0.0, min(3.0, _safe_float("DIALOGUE_PAUSE", "0.35")))
 ANSWER_TEASE = _flag("ANSWER_TEASE", "on")
-try:
-    HOLIDAY_WINDOW = int(str(os.getenv("HOLIDAY_WINDOW") or "21").strip())
-except (TypeError, ValueError):
-    HOLIDAY_WINDOW = 21
-HOLIDAY_WINDOW = max(0, HOLIDAY_WINDOW)
+HOLIDAY_WINDOW = max(0, _safe_int("HOLIDAY_WINDOW", "21"))
 TEASE_PAUSE = 0.4
 TEASE_RU_LABEL = "…А ВОТ ТУТ ИНТЕРЕСНО"
 TEASE_EN_LABEL = "…AND HERE'S THE FUN PART"
@@ -81,7 +84,9 @@ USER_TOKEN = _clean_env("VK_USER_TOKEN")
 V = "5.199"
 TG, TG_CHAT = _clean_env("TG_BOT_TOKEN"), _clean_env("TG_CHAT_ID")
 YT_MADE_FOR_KIDS = (os.getenv("YT_MADE_FOR_KIDS", "on") or "on").lower() in ("on", "1", "true", "yes")
-HF_I2V_SPACE = (os.getenv("HF_I2V_SPACE") or "").strip()
+# Раньше был голый .strip() — HF_I2V_SPACE="off" в кавычках уходил в
+# animate_first_scene как URL "'off'", три фейла по 0.5 с и статика.
+HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 
 KEEP_TMP = _flag("KEEP_TMP", "off")
 KEEP_VIDEO = _flag("KEEP_VIDEO", "off")
@@ -97,8 +102,10 @@ VIEW_W, VIEW_H = 1080, 1920
 PRE_CROP_W, PRE_CROP_H = 1290, 2295
 RENDER_FPS = max(15, min(60, _safe_int("RENDER_FPS", "30")))
 
-RENDER_CRF = (_clean_env("RENDER_CRF") or "18").strip()
-RENDER_PRESET = (_clean_env("RENDER_PRESET") or "veryfast").strip().lower()
+# RENDER_CRF — целое для libx264, поэтому _safe_int, а не строка.
+# RENDER_PRESET здесь больше не читается: gs_render.py делает это сам
+# с whitelist'ом допустимых значений — один источник правды.
+RENDER_CRF = _safe_int("RENDER_CRF", "18")
 RENDER_MAXRATE = (_clean_env("RENDER_MAXRATE") or "14M").strip()
 RENDER_BUFSIZE = (_clean_env("RENDER_BUFSIZE") or "28M").strip()
 
@@ -107,8 +114,10 @@ AUDIO_LOWPASS_HZ = _safe_int("AUDIO_LOWPASS_HZ", "12000")
 AUDIO_COMP_THRESHOLD_DB = _safe_float("AUDIO_COMP_THRESHOLD_DB", "-18.0")
 AUDIO_COMP_RATIO = _safe_float("AUDIO_COMP_RATIO", "2.5")
 
-_raw_img_cache = os.getenv("IMAGE_CACHE_DIR", ".cache/images")
-IMAGE_CACHE_DIR = "" if _raw_img_cache.lower() in ("", "off", "no", "0", "false") else _raw_img_cache
+# _clean_env для дефолта: env=" off " (с пробелами) раньше не распознавался
+# как «отключить кеш», и файлы писались в путь с именем " off ".
+_raw_img_cache = _clean_env("IMAGE_CACHE_DIR") or ".cache/images"
+IMAGE_CACHE_DIR = "" if _raw_img_cache.lower() in ("off", "no", "0", "false") else _raw_img_cache
 HOOK_DUR = 1.8
 HOOK_SIZE = 72
 HOOK_Y = 260
@@ -140,7 +149,7 @@ THUMB_W, THUMB_H = 1280, 720
 THUMB_MAX_BYTES = 2 * 1024 * 1024
 THUMB_ON = _flag("THUMBNAIL", "on")
 THUMB_TEXT = _flag("THUMB_TEXT", "on")
-THUMB_FONT = os.getenv("THUMB_FONT") or "Lilita+One"
+THUMB_FONT = _clean_env("THUMB_FONT") or "Lilita+One"
 
 WIKI_API = "https://ru.wikipedia.org/api/rest_v1"
 WIKI_HEADERS = {"User-Agent": "MultYashkaShorts/1.0 (https://github.com/ayratikbadrik-boop)"}
