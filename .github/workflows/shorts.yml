@@ -213,30 +213,3 @@ jobs:
             run.log
           retention-days: 7
           if-no-files-found: ignore
-
-      - name: Notify failure
-        if: failure()
-        continue-on-error: true
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
-            echo "Telegram не настроен — пропускаем уведомление"
-            exit 0
-          fi
-          python - <<'PY'
-          import os, requests
-          token = os.environ["TG_BOT_TOKEN"]
-          chat = os.environ["TG_CHAT_ID"]
-          url = os.environ["RUN_URL"]
-          text = f"shorts-bot: job упал\n{url}"
-          try:
-              requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                            data={"chat_id": chat, "text": text[:3900]},
-                            timeout=20).raise_for_status()
-              print("Уведомление отправлено")
-          except Exception as e:
-              print(f"Уведомление не удалось ({type(e).__name__}: {e})")
-          PY
