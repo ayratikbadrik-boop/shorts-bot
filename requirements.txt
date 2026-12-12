@@ -69,3 +69,10 @@ huggingface_hub>=0.20.3,<1.0
 omegaconf==2.3.0
 num2words==0.5.13
 torch==2.2.2+cpu
+
+# --- Ken Burns через still-motion (субпиксельный zoompan) ---
+# Заменяет «сырой» ffmpeg zoompan в gs_clips.py. still-motion делает
+# временный апскейл (×4 по умолчанию) перед zoompan и даунскейл после,
+# превращая дискретные шаги в субпиксельное движение на финальном разрешении.
+# Требует ffmpeg в PATH (в CI он уже устанавливается отдельным шагом).
+still-motion>=0.1.2,<1.0
