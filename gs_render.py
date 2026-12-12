@@ -33,7 +33,20 @@ def _ffmpeg_exe():
 
 
 def _probe_audio_dur(path):
-    """Длительность аудиофайла из вывода ffmpeg -i (ffprobe может отсутствовать)."""
+    """Длительность аудиофайла. Сначала ffprobe (в разы быстрее),
+    потом fallback на парсинг stderr ffmpeg -i (если ffprobe нет)."""
+    # OPT: ffprobe читает только заголовок контейнера — миллисекунды
+    # против секунд у ffmpeg -i с полным парсингом потоков.
+    try:
+        p = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, timeout=10,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            return float(p.stdout.strip())
+    except Exception:
+        pass
     import re
     try:
         r = subprocess.run([_ffmpeg_exe(), "-i", path], capture_output=True, timeout=30)
@@ -45,22 +58,12 @@ def _probe_audio_dur(path):
     return None
 
 
-# Раньше дефолт был "slow": на 2 ядрах CI это давало 16+ минут рендера.
-# veryfast при том же CRF почти не теряет в качестве, но в разы быстрее.
-# Переменная RENDER_PRESET в окружении по-прежнему перекрывает этот дефолт.
 RENDER_PRESET = (os.getenv("RENDER_PRESET") or "veryfast").strip().lower()
 if RENDER_PRESET not in _PRESETS:
     print(f"RENDER_PRESET={RENDER_PRESET!r} неизвестен — использую veryfast")
     RENDER_PRESET = "veryfast"
 
-# MAX_TOTAL_SEC теперь живёт в gs_config.py (единственный источник правды),
-# читается оттуда через импорт выше. Там же клампинг: 0 = не обрезать,
-# 1..9 → 10, >58 → 58 (лимит Shorts). Локальный _env_float и повторный
-# разбор env отсюда убраны, чтобы не было двух источников правды.
 
-
-# _run_ffmpeg всегда добавляет путь к ffmpeg первым аргументом —
-# в передаваемых списках его НЕТ (иначе будет дубликат).
 def _run_ffmpeg(args, timeout=900, what="ffmpeg"):
     ff = _ffmpeg_exe()
     try:
@@ -82,8 +85,6 @@ def normalize_audio(path):
     if not os.path.exists(path):
         return
     ff = _ffmpeg_exe()
-    # os.path.splitext безопаснее, чем path[:-4]: работает и для .mp4,
-    # и для неожиданных расширений (функция выглядит публичной).
     stem, _ = os.path.splitext(path)
     out = stem + "_ln.mp4"
     af = (
@@ -122,34 +123,21 @@ def normalize_audio(path):
 
 
 def _render_scene(clip, path):
-    # Промежуточный рендер сцены: качество с запасом (crf 14), пресет быстрый.
-    # preset здесь зафиксирован на veryfast намеренно: сцена рендерится в
-    # crf 14, а финальную сборку потом всё равно делает RENDER_PRESET.
-    # Менять здесь пресет вслед за env не нужно — это замедлит все сцены
-    # без выигрыша в качестве (финальная сборка всё равно пережмёт).
+    # OPT: промежуточный crf 16 вместо 14. Финал всё равно пережимает в
+    # RENDER_CRF, а crf 14 раздувает размер и замедляет декод на сборке
+    # без выигрыша в итоговом качестве (визуально неотличимо после
+    # финального перекодирования).
     #
-    # audio=False — принципиально. Звук промежуточных scene_i.mp4 НИКТО не
-    # использует: в _build_video аудио приходит только из микса (mix_wav),
-    # а голос собирается в _build_audio_mix_sidechain из _wav_path клипов.
-    # Зато запись аудио moviepy была источником краша с анимированной сценой:
-    # когда длительность composite-клипа (задаётся видео с Kaggle, 121 кадр /
-    # 30 fps = 4.033 с) хоть на волосок больше длительности голосового wav,
-    # ffmpeg-ридер аудио доходит до конца файла, закрывает процесс, а следующий
-    # chunk-чтение падает с AttributeError: 'NoneType' object has no attribute
-    # 'stdout'. Отключение звука убирает весь этот путь — и заодно ускоряет
-    # рендер сцен.
+    # audio=False — принципиально. Звук промежуточных scene_i.mp4 НИКТО
+    # не использует: в _build_video аудио приходит только из микса, а
+    # голос собирается в _build_audio_mix_sidechain из _wav_path клипов.
     try:
         clip.write_videofile(
             path, fps=RENDER_FPS, codec="libx264",
             audio=False, preset="veryfast", threads=os.cpu_count(),
-            ffmpeg_params=["-crf", "14", "-pix_fmt", "yuv420p"],
+            ffmpeg_params=["-crf", "16", "-pix_fmt", "yuv420p"],
             logger=None)
     finally:
-        # Освобождаем ресурсы явно. CompositeVideoClip.close() в moviepy 1.x
-        # не закрывает VideoFileClip-слои (base-клип Ken Burns, anim-клип),
-        # а на длинных прогонах это копит открытые ffmpeg-читатели.
-        # Список слоёв захватываем ДО close — на случай, если close() занулит
-        # clip.clips в будущих версиях moviepy.
         layers = list(getattr(clip, "clips", None) or [])
         try:
             clip.close()
@@ -194,27 +182,15 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
     """Микс с нативным sidechain ducking.
 
     ГОЛОС + ПАДДИНГ: в ffmpeg 4.2.x amix не отрабатывает duration=longest и
-    обрывает микс по концу ПЕРВОГО входа (стаб: «Микс собран: длительность
-    10.6 с (ожидалось 50.0)»). Поэтому КАЖДЫЙ вход amix дотягивается apad
-    до полной длины ролика — длина микса перестаёт зависеть от того, как
-    сборка трактует duration. Вся остальная логика (asplit, sidechain,
-    компенсация volume=N) не изменилась.
-
-    Голосовые дорожки сцен собираются в единый voice-поток. Одна ветка
-    голоса идёт в микс, вторая (растянутая apad на всю длину ролика) —
-    sidechain-ключом: где есть голос, музыка приглушается.
+    обрывает микс по концу ПЕРВОГО входа. Поэтому КАЖДЫЙ вход amix
+    дотягивается apad до полной длины ролика.
 
     ВАЖНО: fc содержит producer-фильтры для всех меток, которые потом
-    потребляет amix ([voice], [music_ducked2], [pf0], [wf0] и т.д.).
+    потребляет amix.
 
-    Совместимость со старым ffmpeg (в CI стоит 4.2.x imageio-сборка):
+    Совместимость со старым ffmpeg (imageio 4.2.x):
     - adelay=ms|ms вместо adelay=ms:all=1 (all появился в 4.3);
-    - amix=inputs=N:dropout_transition=100000 + volume=N вместо
-      amix:normalize=0 (normalize появился в 4.4). Семантически эквивалентно:
-      dropout_transition отключает перенормировку громкости посреди потока,
-      amix делит каждый вход на N, volume=N возвращает исходный уровень.
-      Компенсация стоит ДО asplit, иначе ключ sidechain окажется в N раз
-      тише микса, и компрессор будет срабатывать слабее.
+    - amix:dropout_transition=100000 + volume=N вместо normalize=0 (4.4).
     """
     args = ["-y", "-loglevel", "error"]
     full_samples = int(total * 44100)
@@ -226,9 +202,6 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
         args += ["-i", wav]
         voice_inputs.append((len(voice_inputs), s, d))
 
-    # Диагностика обрыва озвучки: сколько сцен реально вошло в микс.
-    # Если здесь меньше, чем len(clips), — виновник найден: у части сцен
-    # не было _wav_path (TTS упал, плейсхолдер) или файл не сохранился.
     print(f"Аудио-микс: голосовых сцен {len(voice_inputs)} из {len(clips)}")
 
     if not voice_inputs:
@@ -250,15 +223,10 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
         )
         voice_labels.append(f"[{label}]")
 
-    # Сборный голосовой поток.
     n_voice = len(voice_labels)
     if n_voice == 1:
         fc.append(f"{voice_labels[0]}anull[vm]")
     else:
-        # normalize=0 есть не во всех сборках ffmpeg (появился в 4.4).
-        # Компенсация volume=N с огромным dropout_transition даёт тот же
-        # результат на любой версии. Компенсация идёт ДО asplit — и микс,
-        # и ключ sidechain получают полноценный голос.
         fc.append(f"{''.join(voice_labels)}"
                   f"amix=inputs={n_voice}:duration=longest:"
                   f"dropout_transition=100000[vmx]")
@@ -274,19 +242,14 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
             f"atrim=0:{total:.3f},volume={music_vol:.3f},"
             f"apad=whole_len={full_samples}[music]"
         )
-        # ratio = 0.55 → 5 (заметное приглушение, близкое к прежнему поведению)
         ratio = max(1, int(round(duck_amount * 9))) if duck_amount > 0 else 8
         if duck_amount > 0:
-            # Один label нельзя потреблять дважды — поэтому asplit.
-            # apad дотягивает ключ до конца ролика, иначе sidechaincompress
-            # завершится по концу голоса и музыкальный хвост отрежется.
             fc.append("[vm]asplit=2[voice][voice_raw]")
             fc.append(f"[voice_raw]apad=whole_len={full_samples}[voice_key]")
             fc.append(
                 f"[music][voice_key]sidechaincompress="
                 f"threshold=0.03:ratio={ratio}:attack=20:release=400[music_ducked]"
             )
-            # Страховка: вывод sidechaincompress дотягиваем до полной длины.
             fc.append(f"[music_ducked]apad=whole_len={full_samples}[music_ducked2]")
             labels.append("[voice]")
             labels.append("[music_ducked2]")
@@ -307,7 +270,6 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
             x = f"volume={max(0.0, float(vol)):.3f}"
             ms = int(round(st * 1000))
             if ms > 0:
-                # 'ms|ms' вместо 'ms:all=1' — all у adelay появился в 4.3.
                 x += f",adelay={ms}|{ms}"
             x += f",apad=whole_len={full_samples}"
             fc.append(f"[{tag}{k}]{x}[{tag}f{k}]")
@@ -322,7 +284,6 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
 
     prefix = ";".join(fc) + ";" if fc else ""
 
-    # Если микшировать не с чем (нет музыки и эффектов) — гоним голос напрямую.
     if not labels:
         _run_ffmpeg(args + ["-filter_complex", f"{prefix}[vm]{tail_f}",
                             "-map", "[fa]", "-ar", "44100", "-ac", "2",
@@ -332,9 +293,6 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
 
     n_in = len(labels)
     head = "".join(labels)
-    # amix без normalize делит громкость на число входов; dropout_transition
-    # =100000 отключает перенормировку посреди ролика, volume=n_in возвращает
-    # полный уровень. Тот же результат, что и у normalize=0, на любой версии.
     expr = (f"{prefix}{head}"
             f"amix=inputs={n_in}:duration=longest:dropout_transition=100000[mix];"
             f"[mix]volume={n_in},{tail_f}")
@@ -345,24 +303,17 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
 
 
 def _build_video(scene_files, tail_file, tail_fade, dur_last, dur0, tmp, starts,
-                 total, audio_wav, out_path):
+                 total, audio_wav, out_path, xf=XF):
     """Финальная сборка.
 
     Кроссфейды БЕЗ xfade (его нет в ffmpeg 4.2.x imageio-сборки):
     входящая сцена сдвигается по времени (setpts), её альфа-канал плавно
     проявляется fade-ом (alpha=1), overlay кладёт её поверх предыдущего
-    потока. До момента st сцена невидима (альфа 0), после своего конца
-    eof_action=pass перестаёт мешать.
+    потока.
 
-    ГЛАВНОЕ: overlay обрывается по EOF своего main-потока. Главным
-    цепочки служит сцена 0 — без паддинга вся композиция закончилась бы
-    на ~11-й секунде (длина первой сцены), при 60-секундном звуке.
-    Поэтому сцену 0 дотягиваем клоном последнего кадра (tpad) до конца
-    ролика. Каждую сцену-оверлей тоже клонируем на +0.3 с: закрывает
-    расхождение фактической длительности файла и clip.duration (±1 кадр),
-    иначе на стыке мог бы просветить замороженный фон на 1-2 кадра.
-
-    Ссылка на вход в filter_complex обязана быть в скобках ([0:v]).
+    FIX: xf теперь параметр (раньше брался из глобального XF напрямую —
+    при крошечной сцене это давало перекрытие больше сцены и невалидный
+    filter_complex). Вызывающий код валидирует xf < min(dur)/2.
     """
     args = ["-y", "-loglevel", "error"]
     for p in scene_files:
@@ -376,8 +327,6 @@ def _build_video(scene_files, tail_file, tail_fade, dur_last, dur0, tmp, starts,
     args += ["-i", _make_bar(tmp)]
 
     fc = []
-    # База-подложка: клон последнего кадра сцены 0 до конца ролика (+0.5 с
-    # запаса, чтобы main гарантированно пережил -t и не оборвал график).
     stop_pad = max(0.0, total - dur0 + 0.5)
     fc.append(f"[0:v]tpad=stop_mode=clone:stop_duration={stop_pad:.3f}[b0]")
     prev = "[b0]"
@@ -385,11 +334,10 @@ def _build_video(scene_files, tail_file, tail_fade, dur_last, dur0, tmp, starts,
         fc.append(f"[{k}:v]setpts=PTS+{starts[k]:.3f}/TB,"
                   f"tpad=stop_mode=clone:stop_duration=0.3,"
                   f"format=yuva420p,"
-                  f"fade=t=in:st={starts[k]:.3f}:d={XF:.3f}:alpha=1[kf{k}]")
+                  f"fade=t=in:st={starts[k]:.3f}:d={xf:.3f}:alpha=1[kf{k}]")
         fc.append(f"{prev}[kf{k}]overlay=0:0:eof_action=pass[x{k}]")
         prev = f"[x{k}]"
     if tail_file:
-        # tail_fade пришёл из _make_tail — не пересчитываем формулу второй раз.
         off = starts[-1] + dur_last - tail_fade
         fc.append(f"[{ti}:v]setpts=PTS+{off:.3f}/TB,"
                   f"format=yuva420p,"
@@ -397,7 +345,6 @@ def _build_video(scene_files, tail_file, tail_fade, dur_last, dur0, tmp, starts,
         fc.append(f"{prev}[kft]overlay=0:0:eof_action=pass[xt]")
         prev = "[xt]"
     y = VIEW_H - PROGRESS_HEIGHT - PROGRESS_MARGIN
-    # Полоса выезжает слева: x = W*t/total - W (от -W при t=0 до 0 при t=total).
     fc.append(f"{prev}[{bi}:v]overlay=x='{VIEW_W}*t/{total:.3f}-{VIEW_W}'"
               f":y={y}:eof_action=repeat[vb]")
 
@@ -427,9 +374,20 @@ def assemble_and_render(clips, tmp, out_path):
     t0 = time.time()
 
     durs = [float(c.duration) for c in clips]
+    # FIX: раньше XF не валидировался. Если TTS/рендер дал сцену короче
+    # кроссфейда, starts[i+1] < starts[i] → видео «прыгает назад»,
+    # filter_complex некорректен, ffmpeg падает с непонятной ошибкой.
+    # Правило: кроссфейд < половины самой короткой сцены.
+    xf_eff = XF
+    if len(durs) >= 2:
+        min_d = min(durs)
+        if min_d > 0 and xf_eff > min_d * 0.5:
+            xf_eff = max(0.1, min_d * 0.4)
+            print(f"XF={XF:.2f} > половины min(dur)={min_d:.2f} — уменьшаю XF до {xf_eff:.2f}")
+
     starts = [0.0]
     for d in durs[:-1]:
-        starts.append(starts[-1] + d - XF)
+        starts.append(starts[-1] + d - xf_eff)
     base_total = starts[-1] + durs[-1]
 
     print(f"Рендер сцен: {len(clips)} шт")
@@ -464,9 +422,6 @@ def assemble_and_render(clips, tmp, out_path):
     total = base_total + LOOP_TAIL - tail_fade if tail_file else base_total
 
     if MAX_TOTAL_SEC > 0 and total > MAX_TOTAL_SEC:
-        # Уточнённое сообщение: если лимит выше base_total — режется только
-        # хвост петли; если ниже — режется конец последней сцены (жёсткая
-        # обрезка). Раньше сообщение всегда говорило про хвост петли.
         if MAX_TOTAL_SEC >= base_total:
             print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
                   f"отрезаю хвост петли")
@@ -476,7 +431,6 @@ def assemble_and_render(clips, tmp, out_path):
                   f"{MAX_TOTAL_SEC:.0f}-й секунде)")
         total = MAX_TOTAL_SEC
 
-    # Звук: музыка (ducking делает sidechaincompress в миксе).
     music_path = os.path.join(tmp, "music.wav")
     make_music(total + 0.5, music_path)
 
@@ -500,7 +454,6 @@ def assemble_and_render(clips, tmp, out_path):
         music_path, MUSIC_VOLUME, pop_path, pops, whoosh_path, whooshes,
         duck_amount=MUSIC_DUCK,
     )
-    # Диагностика обрыва озвучки: длительность собранного микса.
     mix_dur = _probe_audio_dur(mix_wav)
     print(f"Микс собран: длительность {mix_dur} с (ожидалось {total:.1f} с)")
 
@@ -508,7 +461,7 @@ def assemble_and_render(clips, tmp, out_path):
     tmp_out = out_path + ".tmp.mp4"
     try:
         _build_video(scene_files, tail_file, tail_fade, durs[-1], durs[0], tmp,
-                     starts, total, mix_wav, tmp_out)
+                     starts, total, mix_wav, tmp_out, xf=xf_eff)
         normalize_audio(tmp_out)
         os.replace(tmp_out, out_path)
     except Exception:
