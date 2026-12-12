@@ -94,3 +94,12 @@ still-motion>=0.1.2,<1.0
 # Для state/notify/cache и новых модулей
 pyyaml>=6.0
 python-dotenv>=1.0
+
+# --- CI: ротация VK_USER_REFRESH (шаг "Rotate VK refresh token") ---
+# Нужен для шифрования нового refresh-токена под публичный ключ репозитория
+# (libsodium sealed box) через GitHub API. Без пакета шаг ротации упадёт
+# на ImportError — и VK_USER_REFRESH останется старым. Через ~30 дней
+# он истечёт, и автопостинг в VK начнёт падать (YouTube/Telegram уцелеют).
+# 1.5.0 — стабильный релиз, wheels под cp310/cp311/cp312 есть.
+# Проверяется в шаге "Check critical deps" как модуль `nacl`.
+pynacl==1.5.0
