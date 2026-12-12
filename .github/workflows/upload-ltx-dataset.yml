@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install huggingface_hub kaggle
+          pip install huggingface_hub kaggle six
 
       - name: Download model from HuggingFace
         env:
