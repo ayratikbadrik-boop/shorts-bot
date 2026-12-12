@@ -6,7 +6,7 @@ on:
 jobs:
   upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -33,15 +33,54 @@ jobs:
           out_dir = "ltx-video-097"
           os.makedirs(out_dir, exist_ok=True)
 
+          # Загружаем ТОЛЬКО нужные файлы для инференса в fp16:
+          # - *.safetensors (веса трансформера/VAE/текст-энкодера)
+          # - *.json (конфиги)
+          # - *.model, *.txt, *.spiece (токенизатор)
+          # Игнорируем:
+          # - *.bin (дубли весов в старом формате PyTorch)
+          # - *fp32* (полные веса, нам не нужны)
+          # - *.onnx, *.ckpt, *.pth (альтернативные форматы)
+          # - *.gguf (квантованные варианты)
+          # Это уменьшает скачивание с 45 ГБ до ~15 ГБ.
           snapshot_download(
               repo_id="Lightricks/LTX-Video-0.9.7-distilled",
               local_dir=out_dir,
-              local_dir_use_symlinks=False,
+              allow_patterns=[
+                  "*.json",
+                  "*.safetensors",
+                  "*.model",
+                  "*.txt",
+                  "*.spiece",
+                  "*.merges",
+              ],
+              ignore_patterns=[
+                  "*.bin",
+                  "*fp32*",
+                  "*onnx*",
+                  "*ckpt*",
+                  "*.pth",
+                  "*.gguf",
+              ],
               token=os.environ.get("HF_TOKEN") or None,
           )
           print("Модель скачана в", out_dir)
           PY
           du -sh ltx-video-097
+          echo "--- файлы в папке ---"
+          find ltx-video-097 -type f -name "*.safetensors" -exec ls -lh {} \;
+
+      - name: Verify download size
+        run: |
+          SIZE_BYTES=$(du -sb ltx-video-097 | cut -f1)
+          SIZE_GB=$((SIZE_BYTES / 1024 / 1024 / 1024))
+          echo "Скачано: ${SIZE_GB} ГБ"
+          if [ "$SIZE_GB" -lt 5 ]; then
+            echo "ОШИБКА: скачано меньше 5 ГБ — веса модели не пришли"
+            echo "Проверь: не gated ли модель на HF, есть ли HF_TOKEN с правами read"
+            exit 1
+          fi
+          echo "OK: размер разумный"
 
       - name: Create dataset-metadata.json
         env:
@@ -68,8 +107,11 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
         run: |
-          kaggle datasets create -p ltx-video-097 --dir-mode zip \
-            || kaggle datasets version -p ltx-video-097 -m "Automated upload from GitHub Actions" --dir-mode zip
+          # --dir-mode skip: загружаем файлы как есть, БЕЗ зипования.
+          # Это критично: --dir-mode zip падал с OOM на трансформере (10+ ГБ).
+          # skip загружает по одному файлу, каждый ~1-1.5 ГБ — влезает.
+          kaggle datasets create -p ltx-video-097 --dir-mode skip \
+            || kaggle datasets version -p ltx-video-097 -m "Automated upload from GitHub Actions" --dir-mode skip
 
       - name: Show dataset URL
         run: |
