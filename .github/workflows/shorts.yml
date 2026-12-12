@@ -139,6 +139,12 @@ jobs:
           # Оставьте пустым, чтобы не активировать.
           KAGGLE_MODEL_DATASET: ${{ vars.KAGGLE_MODEL_DATASET }}
           KAGGLE_MODEL_DIR: ${{ vars.KAGGLE_MODEL_DIR }}
+          # USE_KAGGLE: главный выключатель Kaggle-оживления.
+          # В Settings → Variables поставь USE_KAGGLE=off — и Kaggle
+          # не будет вызываться вообще (этап 5 за 0 сек, сцены статичные).
+          # Секреты KAGGLE_USERNAME/KAGGLE_KEY остаются на месте.
+          # Вернуть: удалить переменную или поставить USE_KAGGLE=on.
+          USE_KAGGLE: ${{ vars.USE_KAGGLE || 'on' }}
           # OPT: кэш TTS-синтеза между прогонами (переживает перезапуск CI).
           # Отключается TTS_CACHE=0.
           TTS_CACHE: ${{ vars.TTS_CACHE || '1' }}
