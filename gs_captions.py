@@ -20,9 +20,22 @@ _font_attempted = False
 
 
 def ensure_font():
+    """Скачивает Nunito, если его ещё нет.
+
+    Логика флагов:
+    - _font_ready=True: файл есть (или скачан ранее) — выходим.
+    - font.ttf уже лежит на диске — помечаем готовым и выходим.
+    - _font_attempted=True, но _font_ready=False: предыдущая попытка упала —
+      не долбим сеть повторно, но и _font_ready=True НЕ ставим.
+      (Раньше стояло _font_ready=True в этом случае, что врало о статусе.)
+    """
     global _font_ready, _font_attempted
-    if _font_ready or _font_attempted or os.path.exists("font.ttf"):
+    if _font_ready:
+        return
+    if os.path.exists("font.ttf"):
         _font_ready = True
+        return
+    if _font_attempted:
         return
     _font_attempted = True
     try:
@@ -66,8 +79,12 @@ _thumb_font_attempted = False
 
 def ensure_thumb_font():
     global _thumb_font_ready, _thumb_font_attempted
-    if _thumb_font_ready or _thumb_font_attempted or os.path.exists("thumb_font.ttf"):
+    if _thumb_font_ready:
+        return
+    if os.path.exists("thumb_font.ttf"):
         _thumb_font_ready = True
+        return
+    if _thumb_font_attempted:
         return
     _thumb_font_attempted = True
     family = (THUMB_FONT or "Lilita+One").strip()
@@ -182,6 +199,8 @@ def caption_frame(words, active_idx, font):
 
 def _badge_image(text, tmp, tag, size, fg, bg, stroke=(0, 0, 0, 0),
                  max_w=None, pad_x=28, pad_y=15):
+    """Универсальная плашка: хук, CTA, тизер. size — размер шрифта,
+    фактические размеры вычисляются из текста и паддингов."""
     if max_w is None:
         max_w = CAPTION_MAX_W
     font = load_font(size)
@@ -255,19 +274,24 @@ def _tease_overlay(start, gap, tmp, lang, tag="tease"):
                             (232, 119, 34, 235), (0, 0, 0, 170),
                             max_w=TEASE_MAX_W, pad_x=26, pad_y=13)
         vis = min(gap + 0.8, 2.2)
-        base = (ImageClip(path, transparent=True)
+        return (ImageClip(path, transparent=True)
                 .set_duration(vis)
                 .crossfadein(min(0.12, max(gap * 0.3, 0.05)))
                 .crossfadeout(min(0.3, vis * 0.35))
                 .set_start(max(0.0, start))
                 .set_position(("center", TEASE_Y)))
-        return base
     except Exception as e:
         print(f"Плашка тизера не собралась ({str(e)[:60]})")
         return None
 
 
 def load_segments(timing_path, dur):
+    """Тайминги субтитров, отмасштабированные под фактическую длительность.
+
+    ratio = dur / total: если озвучку обрезали по MAX_SCENE_DUR, все
+    сегменты пропорционально сжимаются под новую длину. Поэтому
+    предупреждение «субтитры поплывут при обрезке» в gs_clips — ложное.
+    """
     try:
         with open(timing_path, encoding="utf-8") as f:
             data = json.load(f)
@@ -351,8 +375,13 @@ def build_caption_clips(segs, tmp, tag, dur):
                     img = img.resize((max(1, int(img.width * scale)),
                                       max(1, int(img.height * scale))), Image.LANCZOS)
                 canvas = Image.new("RGBA", base_size, (0, 0, 0, 0))
-                canvas.alpha_composite(img, ((base_size[0] - img.width) // 2,
-                                             (base_size[1] - img.height) // 2))
+                # paste с alpha-каналом как маской, а не alpha_composite:
+                # при pop-скейле img может вылезти за base_size, а
+                # alpha_composite требует dest >= 0 и img.width + dest[0]
+                # <= canvas.width — падает ValueError. paste корректно
+                # обрезает по краям холста.
+                canvas.paste(img, ((base_size[0] - img.width) // 2,
+                                   (base_size[1] - img.height) // 2), img.split()[3])
                 arr = np.array(canvas)
                 return arr[:, :, :3], arr[:, :, 3] / 255.0
 
