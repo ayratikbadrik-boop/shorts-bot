@@ -316,9 +316,8 @@ def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
                   f"offset={off:.3f}[xt]")
         prev = "[xt]"
     y = VIEW_H - PROGRESS_HEIGHT - PROGRESS_MARGIN
-    # Полоса «выезжает» слева: x = min(0, W*t/total - W). Полный PNG-стрип,
-    # сдвинутый влево, виден ровно настолько, насколько пройден ролик.
-    fc.append(f"{prev}[{bi}:v]overlay=x='min(0\\,{VIEW_W}*t/{total:.3f}\\,-{VIEW_W})'"
+    # Полоса выезжает слева: x = W*t/total - W (от -W при t=0 до 0 при t=total).
+    fc.append(f"{prev}[{bi}:v]overlay=x='{VIEW_W}*t/{total:.3f}-{VIEW_W}'"
               f":y={y}:eof_action=repeat[vb]")
 
     args += ["-filter_complex", ";".join(fc),
