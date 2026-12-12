@@ -391,6 +391,23 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
 
 # ---------- Оживление первой сцены ----------
 
+def _log_raw_response(e, context):
+    """Достаём тело ответа из исключения gradio_client, если оно есть.
+
+    JSONDecodeError значит «ответ не JSON» — обычно это HTML-страница
+    с 4xx/5xx. Без тела невозможно понять, signature это, auth или 500.
+    """
+    resp = getattr(getattr(e, "response", None), "text", None)
+    if not resp:
+        # gradio_client кладёт ответ в .response или .body в разных версиях
+        resp = getattr(e, "body", None)
+    if resp:
+        if isinstance(resp, bytes):
+            try: resp = resp.decode("utf-8", "ignore")
+            except Exception: resp = repr(resp)
+        print(f"Оживление: {context}, тело ответа Space: {str(resp)[:400]}")
+
+
 def animate_first_scene(image_path, prompt, tmp):
     if not HF_I2V_SPACE or HF_I2V_SPACE.lower() in ("off", "no", "0", "false"):
         print("Оживление отключено (HF_I2V_SPACE пуст или off)")
@@ -446,13 +463,22 @@ def animate_first_scene(image_path, prompt, tmp):
                     continue
             if client is None:
                 raise RuntimeError(f"Client() не удался: {c_err}")
-            job = client.submit(
-                input_image=handle_file(image_path),
-                prompt=(prompt or "gentle cartoon animation, subtle movement, smooth motion")[:400],
-                # randomize_seed=True переопределял seed=42; фиксируем сид,
-                # чтобы прогоны были воспроизводимы.
-                steps=6, duration_seconds=4.0, guidance_scale=1, guidance_scale_2=1,
-                seed=42, randomize_seed=False, api_name="/generate_video")
+
+            # submit и result обёрнуты отдельно: JSONDecodeError на submit
+            # значит signature mismatch (Space вернул HTML с 400), а на
+            # result — уже ошибка выполнения. Без разделения в логе было
+            # просто "JSONDecodeError", по которому ничего не диагностировать.
+            try:
+                job = client.submit(
+                    input_image=handle_file(image_path),
+                    prompt=(prompt or "gentle cartoon animation, subtle movement, smooth motion")[:400],
+                    # randomize_seed=True переопределял seed=42; фиксируем сид,
+                    # чтобы прогоны были воспроизводимы.
+                    steps=6, duration_seconds=4.0, guidance_scale=1, guidance_scale_2=1,
+                    seed=42, randomize_seed=False, api_name="/generate_video")
+            except json.JSONDecodeError as e:
+                _log_raw_response(e, "submit: ответ не JSON")
+                raise
             while not job.done():
                 if time.time() - start > HARD_DEADLINE:
                     print(f"Оживление: дедлайн {HARD_DEADLINE:.0f} c истёк, "
@@ -463,7 +489,11 @@ def animate_first_scene(image_path, prompt, tmp):
                         pass
                     return None
                 time.sleep(2)
-            result = job.result()
+            try:
+                result = job.result()
+            except json.JSONDecodeError as e:
+                _log_raw_response(e, "result: ответ не JSON")
+                raise
             video = result[0] if isinstance(result, (list, tuple)) else result
             out = os.path.join(tmp, "scene1_anim.mp4")
             if isinstance(video, str) and video.startswith("http"):
@@ -481,8 +511,16 @@ def animate_first_scene(image_path, prompt, tmp):
             return out
         except Exception as e:
             last_err = e
+            elapsed = time.time() - t_att
             print(f"Оживление: попытка {attempt + 1}/3 не удалась за "
-                  f"{time.time() - t_att:.2f} c ({type(e).__name__}: {e})")
+                  f"{elapsed:.2f} c ({type(e).__name__}: {e})")
+            # Быстрый отказ (<2 с) — это не временный сбой Space, а
+            # signature mismatch или 401/403 по токену. Ретраить
+            # бессмысленно: 3 попытки по 0.5 с только шумят в логах.
+            if elapsed < 2.0:
+                print("Оживление: быстрый отказ — вероятно signature/auth, "
+                      "retry не поможет")
+                break
     print(f"Оживление не удалось — сцена останется статичной "
           f"(последняя причина: {last_err})")
     return None
