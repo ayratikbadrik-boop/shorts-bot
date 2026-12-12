@@ -170,11 +170,19 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     ffmpeg падал с 'Invalid stream specifier: voice', потому что amix
     ссылался на поток, которого в том же графе нет.
 
-    adelay записывается как 'adelay=ms|ms', а не 'adelay=ms:all=1':
-    опция 'all' появилась только в ffmpeg 4.3, а в CI стоит старая сборка
-    (Option 'all' not found). Два одинаковых числа через '|' работают
-    и в старых, и в новых ffmpeg и дают ту же задержку для обоих каналов
-    стерео (поток уже приведён к channel_layouts=stereo выше).
+    Совместимость со старым ffmpeg (в CI он моложе 4.3 — судя по тому,
+    что 'all' у adelay не найден):
+    - adelay=ms|ms вместо adelay=ms:all=1 (all появился в 4.3);
+    - amix=inputs=N:dropout_transition=100000 + volume=N вместо
+      amix:normalize=0 (normalize появился в 4.4). Semantically эквивалентно:
+      dropout_transition отключает перенормировку посреди потока, amix
+      делит каждый вход на N, volume=N возвращает исходный уровень.
+      Компенсация стоит ДО asplit, иначе ключ sidechain окажется в N раз
+      тише микса, и компрессор будет срабатывать слабее.
+
+    Никаких опций новее 4.0 в графе не остаётся: adelay=ms|ms,
+    amix с dropout_transition, asplit, apad=whole_len, sidechaincompress,
+    aresample, aformat, atrim, afade, volume — всё из классического набора.
     """
     args = ["-y", "-loglevel", "error"]
     voice_inputs = []
@@ -208,8 +216,17 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     if n_voice == 1:
         fc.append(f"{voice_labels[0]}anull[vm]")
     else:
+        # normalize=0 есть не во всех сборках ffmpeg (появился в 4.4).
+        # Компенсация volume=N с огромным dropout_transition даёт тот же
+        # результат на любой версии: amix не перенормирует громкость
+        # посреди потока, volume=N возвращает суммарный уровень.
+        # Компенсация идёт ДО asplit — и микс, и ключ sidechain получают
+        # полноценный голос; если скомпенсировать только микс, ducking
+        # ослабнет, потому что ключ останется в N раз тише.
         fc.append(f"{''.join(voice_labels)}"
-                  f"amix=inputs={n_voice}:normalize=0:duration=longest[vm]")
+                  f"amix=inputs={n_voice}:duration=longest:"
+                  f"dropout_transition=100000[vmx]")
+        fc.append(f"[vmx]volume={n_voice}[vm]")
 
     labels = []
     idx = len(voice_inputs)
@@ -251,7 +268,9 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
             x = f"volume={max(0.0, float(vol)):.3f}"
             ms = int(round(st * 1000))
             if ms > 0:
-                # 'ms|ms' вместо 'ms:all=1' — см. docstring функции.
+                # 'ms|ms' вместо 'ms:all=1' — all у adelay появился в 4.3,
+                # в CI бинарь старше. Два одинаковых числа через '|' дают
+                # ту же задержку для обоих каналов стерео.
                 x += f",adelay={ms}|{ms}"
             fc.append(f"[{tag}{k}]{x}[{tag}f{k}]")
             labels.append(f"[{tag}f{k}]")
@@ -275,23 +294,19 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
 
     n_in = len(labels)
     head = "".join(labels)
-    # normalize=0 отключает деление громкости на число входов (ffmpeg >= 4.4).
-    # Старые сборки — запасной вариант: обычный amix + компенсация громкости.
-    attempts = [
-        f"{prefix}{head}amix=inputs={n_in}:normalize=0:duration=longest[mix];[mix]{tail_f}",
-        f"{prefix}{head}amix=inputs={n_in}:duration=longest[mix];[mix]volume={n_in},{tail_f}",
-    ]
-    last_err = None
-    for expr in attempts:
-        try:
-            _run_ffmpeg(args + ["-filter_complex", expr, "-map", "[fa]",
-                                "-ar", "44100", "-ac", "2",
-                                "-c:a", "pcm_s16le", out_wav],
-                        what="микс звука (sidechain)")
-            return
-        except RuntimeError as e:
-            last_err = e
-    raise last_err
+    # amix без normalize делит громкость на число входов; dropout_transition
+    # =100000 отключает перенормировку посреди ролика, volume=n_in возвращает
+    # полный уровень. Тот же результат, что у normalize=0, но работает на
+    # любой версии ffmpeg. Второй attempt (с normalize=0) больше не нужен:
+    # после компенсации голоса выше оба варианта отличались только синтаксисом,
+    # которого в старом ffmpeg нет.
+    expr = (f"{prefix}{head}"
+            f"amix=inputs={n_in}:duration=longest:dropout_transition=100000[mix];"
+            f"[mix]volume={n_in},{tail_f}")
+    _run_ffmpeg(args + ["-filter_complex", expr, "-map", "[fa]",
+                        "-ar", "44100", "-ac", "2",
+                        "-c:a", "pcm_s16le", out_wav],
+                what="микс звука (sidechain)")
 
 
 def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
