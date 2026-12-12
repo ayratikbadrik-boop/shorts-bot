@@ -166,9 +166,6 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
 
     ВАЖНО: fc содержит producer-фильтры для всех меток, которые потом
     потребляет amix ([voice], [music_ducked], [pf0], [wf0] и т.д.).
-    Раньше эти producer'ы собирались в fc, но в filter_complex не попадали —
-    ffmpeg падал с 'Invalid stream specifier: voice', потому что amix
-    ссылался на поток, которого в том же графе нет.
 
     Совместимость со старым ffmpeg (в CI стоит 4.2.x imageio-сборка):
     - adelay=ms|ms вместо adelay=ms:all=1 (all появился в 4.3);
@@ -178,10 +175,6 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
       amix делит каждый вход на N, volume=N возвращает исходный уровень.
       Компенсация стоит ДО asplit, иначе ключ sidechain окажется в N раз
       тише микса, и компрессор будет срабатывать слабее.
-
-    Никаких опций новее 4.0 в аудиографе не остаётся: adelay=ms|ms,
-    amix с dropout_transition, asplit, apad=whole_len, sidechaincompress,
-    aresample, aformat, atrim, afade, volume — всё из классического набора.
     """
     args = ["-y", "-loglevel", "error"]
     voice_inputs = []
@@ -217,11 +210,8 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     else:
         # normalize=0 есть не во всех сборках ffmpeg (появился в 4.4).
         # Компенсация volume=N с огромным dropout_transition даёт тот же
-        # результат на любой версии: amix не перенормирует громкость
-        # посреди потока, volume=N возвращает суммарный уровень.
-        # Компенсация идёт ДО asplit — и микс, и ключ sidechain получают
-        # полноценный голос; если скомпенсировать только микс, ducking
-        # ослабнет, потому что ключ останется в N раз тише.
+        # результат на любой версии. Компенсация идёт ДО asplit — и микс,
+        # и ключ sidechain получают полноценный голос.
         fc.append(f"{''.join(voice_labels)}"
                   f"amix=inputs={n_voice}:duration=longest:"
                   f"dropout_transition=100000[vmx]")
@@ -267,9 +257,7 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
             x = f"volume={max(0.0, float(vol)):.3f}"
             ms = int(round(st * 1000))
             if ms > 0:
-                # 'ms|ms' вместо 'ms:all=1' — all у adelay появился в 4.3,
-                # в CI бинарь старше. Два одинаковых числа через '|' дают
-                # ту же задержку для обоих каналов стерео.
+                # 'ms|ms' вместо 'ms:all=1' — all у adelay появился в 4.3.
                 x += f",adelay={ms}|{ms}"
             fc.append(f"[{tag}{k}]{x}[{tag}f{k}]")
             labels.append(f"[{tag}f{k}]")
@@ -295,8 +283,7 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     head = "".join(labels)
     # amix без normalize делит громкость на число входов; dropout_transition
     # =100000 отключает перенормировку посреди ролика, volume=n_in возвращает
-    # полный уровень. Тот же результат, что у normalize=0, но работает на
-    # любой версии ffmpeg.
+    # полный уровень. Тот же результат, что у normalize=0, на любой версии.
     expr = (f"{prefix}{head}"
             f"amix=inputs={n_in}:duration=longest:dropout_transition=100000[mix];"
             f"[mix]volume={n_in},{tail_f}")
@@ -306,21 +293,25 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
                 what="микс звука (sidechain)")
 
 
-def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
+def _build_video(ff, scene_files, tail_file, dur_last, dur0, tmp, starts, total,
                  audio_wav, out_path):
     """Финальная сборка.
 
-    Кроссфейды БЕЗ xfade: фильтр появился в ffmpeg 4.3, а в CI стоит
-    imageio-сборка 4.2.x — 'No such filter: xfade'. Вместо него — классический
-    приём: входящая сцена сдвигается по времени (setpts), её альфа-канал
-    плавно проявляется fade-ом (fade=t=in:st=...:d=...:alpha=1), а overlay
-    кладёт её поверх предыдущего потока. До момента st сцена невидима
-    (альфа 0, overlay пропускает нижний слой), после своего конца
-    eof_action=pass перестаёт мешать. Результат визуально тот же кроссфейд,
-    работает на любом ffmpeg.
+    Кроссфейды БЕЗ xfade (его нет в ffmpeg 4.2.x imageio-сборки):
+    входящая сцена сдвигается по времени (setpts), её альфа-канал плавно
+    проявляется fade-ом (alpha=1), overlay кладёт её поверх предыдущего
+    потока. До момента st сцена невидима (альфа 0), после своего конца
+    eof_action=pass перестаёт мешать.
 
-    Ссылка на вход в filter_complex обязана быть в скобках ([0:v], а не 0:v) —
-    иначе ffmpeg читает её как имя фильтра ('No such filter: 0:v').
+    ГЛАВНОЕ: overlay обрывается по EOF своего main-потока. Главным
+    цепочки служит сцена 0 — без паддинга вся композиция закончилась бы
+    на ~11-й секунде (длина первой сцены), при 60-секундном звуке.
+    Поэтому сцену 0 дотягиваем клоном последнего кадра (tpad) до конца
+    ролика. Каждую сцену-оверлей тоже клонируем на +0.3 с: закрывает
+    расхождение фактической длительности файла и clip.duration (±1 кадр),
+    иначе на стыке мог бы просветить замороженный фон на 1-2 кадра.
+
+    Ссылка на вход в filter_complex обязана быть в скобках ([0:v]).
     """
     args = ["-y", "-loglevel", "error"]
     for p in scene_files:
@@ -334,9 +325,14 @@ def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
     args += ["-i", _make_bar(tmp)]
 
     fc = []
-    prev = "[0:v]"
+    # База-подложка: клон последнего кадра сцены 0 до конца ролика (+0.5 с
+    # запаса, чтобы main гарантированно пережил -t и не оборвал график).
+    stop_pad = max(0.0, total - dur0 + 0.5)
+    fc.append(f"[0:v]tpad=stop_mode=clone:stop_duration={stop_pad:.3f}[b0]")
+    prev = "[b0]"
     for k in range(1, len(scene_files)):
         fc.append(f"[{k}:v]setpts=PTS+{starts[k]:.3f}/TB,"
+                  f"tpad=stop_mode=clone:stop_duration=0.3,"
                   f"format=yuva420p,"
                   f"fade=t=in:st={starts[k]:.3f}:d={XF:.3f}:alpha=1[kf{k}]")
         fc.append(f"{prev}[kf{k}]overlay=0:0:eof_action=pass[x{k}]")
@@ -450,7 +446,7 @@ def assemble_and_render(clips, tmp, out_path):
     print(f"Итоговая длительность: {total:.1f} с (цель 38-50)")
     tmp_out = out_path + ".tmp.mp4"
     try:
-        _build_video(ff, scene_files, tail_file, durs[-1], tmp, starts,
+        _build_video(ff, scene_files, tail_file, durs[-1], durs[0], tmp, starts,
                      total, mix_wav, tmp_out)
         normalize_audio(tmp_out)
         os.replace(tmp_out, out_path)
