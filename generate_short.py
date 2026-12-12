@@ -10,6 +10,13 @@
 # в батче не роняет ролик — она остаётся статичной.
 # Время работы Kaggle вычитается из бюджета пайплайна (t_pipeline += ...),
 # чтобы ожидание ядра не съедало бюджет генерации сцен.
+#
+# Правки этого прохода:
+# 1. _make_run_id: datetime.utcnow() → datetime.now(timezone.utc)
+#    (utcnow deprecated в Python 3.12+, уходит в 3.14).
+# 2. EN-версия: добавлен per-scene контроль бюджета — если бюджет
+#    исчерпан в середине EN-сборки, EN отменяется целиком (клипы
+#    закрываются, video_yt остаётся RU), а не рендерится огрызок.
 
 import argparse
 import hashlib
@@ -19,7 +26,7 @@ import shutil
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from gs_cache import mark_stage, run_dir, stage_done
 from gs_clips import _prepare_image, build_anim_clip, make_clip
@@ -112,14 +119,12 @@ def _animate_batch(items, tmp, t_pipeline):
         return None, t_pipeline
     elapsed = time.time() - t_k
     t_pipeline += elapsed
-    print(
-        f"Kaggle-батч занял {elapsed / 60:.1f} мин — бюджет пайплайна компенсирован"
-    )
+    print(f"Kaggle-батч занял {elapsed / 60:.1f} мин — бюджет пайплайна компенсирован")
     return anim_paths or None, t_pipeline
 
 
 def _make_run_id(topic: str) -> str:
-    raw = f"{topic}_{datetime.utcnow().strftime('%Y%m%d')}"
+    raw = f"{topic}_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
 
 
@@ -334,14 +339,20 @@ def main(dry_run: bool = False, stage: str = "all"):
                 scenes_en = make_scenes_en(scenes)
                 if scenes_en:
                     if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
-                        log.warning(
-                            "пайплайн: бюджет исчерпан — EN-версию пропускаем"
-                        )
+                        log.warning("пайплайн: бюджет исчерпан — EN-версию пропускаем")
                         print("EN-версия: пропущена (бюджет пайплайна исчерпан)")
                     else:
                         tmp_en = tempfile.mkdtemp()
                         clips_en = []
+                        en_aborted = False
                         for i, s in enumerate(scenes_en):
+                            if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
+                                en_aborted = True
+                                log.warning(
+                                    "пайплайн: бюджет исчерпан — EN прерываю на сцене %d", i
+                                )
+                                print(f"EN-версия: прервана по бюджету на сцене {i + 1}")
+                                break
                             if i == len(scenes_en) - 1 and i > 0 and _is_cta(s):
                                 reuse_en = os.path.join(tmp_ru, f"img{i - 1}.png")
                             else:
@@ -358,52 +369,61 @@ def main(dry_run: bool = False, stage: str = "all"):
                                     is_last=(i == len(scenes_en) - 1),
                                 )
                             )
-                        for i, ap in enumerate(anim_paths or []):
-                            if not ap or i >= len(clips_en):
-                                continue
-                            old_en = clips_en[i]
-                            try:
-                                clips_en[i] = build_anim_clip(
-                                    ap,
-                                    scenes_en[i]["text"],
-                                    tmp_en,
-                                    old_en,
-                                    cap_index=i,
-                                    # FIX: is_last не передавался — при
-                                    # оживлённой последней сцене EN-версии
-                                    # CTA-плашка терялась.
-                                    is_last=(i == len(scenes_en) - 1),
-                                    lang="en",
-                                )
+                        if en_aborted:
+                            for c in clips_en:
                                 try:
-                                    old_en.close()
+                                    c.close()
                                 except Exception:
                                     pass
-                            except Exception as e:
-                                print(
-                                    f"EN: анимация сцены {i + 1} не собралась ({e}) — статика"
-                                )
-                        current_stage = "render_en"
-                        en_out = str(run_dir(run_id) / "short_en.mp4")
-                        if stage_done(run_id, "render_en") and os.path.exists(en_out):
-                            print(f"[cache] render_en уже готов — использую {en_out}")
-                            shutil.copyfile(en_out, "short_en.mp4")
+                            clips_en = []
+                            print("EN-версия: отменена, публикую русскую")
                         else:
-                            assemble_and_render(clips_en, tmp_en, "short_en.mp4")
-                            shutil.copyfile("short_en.mp4", en_out)
-                            mark_stage(run_id, "render_en")
-                        video_yt, lang_yt = "short_en.mp4", "en"
-                        title_yt = make_title_en(topic)
-                        tags_en = make_hashtags(topic, "en")
-                        desc_yt = (
-                            f"{title_yt}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}"
-                        )
-                        if DONATE:
-                            desc_yt += f"\n\nSupport: {DONATE}"
-                        if PARTNERS:
-                            desc_yt += f"\n\n{PARTNERS}"
-                        desc_yt += "\n\n" + tags_en
-                        print("Английская версия готова: short_en.mp4")
+                            for i, ap in enumerate(anim_paths or []):
+                                if not ap or i >= len(clips_en):
+                                    continue
+                                old_en = clips_en[i]
+                                try:
+                                    clips_en[i] = build_anim_clip(
+                                        ap,
+                                        scenes_en[i]["text"],
+                                        tmp_en,
+                                        old_en,
+                                        cap_index=i,
+                                        # FIX: is_last не передавался — при
+                                        # оживлённой последней сцене EN-версии
+                                        # CTA-плашка терялась.
+                                        is_last=(i == len(scenes_en) - 1),
+                                        lang="en",
+                                    )
+                                    try:
+                                        old_en.close()
+                                    except Exception:
+                                        pass
+                                except Exception as e:
+                                    print(
+                                        f"EN: анимация сцены {i + 1} не собралась ({e}) — статика"
+                                    )
+                            current_stage = "render_en"
+                            en_out = str(run_dir(run_id) / "short_en.mp4")
+                            if stage_done(run_id, "render_en") and os.path.exists(en_out):
+                                print(f"[cache] render_en уже готов — использую {en_out}")
+                                shutil.copyfile(en_out, "short_en.mp4")
+                            else:
+                                assemble_and_render(clips_en, tmp_en, "short_en.mp4")
+                                shutil.copyfile("short_en.mp4", en_out)
+                                mark_stage(run_id, "render_en")
+                            video_yt, lang_yt = "short_en.mp4", "en"
+                            title_yt = make_title_en(topic)
+                            tags_en = make_hashtags(topic, "en")
+                            desc_yt = (
+                                f"{title_yt}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}"
+                            )
+                            if DONATE:
+                                desc_yt += f"\n\nSupport: {DONATE}"
+                            if PARTNERS:
+                                desc_yt += f"\n\n{PARTNERS}"
+                            desc_yt += "\n\n" + tags_en
+                            print("Английская версия готова: short_en.mp4")
                 else:
                     log.warning(
                         "make_scenes_en вернул пусто — YouTube пойдёт с русской"
