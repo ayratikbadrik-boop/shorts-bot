@@ -25,7 +25,9 @@ MIN_SCENE_DUR = 0.3
 PAN_DX_FRACTION = 35 / 720
 PAN_DY_FRACTION = 50 / 1280
 
-# Дедлайн на оживление (HF Space). Через env можно поднять до 240–300 с.
+# Дедлайн на оживление (HF Space). Раньше был жёстко 180 с — на холодном
+# старте Space может не уложиться, и мы теряли анимацию. Через env можно
+# поднять до 240–300 с, если CI позволяет по общему бюджету.
 HF_ANIM_DEADLINE_SEC = float(os.getenv("HF_ANIM_DEADLINE_SEC") or "180")
 
 # KENBURNS_FADE больше не нужен: переходы между сценами делает xfade
@@ -87,7 +89,7 @@ def _zoompan_base(img_path, dur, i, out_path):
           f":x='iw/2-(iw/zoom/2)+{dx:.1f}*{e}'"
           f":y='ih/2-(ih/zoom/2)+{dy:.1f}*(1-{e})'"
           f":d={N}:s={VIEW_W}x{VIEW_H}:fps={RENDER_FPS}")
-    args = ["-y", "-loglevel", "error", "-i", img_path,
+    args = [_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", img_path,
             "-vf", vf, "-frames:v", str(N),
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
             "-pix_fmt", "yuv420p", out_path]
