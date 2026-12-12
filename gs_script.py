@@ -144,11 +144,18 @@ def make_topic(used, wiki=None, holiday=None):
                      f"«{wiki['title']}»: {wiki['extract']}")
     holiday_line = ""
     if holiday:
-        holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}, через "
-                        f"{holiday['days_left']} дн.). ВНИМАНИЕ: праздник — НЕ обязательная тема. "
-                        f"Из 7 тем максимум ОДНА может быть про этот праздник, остальные шесть — "
-                        f"обычные познавательные темы (наука, природа, техника), не связанные "
-                        f"с праздником. Подсказки к праздничной теме, если её предложишь: {holiday['tips']}.")
+        name_words = [w for w in re.split(r"[\s,\-]+", (holiday.get("name") or "").lower()) if len(w) > 4]
+        already = (any(any(w in u.lower() for w in name_words) for u in (used or []))
+                   if name_words else False)
+        if already:
+            holiday_line = ""
+            print("  Праздник уже был в журнале тем — работаем без него")
+        else:
+            holiday_line = (f"\nСКОРО ПРАЗДНИК ЗАВТРА: {holiday['name']} ({holiday['date']}). "
+                            f"ВНИМАНИЕ: праздник — НЕ обязательная тема. "
+                            f"Из 7 тем максимум ОДНА может быть про этот праздник, остальные шесть — "
+                            f"обычные познавательные темы (наука, природа, техника), не связанные "
+                            f"с праздником. Подсказки к праздничной теме, если её предложишь: {holiday['tips']}.")
     part, dirs = _daypart_msk()
     fmts = [
         "загадка-вопрос «а что если…»", "парадокс, который ломает здравый смысл",
