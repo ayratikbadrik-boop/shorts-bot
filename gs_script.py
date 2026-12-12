@@ -49,6 +49,14 @@ def _pick_story_mode(topic):
     return random.choice(action_modes if is_action else safe_modes)
 
 
+def _topic_about_holiday(topic, holiday):
+    """True, если тема сама про праздник (а не просто праздник скоро)."""
+    t = (topic or "").lower()
+    name = (holiday.get("name") or "").lower()
+    words = [w for w in re.split(r"[\s,\-]+", name) if len(w) > 4]
+    return any(w in t for w in words) if words else False
+
+
 def make_title(topic):
     fallback = f"{topic} 🤓"
     try:
@@ -131,13 +139,16 @@ def make_topic(used, wiki=None, holiday=None):
                      f"вариантов с тем же предметом: {', '.join(used[-USED_MEMORY:])}.")
     wiki_line = ""
     if wiki:
-        wiki_line = (f"\nОПОРНЫЙ ФАКТ ИЗ ВИКИПЕДИИ — построй темы на его основе, "
-                     f"не выдумывай поверх:\n«{wiki['title']}»: {wiki['extract']}")
+        wiki_line = (f"\nОПОРНЫЙ ФАКТ ИЗ ВИКИПЕДИИ — можешь использовать как источник идей, "
+                     f"но максимум ДВЕ из 7 тем должны опираться на него:\n"
+                     f"«{wiki['title']}»: {wiki['extract']}")
     holiday_line = ""
     if holiday:
         holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}, через "
-                        f"{holiday['days_left']} дн.). Темы должны быть про этот праздник или о "
-                        f"праздничных чудесах рядом с ним. Подсказки: {holiday['tips']}.")
+                        f"{holiday['days_left']} дн.). ВНИМАНИЕ: праздник — НЕ обязательная тема. "
+                        f"Из 7 тем максимум ОДНА может быть про этот праздник, остальные шесть — "
+                        f"обычные познавательные темы (наука, природа, техника), не связанные "
+                        f"с праздником. Подсказки к праздничной теме, если её предложишь: {holiday['tips']}.")
     part, dirs = _daypart_msk()
     fmts = [
         "загадка-вопрос «а что если…»", "парадокс, который ломает здравый смысл",
@@ -207,7 +218,7 @@ def make_video_prompt(topic, wiki=None, holiday=None):
         wiki_line = (f"\nФАКТ-ОСНОВА (сюжет и все упомянутые факты должны согласовываться с ним, "
                      f"выдумывать поверх нельзя): «{wiki['title']}»: {wiki['extract']}")
     holiday_line = ""
-    if holiday:
+    if holiday and _topic_about_holiday(topic, holiday):
         holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}). "
                         f"Сюжет можно приурочить к празднику. Подсказки: {holiday['tips']}.")
     base_prompt = f"""Тема: {topic}.{wiki_line}{holiday_line}
@@ -371,7 +382,7 @@ def _build_scenes_prompt(topic, story, style, char, wiki, holiday, word_hint="")
         wiki_line = (f"\nФАКТ-ОСНОВА: «{wiki['title']}»: {wiki['extract']}\n"
                      "Каждый факт во вторых репликах должен согласовываться с ним. Ничего не выдумывай сверх него.")
     holiday_line = ""
-    if holiday:
+    if holiday and _topic_about_holiday(topic, holiday):
         holiday_line = (f"\nСКОРО ПРАЗДНИК: {holiday['name']} ({holiday['date']}). Факты и сюжет должны "
                         f"согласовываться с праздником. Подсказки: {holiday['tips']}.")
     hint_line = f"\n{hint}" if (hint := word_hint) else ""
