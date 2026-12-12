@@ -52,7 +52,10 @@ jobs:
         run: |
           python - <<'PY'
           import importlib.util
-          missing = [m for m in ("kaggle", "moviepy", "still_motion") if not importlib.util.find_spec(m)]
+          # "nacl" — это import-имя пакета pynacl, нужного шагу "Rotate VK refresh token".
+          # Если pynacl не поставился — падаем ЗДЕСЬ, а не после 90 минут генерации.
+          missing = [m for m in ("kaggle", "moviepy", "still_motion", "nacl")
+                     if not importlib.util.find_spec(m)]
           if missing:
               print("НЕ УСТАНОВЛЕНО:", ", ".join(missing))
               print("Проверь requirements.txt в репозитории — job падает намеренно,")
@@ -65,7 +68,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/torch
-          key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}
+          # Иммутабельный ключ: кэш не пересоздаётся, пока не поднимешь SILERO_CACHE_VER.
+          # Если Silero обновит веса модели — бампни vars.SILERO_CACHE_VER (например, на 'v2').
+          key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}-${{ vars.SILERO_CACHE_VER || 'v1' }}
 
       - name: Pre-fetch Silero models
         continue-on-error: true
@@ -111,11 +116,13 @@ jobs:
           VK_USER_REFRESH: ${{ secrets.VK_USER_REFRESH }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          SILERO_SPEAKER: ${{ vars.TTS_VOICE }}
-          SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 }}
-          SILERO_SPEAKER_EN: ${{ vars.TTS_VOICE_EN }}
-          SILERO_SPEAKER2_EN: ${{ vars.TTS_VOICE2_EN }}
-          SILERO_REPO: ${{ vars.SILERO_REPO }}
+          # Голоса: если vars.* не задана — используем дефолты, совпадающие
+          # с Pre-fetch выше. Если у тебя другие голоса — задай vars.* явно.
+          SILERO_SPEAKER: ${{ vars.TTS_VOICE || 'v4_ru' }}
+          SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 || 'v4_ru' }}
+          SILERO_SPEAKER_EN: ${{ vars.TTS_VOICE_EN || 'v3_en' }}
+          SILERO_SPEAKER2_EN: ${{ vars.TTS_VOICE2_EN || 'v3_en' }}
+          SILERO_REPO: ${{ vars.SILERO_REPO || 'snakers4/silero-models' }}
           SLOWDOWN: ${{ vars.SLOWDOWN || '0.97' }}
           DIALOGUE_PAUSE: ${{ vars.DIALOGUE_PAUSE || '0.35' }}
           LINK_DONATE: ${{ vars.LINK_DONATE }}
@@ -133,7 +140,7 @@ jobs:
           KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}
           # OPT: если залить веса LTX как Kaggle Dataset (один раз),
           # ядро будет грузить их из /kaggle/input — минус 5–10 мин на запуск.
-          # Оставьте пустым, чтобы не активировать.
+          # Пустой vars.* = "" — gs_kaggle.py должен трактовать это как «не задано».
           KAGGLE_MODEL_DATASET: ${{ vars.KAGGLE_MODEL_DATASET }}
           KAGGLE_MODEL_DIR: ${{ vars.KAGGLE_MODEL_DIR }}
           # OPT: кэш TTS-синтеза между прогонами (переживает перезапуск CI).
@@ -160,6 +167,9 @@ jobs:
         run: python -u generate_short.py
 
       - name: Rotate VK refresh token
+        # always() — потому что новый токен валиден, даже если генератор
+        # упал уже ПОСЛЕ того, как получил и сохранил его в vk_new_refresh.txt.
+        # pynacl гарантированно установлен (см. "Check critical deps").
         if: always()
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -168,7 +178,6 @@ jobs:
             echo "Ротации не было — пропуск"
             exit 0
           fi
-          python -m pip install --quiet pynacl
           python - <<'PY'
           import base64, json, os, urllib.request
           from nacl import encoding, public
@@ -211,6 +220,9 @@ jobs:
 
       - name: Save used topics
         if: always()
+        # Страховка: даже если git-операции неожиданно упадут, job не станет
+        # красным после успешной генерации — просто потеряем один апдейт журнала.
+        continue-on-error: true
         run: |
           set -e
           if [ ! -f used_topics.txt ]; then
