@@ -103,6 +103,11 @@ YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "on")
 # animate_first_scene как URL "'off'", три фейла по 0.5 с и статика.
 HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 
+# USE_KAGGLE: включает основной путь оживления через Kaggle GPU.
+# Читается в gs_clips.animate_first_scene и в generate_short._animate_batch.
+# Дефолт "on" — Kaggle основной, Space (HF) — фолбэк.
+USE_KAGGLE = _flag("USE_KAGGLE", "on")
+
 KEEP_TMP = _flag("KEEP_TMP", "off")
 KEEP_VIDEO = _flag("KEEP_VIDEO", "off")
 
