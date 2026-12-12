@@ -57,6 +57,16 @@ def _topic_about_holiday(topic, holiday):
     return any(w in t for w in words) if words else False
 
 
+def _strip_list_marker(t):
+    """Снимает нумерацию/буллет в начале строки: «1. », «2)», «- », «• ».
+
+    Модель нумерует варианты заголовков даже когда промт просит «без
+    нумерации» — в логе был заголовок «2. Школьные принадлежности…»,
+    потому что random.choice выбрал вторую строку с номером впридачу.
+    """
+    return re.sub(r"^\s*(?:\d+[.)]\s*|[-•]\s*)", "", t).strip()
+
+
 def make_title(topic):
     fallback = f"{topic} 🤓"
     try:
@@ -65,7 +75,7 @@ def make_title(topic):
 до 60 символов каждый, с интригой, цифрой или вопросом.
 Без клише вида «вы не поверите», «шок», «секрет».
 По одному заголовку в строке, без нумерации и кавычек.""")
-        titles = [t.strip().strip("«»\"") for t in raw.splitlines() if t.strip()]
+        titles = [_strip_list_marker(t) for t in raw.splitlines() if t.strip()]
         titles = [t for t in titles if 10 <= len(t) <= 70]
         if titles:
             chosen = random.choice(titles[:3])
@@ -84,7 +94,7 @@ def make_title_en(topic):
 up to 60 characters each, with intrigue, a number or a question.
 No cliches like "you won't believe", "shocking", "secret".
 One title per line, no numbering or quotes.""")
-        titles = [t.strip().strip("«»\"") for t in raw.splitlines() if t.strip()]
+        titles = [_strip_list_marker(t) for t in raw.splitlines() if t.strip()]
         titles = [t for t in titles if 10 <= len(t) <= 70]
         if titles:
             chosen = random.choice(titles[:3])
