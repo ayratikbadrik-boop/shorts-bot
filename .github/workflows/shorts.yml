@@ -101,6 +101,10 @@ jobs:
           HF_TOKEN_2: ${{ secrets.HF_TOKEN_2 }}
           HF_I2V_SPACE: ${{ vars.HF_I2V_SPACE || 'zerogpu-aoti/wan2-2-fp8da-aoti-faster' }}
           HF_ANIM_DEADLINE_SEC: ${{ vars.HF_ANIM_DEADLINE_SEC || '180' }}   # дедлайн оживления сцены 1
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
+          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '45' }}
           KENBURNS_FADE: ${{ vars.KENBURNS_FADE || '0.15' }}                # длина затемнения на стыках
           VK_MODE: ${{ vars.VK_MODE || 'wall' }}                            # способ публикации VK: wall / clip / manual
           VK_DEBUG_NO_ATTACH: ${{ vars.VK_DEBUG_NO_ATTACH || '0' }}         # диагностика поста без вложения
