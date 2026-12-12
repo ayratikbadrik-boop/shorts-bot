@@ -1,7 +1,7 @@
 """State-файл: защита от дублей публикаций, учёт топиков, лог провалов."""
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STATE_PATH = Path(os.getenv("STATE_PATH", "state.json"))
@@ -54,7 +54,9 @@ def mark_published(run_id: str, topic: str, url: str = "") -> None:
     if run_id in published:
         return
     published.append(run_id)
-    state.setdefault("topics_used", {})[topic] = datetime.utcnow().isoformat()
+    # FIX: utcnow() deprecated с 3.12 и станет ошибкой позже.
+    # Пишем tz-aware UTC; старые naive-записи корректно читаются ниже.
+    state.setdefault("topics_used", {})[topic] = datetime.now(timezone.utc).isoformat()
     _save(state)
 
 
@@ -66,7 +68,11 @@ def topic_on_cooldown(topic: str) -> bool:
         last_dt = datetime.fromisoformat(last)
     except Exception:
         return False
-    return datetime.utcnow() - last_dt < timedelta(days=TOPIC_COOLDOWN_DAYS)
+    # FIX: в старых state.json хранится naive-UTC. Приводим к tz-aware,
+    # иначе вычитание aware - naive падает TypeError на Python 3.11+.
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - last_dt < timedelta(days=TOPIC_COOLDOWN_DAYS)
 
 
 def mark_failed(run_id: str, stage: str, error: str) -> None:
@@ -75,7 +81,7 @@ def mark_failed(run_id: str, stage: str, error: str) -> None:
         "run_id": run_id,
         "stage": stage,
         "error": str(error)[:2000],
-        "ts": datetime.utcnow().isoformat(),
+        "ts": datetime.now(timezone.utc).isoformat(),
     })
     state["failed"] = state["failed"][-200:]
     _save(state)
