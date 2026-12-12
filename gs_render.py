@@ -14,10 +14,10 @@ import os, shutil, subprocess, time
 from PIL import Image
 from gs_clips import _cover_crop
 from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
-                       AUDIO_LOWPASS_HZ, LOOP_TAIL, MUSIC_DUCK, MUSIC_VOLUME, POP_VOLUME,
-                       PROGRESS_HEIGHT, PROGRESS_MARGIN, RENDER_BUFSIZE, RENDER_CRF,
-                       RENDER_FPS, RENDER_MAXRATE, VIEW_H, VIEW_W, WHOOSH_VOLUME,
-                       XF, ZOOM_AMOUNT)
+                       AUDIO_LOWPASS_HZ, LOOP_TAIL, MAX_TOTAL_SEC, MUSIC_DUCK,
+                       MUSIC_VOLUME, POP_VOLUME, PROGRESS_HEIGHT, PROGRESS_MARGIN,
+                       RENDER_BUFSIZE, RENDER_CRF, RENDER_FPS, RENDER_MAXRATE,
+                       VIEW_H, VIEW_W, WHOOSH_VOLUME, XF, ZOOM_AMOUNT)
 from gs_sound import make_music, make_pop, make_whoosh
 
 _PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -30,18 +30,6 @@ def _ffmpeg_exe():
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         return "ffmpeg"
-
-
-def _env_float(name, default):
-    """Устойчивый парсинг float из env: битое значение — fallback, не краш импорта."""
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        print(f"{name}={raw!r} не число — использую {default}")
-        return default
 
 
 def _probe_audio_dur(path):
@@ -65,9 +53,10 @@ if RENDER_PRESET not in _PRESETS:
     print(f"RENDER_PRESET={RENDER_PRESET!r} неизвестен — использую veryfast")
     RENDER_PRESET = "veryfast"
 
-# Жёсткий потолок итоговой длительности, сек. 0 = не обрезать.
-# Включается переменной MAX_TOTAL_SEC=50 в окружении/workflow.
-MAX_TOTAL_SEC = max(0.0, _env_float("MAX_TOTAL_SEC", 0.0))
+# MAX_TOTAL_SEC теперь живёт в gs_config.py (единственный источник правды),
+# читается оттуда через импорт выше. Там же клампинг: 0 = не обрезать,
+# 1..9 → 10, >58 → 58 (лимит Shorts). Локальный _env_float и повторный
+# разбор env отсюда убраны, чтобы не было двух источников правды.
 
 
 # _run_ffmpeg всегда добавляет путь к ffmpeg первым аргументом —
@@ -475,8 +464,16 @@ def assemble_and_render(clips, tmp, out_path):
     total = base_total + LOOP_TAIL - tail_fade if tail_file else base_total
 
     if MAX_TOTAL_SEC > 0 and total > MAX_TOTAL_SEC:
-        print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
-              f"жёстко обрезаю хвост (хвост петли уходит первым)")
+        # Уточнённое сообщение: если лимит выше base_total — режется только
+        # хвост петли; если ниже — режется конец последней сцены (жёсткая
+        # обрезка). Раньше сообщение всегда говорило про хвост петли.
+        if MAX_TOTAL_SEC >= base_total:
+            print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
+                  f"отрезаю хвост петли")
+        else:
+            print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
+                  f"жёсткая обрезка (последняя сцена режется по "
+                  f"{MAX_TOTAL_SEC:.0f}-й секунде)")
         total = MAX_TOTAL_SEC
 
     # Звук: музыка (ducking делает sidechaincompress в миксе).
