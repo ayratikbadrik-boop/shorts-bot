@@ -98,7 +98,7 @@ PRE_CROP_W, PRE_CROP_H = 1290, 2295
 RENDER_FPS = max(15, min(60, _safe_int("RENDER_FPS", "30")))
 
 RENDER_CRF = (_clean_env("RENDER_CRF") or "18").strip()
-RENDER_PRESET = (_clean_env("RENDER_PRESET") or "slow").strip().lower()
+RENDER_PRESET = (_clean_env("RENDER_PRESET") or "veryfast").strip().lower()
 RENDER_MAXRATE = (_clean_env("RENDER_MAXRATE") or "14M").strip()
 RENDER_BUFSIZE = (_clean_env("RENDER_BUFSIZE") or "28M").strip()
 
