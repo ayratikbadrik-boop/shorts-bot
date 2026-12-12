@@ -5,7 +5,7 @@
 # пушится через Kaggle API, исполняется на T4, готовый mp4 скачивается
 # из /kaggle/working. Секреты: KAGGLE_USERNAME, KAGGLE_KEY.
 
-import base64, io, json, os, shutil, subprocess, tempfile, time
+import base64, io, json, os, re, shutil, subprocess, tempfile, time
 from PIL import Image
 
 
@@ -64,7 +64,19 @@ MAX_WAIT_MIN = _env_float("KAGGLE_MAX_WAIT_MIN", 45.0)
 # окружения/workflow KAGGLE_I2V_STEPS.
 NUM_STEPS = max(8, _env_int("KAGGLE_I2V_STEPS", 40))
 
+# Токен HF для раннера: без него энкодер качает 219 шардов весов без
+# аутентификации — в логе это «You are sending unauthenticated requests
+# to the HF Hub» (строка 6 лога), медленно и с rate-limit. Шлём тот же
+# HF_TOKEN, что и у Space. None означает «без токена» (анонимный режим).
+_HF_TOKEN = (os.environ.get("HF_TOKEN") or "").strip() or None
+
 OUT_NAME = "animated.mp4"
+
+# «Перевод есть, но вернулся на русском» — частая история, когда LLM
+# отвечает эхом на короткий system-prompt. В логе (строка 52) видно, как
+# в T5-энкодер уехали 253 токена `<unk>`-шума и обрезались до 128. Детектор
+# кириллицы в ответе перевода спасает от этого класса ошибок.
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
 
 class KaggleSkipped(RuntimeError):
@@ -109,7 +121,14 @@ def _translate_prompt(prompt):
     T5-энкодер LTX-Video — английский (max_sequence_length=128 токенов):
     русский промт превращается в <unk>-токены и обрезается до половины —
     в логе ядра это было видно как «с <unk>астел<unk>н<unk>ми стенами…».
-    Переводим через YandexGPT и режем до ~400 символов (~100-120 токенов).
+
+    ВАЖНО: LLM иногда возвращает ответ эхом на исходном языке (короткий
+    system-prompt «Answer in English only» не всегда срабатывает). Проверка
+    `20 <= len(out) <= 400` такую ситуацию пропускает — в реальном логе
+    в энкодер уехал русский промт на 253 токена, обрезанный до 128.
+    Поэтому после перевода явно проверяем отсутствие кириллицы; если она
+    есть — считаем перевод неудавшимся и берём англоязычный дефолт.
+
     При любом сбое — англоязычный дефолт: движение без семантики лучше,
     чем шум вместо промта.
     """
@@ -117,12 +136,17 @@ def _translate_prompt(prompt):
     try:
         from gs_api import gpt
         out = gpt(
-            "You are a translator for video generation prompts. Answer in English only.",
-            f"Translate this video animation prompt into simple English, "
-            f"keep it under 60 words, no explanations:\n{prompt}",
+            "You are a translator for video generation prompts. "
+            "Translate to English. Output ONLY the English translation, "
+            "without quotes, prefixes or explanations.",
+            f"Translate into simple English, keep it under 60 words:\n{prompt}",
             max_tokens=300, temperature=0.3)
         if isinstance(out, str):
             out = out.strip().strip("«»\"'")
+            if _CYRILLIC_RE.search(out):
+                print(f"Kaggle: перевод вернул кириллицу ({len(out)} симв.) — "
+                      f"беру англоязычный дефолт")
+                return fallback
             if 20 <= len(out) <= 400:
                 print(f"Kaggle: промт переведён ({len(out)} симв.): {out[:80]}...")
                 return out[:400]
@@ -150,6 +174,7 @@ from diffusers import LTXImageToVideoPipeline
 PROMPT = %(prompt)r
 IMG_B64 = %(img_b64)r
 STEPS = %(steps)r
+HF_TOKEN = %(hf_token)r  # None, если не задан в CI — тогда анонимный доступ
 OUT = "/kaggle/working/animated.mp4"
 W, H, FRAMES = 736, 1280, 121  # кратны 32 / 8; ~4 с при 30 fps
 
@@ -162,13 +187,15 @@ img = img.crop((left, top, left + W, top + H))
 
 # dtype вместо устаревшего torch_dtype (в свежих diffusers); для старых
 # версий — фолбэк на torch_dtype. Загружаем в fp16: полная модель в fp32
-# занимала бы ~30 ГиБ.
+# занимала бы ~30 ГиБ. token=HF_TOKEN убирает «unauthenticated requests»
+# из лога и ускоряет скачивание 219 шардов весов.
+_extra = {"token": HF_TOKEN} if HF_TOKEN else {}
 try:
     pipe = LTXImageToVideoPipeline.from_pretrained(
-        "Lightricks/LTX-Video", dtype=torch.float16)
+        "Lightricks/LTX-Video", dtype=torch.float16, **_extra)
 except TypeError:
     pipe = LTXImageToVideoPipeline.from_pretrained(
-        "Lightricks/LTX-Video", torch_dtype=torch.float16)
+        "Lightricks/LTX-Video", torch_dtype=torch.float16, **_extra)
 
 # НЕ pipe.to("cuda"): у T4 всего 14.5 ГиБ, а полный пайплайн LTX-Video
 # даже в fp16 (~15 ГиБ: T5-XXL + трансформер + VAE) целиком не помещается —
@@ -223,7 +250,8 @@ def animate_kaggle(image_path, prompt, out_path, timeout_min=None):
     runner_path = os.path.join(kdir, "runner.py")
     with open(runner_path, "w", encoding="utf-8") as f:
         f.write(_RUNNER_TMPL % {"prompt": runner_prompt,
-                                "img_b64": img_b64, "steps": NUM_STEPS})
+                                "img_b64": img_b64, "steps": NUM_STEPS,
+                                "hf_token": _HF_TOKEN})
     meta = {
         "id": kernel_id,
         "title": "Shorts I2V runner",
