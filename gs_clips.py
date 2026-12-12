@@ -66,7 +66,7 @@ HF_ANIM_DEADLINE_SEC = _env_float("HF_ANIM_DEADLINE_SEC", 180.0)
 
 # ---------- ART-санитизация промтов ----------
 
-# Имя реального человека: два и более слова с заглавной буквой подряд,
+# Имя реального человека: два и более слова с заглавной буквы подряд,
 # кириллицей или латиницей («Андрей Макаревич», «Макаревич, Андрей»).
 # Пары слов типа «Новый Год» под паттерн тоже попадают — для ART это
 # безопасно и на картинки не влияет.
@@ -272,12 +272,33 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
     подсчёта ключа кеша, чтобы кешировался обезличенный вариант.
 
     Санитизация каждого источника выполняется ровно один раз: если
-    img_prompt наследуется от master (у сцены нет своего prompt), повторно
+    img_prompt наследуется из master (у сцены нет своего prompt), повторно
     master уже не обрабатываем — иначе в логе дублируется сообщение.
+
+    Идемпотентна по пути: если img{i}.png уже существует и нужного размера
+    (например, кадр подготовлен в отдельном шаге батч-оживления), функция
+    возвращает его как есть — без повторной генерации, без повторного
+    усиления контраста/яркости и без shutil.copy(src == dst), который
+    падает с SameFileError. Это важно для generate_short.py: prepared-сцены
+    проходят через make_clip без reuse_image, полагаясь на существующий файл.
     """
     img_path = os.path.join(tmp, f"img{i}.png")
+    # Ранний выход: файл уже подготовлен в этом tmp (шагом предварительной
+    # генерации кадров перед Kaggle-батчем). Проверяем размер, чтобы
+    # перегенерировать случай недописанного/чужого файла.
+    if os.path.exists(img_path):
+        try:
+            with Image.open(img_path) as im:
+                if im.size == (PRE_CROP_W, PRE_CROP_H):
+                    return img_path
+        except Exception:
+            pass  # битый файл — пойдём обычным путём и перезапишем
     if reuse_image and os.path.exists(reuse_image):
-        shutil.copy(reuse_image, img_path)
+        # SameFileError, если src==dst: CTA-сцена переиспользует кадр
+        # предыдущей, но при повторном вызове (prepared-сцены) img_path
+        # может совпасть с reuse_image. Skip copy в этом случае.
+        if os.path.abspath(reuse_image) != os.path.abspath(img_path):
+            shutil.copy(reuse_image, img_path)
     else:
         raw_prompt = scene.get("prompt")
         if isinstance(raw_prompt, str) and raw_prompt.strip():
@@ -466,6 +487,10 @@ def animate_first_scene(image_path, prompt, tmp):
     идёт первым. Если Kaggle-секреты не заданы (KaggleSkipped) или ядро
     упало — включается старый путь через Space. Если и Space выключена
     (HF_I2V_SPACE пуст/off) — сцена остаётся статичной.
+
+    Замечание: в батч-пайплайне (generate_short.py) эта функция НЕ
+    используется — там animate_scenes_batch вызывается напрямую. Функция
+    оставлена для обратной совместимости со старым однопоточным режимом.
     """
     start = time.time()
     prompt = (prompt or "").strip() or \
@@ -605,9 +630,15 @@ def animate_first_scene(image_path, prompt, tmp):
 
 
 def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index=0):
-    """Оживлённая сцена поверх готового клипа. cap_index выбирает правильные
-    файлы таймингов субтитров (cap_t{cap_index}.json) и уникальные имена
-    временных плашек — раньше функция обслуживала только сцену 1."""
+    """Собирает клип с оживлённым визуалом поверх исходного (статика/Ken Burns).
+
+    cap_index — уникальный префикс для файлов субтитров, хук-плашки и
+    timing-json. Без него батч-оживление нескольких сцен в одном tmp_ru
+    писало бы в одни и те же файлы cap0a_*.png / hook0a_*.png / cap_t0.json
+    и затирало друг друга: субтитры сцены N перекрывали бы субтитры сцены
+    N+1, а hook-плашка первой сцены повисла бы на всех. generate_short.py
+    передаёт cap_index=i (индекс сцены).
+    """
     dur = source_clip.duration
     anim = VideoFileClip(anim_path)
     ok = False
@@ -623,15 +654,18 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
             anim = anim.fx(vfx.lum_contrast, lum=2, contrast=0.04)
         except Exception:
             pass
+        # Уникальные префиксы на сцену — иначе файлы разных сцен затираются.
+        cap_prefix = f"cap{cap_index}a"
+        hook_prefix = f"hook{cap_index}a"
+        anim_timing = os.path.join(tmp, f"cap_t{cap_index}.json")
         try:
-            overlays = dynamic_captions(plain_text(text), tmp, f"cap{cap_index}a", dur,
-                                        timing_path=os.path.join(tmp, f"cap_t{cap_index}.json"))
+            overlays = dynamic_captions(plain_text(text), tmp, cap_prefix, dur,
+                                        timing_path=anim_timing)
         except Exception as e:
-            print(f"Субтитры анимации сцены {cap_index + 1} не собрались "
-                  f"({type(e).__name__}: {str(e)[:80]}) — без плашек")
+            print(f"Субтитры анимации не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
             overlays = []
         layers = [anim, vignette_clip(dur, tmp)] + overlays
-        hook = _hook_overlay(text, dur, tmp, f"hook{cap_index}a", hook_text=hook_text)
+        hook = _hook_overlay(text, dur, tmp, hook_prefix, hook_text=hook_text)
         if hook:
             layers.append(hook)
         wm = watermark_clip(dur, tmp)
