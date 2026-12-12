@@ -19,7 +19,6 @@ import shutil
 import sys
 import tempfile
 import time
-import uuid
 from datetime import datetime
 
 from gs_cache import mark_stage, run_dir, stage_done
@@ -96,13 +95,6 @@ def _cleanup_output_videos(keep):
 
 
 def _animate_batch(items, tmp, t_pipeline):
-    """Батч-оживление всех кадров одним ядром.
-
-    Возвращает (anim_paths, t_pipeline). Время Kaggle добавляется к
-    t_pipeline: бюджет пайплайна меряет работу генерации, а не ожидание ядра.
-    Любая ошибка (KaggleSkipped, пустые секреты, падение ядра) даёт
-    anim_paths=None — все сцены останутся статичными, пайплайн продолжится.
-    """
     if not items:
         return None, t_pipeline
     print(f"Оживление: Kaggle-батч на {len(items)} кадров — один запуск ядра")
@@ -127,7 +119,6 @@ def _animate_batch(items, tmp, t_pipeline):
 
 
 def _make_run_id(topic: str) -> str:
-    """Стабильный ID прогона: topic + дата. Защищает от дублей за день."""
     raw = f"{topic}_{datetime.utcnow().strftime('%Y%m%d')}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
 
@@ -178,7 +169,6 @@ def main(dry_run: bool = False, stage: str = "all"):
         print(f"[skip] тема «{topic}» была недавно — выбираю другую")
         return 0
 
-    # ------ Стадия script ------
     if stage == "script":
         print("[stage=script] сценарий готов, выхожу")
         return 0
@@ -202,7 +192,6 @@ def main(dry_run: bool = False, stage: str = "all"):
     t_pipeline = time.time()
 
     try:
-        # ---------- 1. Кадры всех сцен заранее ----------
         items_ru = []
         for i, s in enumerate(scenes):
             if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
@@ -224,10 +213,8 @@ def main(dry_run: bool = False, stage: str = "all"):
             prompt = f"{s.get('prompt') or master}, {master}, {style}"
             items_ru.append((img, prompt))
 
-        # ---------- 2. Батч-оживление одним ядром ----------
         anim_paths, t_pipeline = _animate_batch(items_ru, tmp_ru, t_pipeline)
 
-        # ---------- 3. Клипы ----------
         clips_by_idx = {}
         for i, s in enumerate(scenes):
             if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
@@ -262,7 +249,6 @@ def main(dry_run: bool = False, stage: str = "all"):
             print("КРИТИЧНО: бюджет пайплайна исчерпан до первой сцены")
             return 1
 
-        # ---------- 4. Подмена визуала оживлённых сцен ----------
         for i, ap in enumerate(anim_paths or []):
             if not ap or i >= len(clips):
                 continue
