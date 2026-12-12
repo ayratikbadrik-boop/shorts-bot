@@ -101,6 +101,7 @@ def animate_kaggle(image_path, prompt, out_path, timeout_min=None):
 
     kernel_id = f"{KAGGLE_USERNAME}/{KERNEL_SLUG}"
 
+    # Кадр -> JPEG (компактно) -> base64 прямо в скрипт раннера.
     buf = io.BytesIO()
     with Image.open(image_path) as im:
         im.convert("RGB").save(buf, "JPEG", quality=82)
@@ -126,6 +127,7 @@ def animate_kaggle(image_path, prompt, out_path, timeout_min=None):
     with open(os.path.join(kdir, "kernel-metadata.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
 
+    # Push: если прошлый запуск ещё активен, Kaggle отдаёт 409 — ждём и ретраим.
     for attempt in range(4):
         try:
             _cli(["kernels", "push", "-p", kdir], timeout=300)
