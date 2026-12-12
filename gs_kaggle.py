@@ -1,344 +1,558 @@
 # -*- coding: utf-8 -*-
-# gs_kaggle.py — оживление сцены через Kaggle GPU (LTX-Video i2v).
-# Фолбэк для HF Space: у ZeroGPU ~5 минут GPU в день, у Kaggle ~30 часов
-# в неделю. Механика: приватный kernel-скрипт со встроенным кадром (base64)
-# пушится через Kaggle API, исполняется на T4, готовый mp4 скачивается
-# из /kaggle/working. Секреты: KAGGLE_USERNAME, KAGGLE_KEY.
+# Часть проекта generate_short (разбивка из одного файла)
+#
+# gs_kaggle.py — оживление кадров через Kaggle GPU (батч-режим).
+#
+# Что делает: за ОДИН запуск ядра оживляет все переданные кадры
+# (LTX-Video img2img-video) и, если включено, интерполирует 30→60 fps
+# через RIFE. Модель грузится в ядре один раз, поэтому батч из 6 кадров
+# занимает ~28–30 мин против ~17 мин на каждую сцену отдельными запусками.
+#
+# Механика пуша: кадры сжимаются в JPEG и вшиваются в код ядра как base64
+# (Kaggle ограничивает размер исходника ядра — есть каскад качества:
+# 85/896 → 75/768 → 65/640, пока payload не уложится в бюджет).
+# Ядро кладёт clip{i}.mp4 + batch_result.json в /kaggle/working,
+# раннер скачивает output и раскладывает файлы по out_dir.
+#
+# Переменные окружения (читает РАННЕР, значения вшиваются в payload):
+#   KAGGLE_I2V_STEPS   — шаги диффузии (дефолт 40, у нас 24 в workflow)
+#   KAGGLE_RIFE        — 1/0: интерполяция до 60 fps (дефолт 1)
+#   KAGGLE_GUIDANCE    — guidance_scale LTX (дефолт 3.0)
+#   KAGGLE_MAX_WAIT_MIN— окно ожидания ядра (дефолт 45)
+#   KAGGLE_KERNEL_SLUG — слаг ядра (дефолт shorts-i2v-runner)
+#   KAGGLE_USERNAME / KAGGLE_KEY — доступ (KaggleSkipped, если пусто)
+#
+# Промты переводятся на английский (YandexGPT) ДО вшивания: кириллица в
+# LTX даёт <unk>-артефакты в видео. Перевод кэшируется по хэшу промта.
+# Если перевод вернул кириллицу (LLM иногда эхоит вход), откатываемся на
+# англоязычный дефолт — иначе весь смысл перевода теряется.
 
-import base64, io, json, os, re, shutil, subprocess, tempfile, time
+import base64, io, json, os, re, shutil, sys, tempfile, time
 from PIL import Image
 
+# ---------- Конфиг ядра ----------
 
-def _env_float(name, default):
-    """Устойчивый парсинг float из env: битое значение — fallback, не краш импорта.
+KERNEL_MODEL = "Lightricks/LTX-Video-0.9.7-distilled"   # distilled: быстрее на равных шагах
+KERNEL_W, KERNEL_H = 480, 832          # портрет 9:16-ish, кратно 32
+KERNEL_NUM_FRAMES = 121                # 8k+1 для LTX; ~4 с на 30 fps
+KERNEL_FPS_OUT = 30
+KERNEL_FPS_RIFE = 60
+KERNEL_SEED = 42
+PAYLOAD_BUDGET = 700_000               # бюджет payload в байтах до вшивания
 
-    Без этого битый env (KAGGLE_MAX_WAIT_MIN=abc) валил импорт модуля
-    ValueError-ом. А animate_first_scene в gs_clips ловит только ImportError
-    при ленивом импорте gs_kaggle — ValueError не ловится, и вся «оживлялка»
-    сцены падала бы вместо того, чтобы оставить статику.
-    """
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
+# Лимит исходника ядра у Kaggle ~1 МБ; держим запас до ~950 КБ.
+CODE_HARD_LIMIT = 950_000
+
+# Каскад сжатия кадров: (качество JPEG, большая сторона)
+_FRAME_QUALITY_TIERS = [(85, 896), (75, 768), (65, 640), (60, 560)]
+
+# Дефолтный англоязычный промт: используется, если перевод не удался или
+# вернулся на русском. Движение без семантики лучше, чем <unk>-шум в T5.
+_DEFAULT_ANIM_PROMPT = ("gentle cartoon animation, subtle character movement, "
+                        "smooth motion, cinematic, high quality")
+
+# Детектор кириллицы в ответе перевода. Старый баг: LLM отвечал эхом на
+# входе, проверка длины пропускала, в T5-энкодер уезжали <unk>-токены.
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+
+
+class KaggleSkipped(Exception):
+    """Kaggle-секреты не заданы или пакет не установлен — оживление пропускается."""
+
+
+def _env_int(name, default):
+    raw = (os.getenv(name) or "").strip()
     try:
-        return float(raw)
+        return int(raw) if raw else default
     except ValueError:
         print(f"{name}={raw!r} не число — использую {default}")
         return default
 
 
-def _env_int(name, default):
-    """Устойчивый парсинг int из env: битое значение — fallback."""
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
+def _env_float(name, default):
+    raw = (os.getenv(name) or "").strip()
     try:
-        return int(raw)
+        return float(raw) if raw else default
     except ValueError:
-        print(f"{name}={raw!r} не целое — использую {default}")
+        print(f"{name}={raw!r} не число — использую {default}")
         return default
 
 
-def _ffmpeg_exe():
-    """Путь к ffmpeg: imageio-сборка, если системного нет.
+# ---------- Перевод промта RU→EN ----------
 
-    В CI системного ffmpeg может не быть — там только imageio-ffmpeg.
-    Раньше перекодировка вызывала голый "ffmpeg" и падала по FileNotFoundError
-    на ровном месте; молчаливый fallback ниже («беру как есть») скрывал это
-    в логах, но видео после такого fallback могло быть с «чужим» timebase.
+def _translate_en(text):
+    """RU-промт → EN через YandexGPT. Латиница/пустышка проходит как есть.
+
+    Перевод нужен, потому что кириллица в текстовом энкодере LTX даёт
+    <unk> в видеоряду. Если перевод не удался ИЛИ вернул кириллицу
+    (LLM иногда эхоит вход), подставляем англоязычный дефолт — иначе
+    весь смысл перевода теряется.
     """
+    if not text or all(ord(c) < 128 for c in text):
+        return text
+    api_key = (os.getenv("YANDEX_API_KEY") or "").strip()
+    folder = (os.getenv("YANDEX_FOLDER_ID") or "").strip()
+    if not api_key or not folder:
+        return _DEFAULT_ANIM_PROMPT
     try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return "ffmpeg"
-
-
-KAGGLE_USERNAME = (os.environ.get("KAGGLE_USERNAME") or "").strip()
-KAGGLE_KEY = (os.environ.get("KAGGLE_KEY") or "").strip()
-KERNEL_SLUG = (os.environ.get("KAGGLE_KERNEL_SLUG") or "shorts-i2v-runner").strip()
-POLL_INTERVAL = 20
-MAX_WAIT_MIN = _env_float("KAGGLE_MAX_WAIT_MIN", 45.0)
-# Число шагов диффузии LTX-Video. 40 — качество; 24 — быстрее (~7 мин вместо
-# ~11 мин генерации) с несущественной потерей. Перекрывается переменной
-# окружения/workflow KAGGLE_I2V_STEPS.
-NUM_STEPS = max(8, _env_int("KAGGLE_I2V_STEPS", 40))
-
-# Токен HF для раннера: без него энкодер качает 219 шардов весов без
-# аутентификации — в логе это «You are sending unauthenticated requests
-# to the HF Hub» (строка 6 лога), медленно и с rate-limit. Шлём тот же
-# HF_TOKEN, что и у Space. None означает «без токена» (анонимный режим).
-_HF_TOKEN = (os.environ.get("HF_TOKEN") or "").strip() or None
-
-OUT_NAME = "animated.mp4"
-
-# «Перевод есть, но вернулся на русском» — частая история, когда LLM
-# отвечает эхом на короткий system-prompt. В логе (строка 52) видно, как
-# в T5-энкодер уехали 253 токена `<unk>`-шума и обрезались до 128. Детектор
-# кириллицы в ответе перевода спасает от этого класса ошибок.
-_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
-
-
-class KaggleSkipped(RuntimeError):
-    pass
-
-
-def _cli(args, timeout=300):
-    r = subprocess.run(["kaggle"] + args, capture_output=True, timeout=timeout)
-    out = r.stdout.decode("utf-8", "ignore")
-    err = r.stderr.decode("utf-8", "ignore")
-    if r.returncode != 0:
-        raise RuntimeError(f"kaggle {' '.join(args[:2])}: {err.strip()[-300:]}")
-    return out
-
-
-def _ensure_cli_and_creds():
-    if not (KAGGLE_USERNAME and KAGGLE_KEY):
-        raise KaggleSkipped("Kaggle: не заданы KAGGLE_USERNAME/KAGGLE_KEY")
-    try:
-        _cli(["--version"], timeout=30)
-    except (FileNotFoundError, RuntimeError):
-        subprocess.run(["pip", "install", "-q", "kaggle"], timeout=300)
-        try:
-            _cli(["--version"], timeout=30)
-        except Exception as e:
-            raise KaggleSkipped(f"Kaggle CLI не поднялся: {e}") from e
-    kdir = os.path.expanduser("~/.kaggle")
-    os.makedirs(kdir, exist_ok=True)
-    path = os.path.join(kdir, "kaggle.json")
-    if not os.path.exists(path):
-        with open(path, "w") as f:
-            json.dump({"username": KAGGLE_USERNAME, "key": KAGGLE_KEY}, f)
-        os.chmod(path, 0o600)
-
-
-_DEFAULT_ANIM_PROMPT = "gentle cartoon animation, subtle character movement, smooth motion, cinematic, high quality"
-
-
-def _translate_prompt(prompt):
-    """Перевод промта на английский и обрезка под лимит энкодера.
-
-    T5-энкодер LTX-Video — английский (max_sequence_length=128 токенов):
-    русский промт превращается в <unk>-токены и обрезается до половины —
-    в логе ядра это было видно как «с <unk>астел<unk>н<unk>ми стенами…».
-
-    ВАЖНО: LLM иногда возвращает ответ эхом на исходном языке (короткий
-    system-prompt «Answer in English only» не всегда срабатывает). Проверка
-    `20 <= len(out) <= 400` такую ситуацию пропускает — в реальном логе
-    в энкодер уехал русский промт на 253 токена, обрезанный до 128.
-    Поэтому после перевода явно проверяем отсутствие кириллицы; если она
-    есть — считаем перевод неудавшимся и берём англоязычный дефолт.
-
-    При любом сбое — англоязычный дефолт: движение без семантики лучше,
-    чем шум вместо промта.
-    """
-    fallback = _DEFAULT_ANIM_PROMPT
-    try:
-        from gs_api import gpt
-        out = gpt(
-            "You are a translator for video generation prompts. "
-            "Translate to English. Output ONLY the English translation, "
-            "without quotes, prefixes or explanations.",
-            f"Translate into simple English, keep it under 60 words:\n{prompt}",
-            max_tokens=300, temperature=0.3)
-        if isinstance(out, str):
-            out = out.strip().strip("«»\"'")
-            if _CYRILLIC_RE.search(out):
-                print(f"Kaggle: перевод вернул кириллицу ({len(out)} симв.) — "
-                      f"беру англоязычный дефолт")
-                return fallback
-            if 20 <= len(out) <= 400:
-                print(f"Kaggle: промт переведён ({len(out)} симв.): {out[:80]}...")
-                return out[:400]
-            print(f"Kaggle: перевод не подошёл ({len(out)} симв.) — беру дефолт")
+        import urllib.request
+        body = {
+            "modelUri": f"gpt://{folder}/yandexgpt-lite",
+            "completionOptions": {"temperature": 0.1, "maxTokens": "800"},
+            "messages": [{"role": "user", "text":
+                          "Переведи на английский язык описание сцены для генератора видео. "
+                          "Ответь ТОЛЬКО переводом, без пояснений:\n" + text[:900]}],
+        }
+        req = urllib.request.Request(
+            "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Authorization": f"Api-Key {api_key}",
+                     "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.load(r)
+        out = (data["result"]["alternatives"][0]["message"]["text"] or "").strip()
+        if out and not _CYRILLIC_RE.search(out):
+            return out
+        if out:
+            print(f"  перевод вернул кириллицу ({len(out)} симв.) — беру англоязычный дефолт")
     except Exception as e:
-        print(f"Kaggle: перевод промта не удался ({str(e)[:80]}) — беру дефолт")
-    return fallback
+        print(f"  перевод промта не удался ({type(e).__name__}) — беру англоязычный дефолт")
+    return _DEFAULT_ANIM_PROMPT
 
 
-_RUNNER_TMPL = r'''
-# runner.py — исполняется на Kaggle GPU (T4). Кадр и промт вшиты при пуше.
-import base64, io, os, subprocess
-subprocess.run(["pip", "install", "-q", "-U",
-                "diffusers>=0.32", "transformers", "accelerate"], check=False)
+# ---------- Сжатие кадров для payload ----------
 
-# Расширяемые сегменты аллокатора: меньше фрагментации при работе с
-# большими компонентами. Должно быть выставлено ДО импорта torch.
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+def _frame_b64(path, max_side, quality):
+    """Кадр → JPEG → base64. Ресайз только вниз, пропорции сохраняются."""
+    with Image.open(path) as im:
+        img = im.convert("RGB")
+        w, h = img.size
+        scale = max_side / float(max(w, h))
+        if scale < 1.0:
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
+
+def _payload_base():
+    """Общие поля payload. Один источник для _build_payload и _force_payload,
+    чтобы guidance/rife/steps не разъезжались между каскадом и аварийным путём.
+    """
+    rife = (os.getenv("KAGGLE_RIFE") or "1").lower() not in ("0", "off", "no", "false")
+    return {
+        "model": KERNEL_MODEL, "width": KERNEL_W, "height": KERNEL_H,
+        "num_frames": KERNEL_NUM_FRAMES,
+        "steps": _env_int("KAGGLE_I2V_STEPS", 40),
+        "guidance": _env_float("KAGGLE_GUIDANCE", 3.0),
+        "seed": KERNEL_SEED,
+        "fps_out": KERNEL_FPS_OUT, "fps_rife": KERNEL_FPS_RIFE, "rife": rife,
+    }
+
+
+def _translate_all(items):
+    """Переводит промты с кэшем по усечённой строке. Возвращает список EN-промтов.
+
+    Кэш по `prompt.strip()[:500]` безопасен: ровно эта строка уходит в LTX
+    (там промт тоже режется до 500 симв.).
+    """
+    cache = {}
+    translated = []
+    for _, prompt in items:
+        p = (prompt or "").strip()[:500]
+        if p not in cache:
+            cache[p] = _translate_en(p)
+        translated.append(cache[p])
+    return translated
+
+
+def _build_payload(items):
+    """Каскад качества до бюджета. Возвращает payload с переводами промтов."""
+    translated = _translate_all(items)
+    base = _payload_base()
+    payload = None
+    for q, side in _FRAME_QUALITY_TIERS:
+        frames = [{"img_b64": _frame_b64(p, side, q), "prompt": tp}
+                  for (p, _), tp in zip(items, translated)]
+        total = sum(len(f["img_b64"]) for f in frames)
+        payload = dict(base, frames=frames)
+        if total <= PAYLOAD_BUDGET:
+            print(f"Kaggle: payload {total // 1024} КБ (JPEG q{q}, сторона {side})")
+            return payload
+        print(f"Kaggle: payload {total // 1024} КБ не влез в бюджет — жму сильнее")
+    print("Kaggle: даже минимальное качество не уложилось — беру последний tier как есть")
+    return payload
+
+
+def _force_payload(items):
+    """Аварийный payload: минимальный уровень качества, без каскада."""
+    translated = _translate_all(items)
+    frames = [{"img_b64": _frame_b64(p, 560, 60), "prompt": tp}
+              for (p, _), tp in zip(items, translated)]
+    return dict(_payload_base(), frames=frames)
+
+
+# ---------- Код ядра ----------
+
+_KERNEL_TEMPLATE = """# -*- coding: utf-8 -*-
+# Автогенерируемый runner: батч-оживление кадров LTX-Video (+ RIFE 30→60 fps).
+# Пушится из CI, кадры вшиты в PAYLOAD как base64-JPEG.
+import base64, glob, io, json, os, subprocess, sys, time
 import numpy as np
 import torch
 from PIL import Image
-from diffusers import LTXImageToVideoPipeline
 
-PROMPT = %(prompt)r
-IMG_B64 = %(img_b64)r
-STEPS = %(steps)r
-HF_TOKEN = %(hf_token)r  # None, если не задан в CI — тогда анонимный доступ
-OUT = "/kaggle/working/animated.mp4"
-W, H, FRAMES = 736, 1280, 121  # кратны 32 / 8; ~4 с при 30 fps
+PAYLOAD = json.loads(r'''__PAYLOAD__''')
 
-img = Image.open(io.BytesIO(base64.b64decode(IMG_B64))).convert("RGB")
-scale = max(W / img.width, H / img.height)
-img = img.resize((int(img.width * scale + 0.5), int(img.height * scale + 0.5)),
-                 Image.LANCZOS)
-left, top = (img.width - W) // 2, (img.height - H) // 2
-img = img.crop((left, top, left + W, top + H))
+def log(*a):
+    print(*a, flush=True)
 
-# dtype вместо устаревшего torch_dtype (в свежих diffusers); для старых
-# версий — фолбэк на torch_dtype. Загружаем в fp16: полная модель в fp32
-# занимала бы ~30 ГиБ. token=HF_TOKEN убирает «unauthenticated requests»
-# из лога и ускоряет скачивание 219 шардов весов.
-_extra = {"token": HF_TOKEN} if HF_TOKEN else {}
+log("GPU:", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "НЕТ")
+log(f"конфиг: steps={PAYLOAD['steps']} frames={PAYLOAD['num_frames']} "
+    f"{PAYLOAD['width']}x{PAYLOAD['height']} RIFE={'вкл' if PAYLOAD['rife'] else 'выкл'}")
+
+subprocess.run([sys.executable, "-m", "pip", "install", "-q",
+                "diffusers", "transformers", "accelerate",
+                "imageio", "imageio-ffmpeg", "sentencepiece"],
+               check=False)
+
 try:
-    pipe = LTXImageToVideoPipeline.from_pretrained(
-        "Lightricks/LTX-Video", dtype=torch.float16, **_extra)
-except TypeError:
-    pipe = LTXImageToVideoPipeline.from_pretrained(
-        "Lightricks/LTX-Video", torch_dtype=torch.float16, **_extra)
+    from diffusers import LTXImageToVideoPipeline as PipeCls
+    PIPE_NAME = "LTXImageToVideoPipeline"
+except ImportError:
+    from diffusers import LTXConditionPipeline as PipeCls
+    PIPE_NAME = "LTXConditionPipeline"
+log("pipeline:", PIPE_NAME)
 
-# НЕ pipe.to("cuda"): у T4 всего 14.5 ГиБ, а полный пайплайн LTX-Video
-# даже в fp16 (~15 ГиБ: T5-XXL + трансформер + VAE) целиком не помещается —
-# отсюда CUDA OOM при переносе всех компонентов разом. CPU offload держит
-# компоненты в RAM и переносит на GPU только активный на время шага.
-pipe.enable_model_cpu_offload()
+NEG = ("blurry, low quality, watermark, text, jpeg artifacts, ugly, "
+       "deformed, distorted, worst quality")
+
+def encode(frames, fps, path):
+    import imageio.v2 as imageio
+    with imageio.get_writer(path, fps=fps, codec="libx264", quality=8,
+                            macro_block_size=1,
+                            output_params=["-pix_fmt", "yuv420p"]) as w:
+        for f in frames:
+            w.append_data(f)
+    return path
+
+def cover_crop(img, tw, th):
+    \"\"\"Ресайз с сохранением пропорций + центральный кроп до (tw, th).
+
+    Без этого img.resize((tw, th)) растягивает картинку: 9:16 (0.5625)
+    и 480:832 (0.5769) не совпадают — горизонтальная растяжка на ~2.5%.
+    \"\"\"
+    scale = max(tw / img.width, th / img.height)
+    nw = max(tw, int(round(img.width * scale)))
+    nh = max(th, int(round(img.height * scale)))
+    if (nw, nh) != img.size:
+        img = img.resize((nw, nh), Image.LANCZOS)
+    left = (nw - tw) // 2
+    top = (nh - th) // 2
+    return img.crop((left, top, left + tw, top + th))
+
+# ---------------- RIFE 30->60 fps ----------------
+
+_RIFE_MODEL = None
+
+def _get_rife():
+    global _RIFE_MODEL
+    if _RIFE_MODEL is not None:
+        return _RIFE_MODEL
+    if not os.path.isdir("Practical-RIFE"):
+        subprocess.run(["git", "clone", "--depth", "1",
+                        "https://github.com/hzwer/Practical-RIFE",
+                        "Practical-RIFE"], check=True, capture_output=True)
+    sys.path.insert(0, "Practical-RIFE")
+    from model.RIFE_HDv3 import Model
+    from huggingface_hub import snapshot_download
+    root = snapshot_download("hzwer/Practical-RIFE")
+    wdir = None
+    for dirpath, _dirnames, filenames in os.walk(root):
+        if "train_log" in dirpath and any(f.endswith(".pth") for f in filenames):
+            wdir = dirpath
+            break
+    if wdir is None:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            if any(f.endswith(".pth") for f in filenames):
+                wdir = dirpath
+                break
+    if wdir is None:
+        raise RuntimeError("веса RIFE не найдены в репозитории")
+    m = Model()
+    m.load_model(wdir, -1)
+    m.eval()
+    m.device()
+    _RIFE_MODEL = m
+    return m
+
+def _to_t(img):
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).permute(2, 0, 1)[None].cuda()
+
+def rife_2x(frames):
+    \"\"\"Между каждой парой соседних кадров генерируем средний: 30 -> 60 fps.\"\"\"
+    m = _get_rife()
+    out = [frames[0]]
+    for a, b in zip(frames[:-1], frames[1:]):
+        with torch.no_grad():
+            mid = m.inference(_to_t(a), _to_t(b), torch.tensor(0.5).cuda())
+        out.append(Image.fromarray(
+            (mid[0].clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)))
+        out.append(b)
+    return out
+
+# ---------------- Основной цикл ----------------
+
+t0 = time.time()
+log("загружаю модель", PAYLOAD["model"], "...")
+pipe = PipeCls.from_pretrained(PAYLOAD["model"], torch_dtype=torch.float16)
+
+# Пытаемся держать модель целиком на GPU (быстрее). Если не помещается
+# (T4 = 14.5 ГиБ, полный пайплайн в fp16 бывает ~15 ГиБ) — падаем обратно
+# на enable_model_cpu_offload: компоненты держатся в RAM и переезжают на
+# GPU только на время шага. Медленнее, но гарантированно работает.
 try:
-    # VAE-tiling: декод видео по плиткам — иначе декод 736x1280x121 кадров
-    # тоже может упереться в память на этапе выхода из VAE.
+    pipe.to("cuda")
+    log(f"модель полностью на GPU за {time.time() - t0:.0f} c")
+except Exception as e:
+    if "out of memory" in str(e).lower() or "cuda" in str(e).lower():
+        log(f"CUDA OOM при переносе на GPU ({type(e).__name__}) — "
+            f"перезагружаю с model_cpu_offload")
+        del pipe
+        torch.cuda.empty_cache()
+        pipe = PipeCls.from_pretrained(PAYLOAD["model"], torch_dtype=torch.float16)
+        pipe.enable_model_cpu_offload()
+        log(f"модель с CPU-offload за {time.time() - t0:.0f} c")
+    else:
+        raise
+
+try:
     pipe.enable_vae_tiling()
 except Exception:
     pass
 
-# Живой лог: без него diffusers молчит всю генерацию, и лог ядра выглядит
-# зависшим на 10-15 минут. Сигнатура callback: (pipe, step, timestep, kw),
-# обязана вернуть callback_kwargs (иначе latents потеряются).
-def _step_cb(_pipe, i, _t, kw):
-    print(f"step {i + 1}/{STEPS}", flush=True)
+def _step_cb(pipe, i, t, kw):
+    log(f"step {i + 1}/{PAYLOAD['steps']}")
     return kw
 
-video = pipe(image=img, prompt=PROMPT,
-             negative_prompt="worst quality, blurry, jittery, distorted",
-             width=W, height=H, num_frames=FRAMES,
-             num_inference_steps=STEPS, guidance_scale=3.0,
-             callback_on_step_end=_step_cb).frames[0]
+results = []
+for idx, item in enumerate(PAYLOAD["frames"]):
+    t_s = time.time()
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(item["img_b64"]))).convert("RGB")
+        img = cover_crop(img, PAYLOAD["width"], PAYLOAD["height"])
+        gen = torch.Generator(device="cuda").manual_seed(PAYLOAD["seed"] + idx)
+        video = pipe(image=img, prompt=item["prompt"], negative_prompt=NEG,
+                     width=PAYLOAD["width"], height=PAYLOAD["height"],
+                     num_frames=PAYLOAD["num_frames"],
+                     num_inference_steps=PAYLOAD["steps"],
+                     guidance_scale=PAYLOAD["guidance"],
+                     generator=gen,
+                     callback_on_step_end=_step_cb).frames[0]
+        fps = PAYLOAD["fps_out"]
+        if PAYLOAD["rife"]:
+            try:
+                t_r = time.time()
+                video = rife_2x(video)
+                fps = PAYLOAD["fps_rife"]
+                log(f"RIFE: {len(video)} кадров @ {fps} fps за {time.time() - t_r:.0f} c")
+            except Exception as e:
+                log(f"RIFE не удался ({type(e).__name__}: {str(e)[:120]}) — "
+                    f"остаётся {PAYLOAD['fps_out']} fps")
+        outp = f"clip{idx}.mp4"
+        encode(video, fps, outp)
+        size = os.path.getsize(outp)
+        results.append({"i": idx, "ok": True, "fps": fps, "size": size,
+                        "sec": round(time.time() - t_s)})
+        log(f"клип {idx + 1}/{len(PAYLOAD['frames'])} готов "
+            f"({time.time() - t_s:.0f} c, {size // 1024} КБ, {fps} fps)")
+    except Exception as e:
+        results.append({"i": idx, "ok": False,
+                        "err": f"{type(e).__name__}: {str(e)[:200]}"})
+        log(f"клип {idx + 1} не удался: {type(e).__name__}: {str(e)[:200]}")
 
-import imageio
-arr = np.stack([np.asarray(f) for f in video]).astype("uint8")
-imageio.mimwrite(OUT, arr, fps=30, quality=8)
-print("done:", OUT, os.path.getsize(OUT))
-'''
+with open("batch_result.json", "w") as f:
+    json.dump({"results": results, "fps_out": PAYLOAD["fps_out"]}, f,
+              ensure_ascii=False, indent=1)
+log("Готово:", sum(1 for r in results if r["ok"]), "из", len(results))
+"""
 
 
-def animate_kaggle(image_path, prompt, out_path, timeout_min=None):
-    """Оживляет кадр через Kaggle kernel. Возвращает out_path или кидает исключение."""
-    _ensure_cli_and_creds()
-    if not os.path.exists(image_path):
-        raise KaggleSkipped(f"Kaggle: нет входного кадра {image_path}")
+def _kernel_code(payload):
+    return _KERNEL_TEMPLATE.replace("__PAYLOAD__",
+                                    json.dumps(payload, ensure_ascii=False))
 
-    kernel_id = f"{KAGGLE_USERNAME}/{KERNEL_SLUG}"
 
-    # Промт: перевод на английский (энкодер LTX не понимает кириллицу).
-    runner_prompt = _translate_prompt((prompt or "").strip())
+# ---------- Push / poll / pull ----------
 
-    # Кадр -> JPEG (компактно) -> base64 прямо в скрипт раннера.
-    buf = io.BytesIO()
-    with Image.open(image_path) as im:
-        im.convert("RGB").save(buf, "JPEG", quality=82)
-    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+def _api():
+    user = (os.getenv("KAGGLE_USERNAME") or "").strip()
+    key = (os.getenv("KAGGLE_KEY") or "").strip()
+    if not user or not key:
+        raise KaggleSkipped("нет KAGGLE_USERNAME/KAGGLE_KEY")
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+    except ImportError:
+        raise KaggleSkipped("пакет kaggle не установлен")
+    os.environ.setdefault("KAGGLE_USERNAME", user)
+    os.environ.setdefault("KAGGLE_KEY", key)
+    api = KaggleApi()
+    api.authenticate()
+    return api, user
 
-    kdir = tempfile.mkdtemp(prefix="kgl_")
-    runner_path = os.path.join(kdir, "runner.py")
-    with open(runner_path, "w", encoding="utf-8") as f:
-        f.write(_RUNNER_TMPL % {"prompt": runner_prompt,
-                                "img_b64": img_b64, "steps": NUM_STEPS,
-                                "hf_token": _HF_TOKEN})
-    meta = {
-        "id": kernel_id,
-        "title": "Shorts I2V runner",
-        "code_file": "runner.py",
-        "language": "python",
-        "kernel_type": "script",
-        "is_private": True,
-        "enable_gpu": True,
-        "enable_internet": True,
-        "dataset_sources": [],
-        "kernel_sources": [],
-        "competition_sources": [],
-    }
-    with open(os.path.join(kdir, "kernel-metadata.json"), "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
 
-    # Push: если прошлый запуск ещё активен, Kaggle отдаёт 409 — ждём и ретраим.
-    pushed = False
-    for attempt in range(4):
-        try:
-            _cli(["kernels", "push", "-p", kdir], timeout=300)
-            pushed = True
-            break
-        except RuntimeError as e:
-            if "409" in str(e) or "conflict" in str(e).lower():
-                print(f"Kaggle: прошлый запуск ещё активен, жду (попытка {attempt + 1})")
-                time.sleep(60)
-            else:
-                shutil.rmtree(kdir, ignore_errors=True)
+def _push_kernel(api, user, slug, code):
+    with tempfile.TemporaryDirectory() as kd:
+        meta = {
+            "id": f"{user}/{slug}",
+            "licenses": [{"name": "apache-2.0"}],
+            "language": "python",
+            "enable_gpu": True,
+            "enable_internet": True,
+            "is_private": True,
+            "code_file": "runner.py",
+            "kernel_type": "script",
+            "competition_sources": [],
+            "dataset_sources": [],
+            "model_sources": [],
+            "kernel_sources": [],
+        }
+        with open(os.path.join(kd, "kernel-metadata.json"), "w") as f:
+            json.dump(meta, f)
+        with open(os.path.join(kd, "runner.py"), "w") as f:
+            f.write(code)
+        print(f"Kaggle: ядро {user}/{slug} пушится ({len(code) // 1024} КБ)...")
+        for attempt in range(3):
+            try:
+                api.kernels_push(kd)
+                return
+            except Exception as e:
+                msg = str(e)
+                if "409" in msg or "conflict" in msg.lower():
+                    print(f"Kaggle: 409 (предыдущая версия ещё работает), "
+                          f"жду 60 с ({attempt + 1}/3)")
+                    time.sleep(60)
+                    continue
                 raise
-    if not pushed:
-        # После 4-х 409 kdir раньше утекал — чистим и здесь.
-        shutil.rmtree(kdir, ignore_errors=True)
-        raise RuntimeError("Kaggle: kernel не удалось запустить (409 повторно)")
+        raise RuntimeError("не удалось запушить ядро: предыдущие версии не освободились")
 
-    print(f"Kaggle: kernel {kernel_id} запущен, жду завершения (до {MAX_WAIT_MIN} мин)")
-    # timeout_min=0 значит «выйти сразу», а не «взять дефолт»: `0 or MAX_WAIT_MIN`
-    # подменял явный 0 на 45 минут. Проверяем на None.
-    effective_timeout = MAX_WAIT_MIN if timeout_min is None else float(timeout_min)
-    deadline = time.time() + effective_timeout * 60
-    while time.time() < deadline:
-        time.sleep(POLL_INTERVAL)
-        st = _cli(["kernels", "status", kernel_id]).lower()
-        if "complete" in st:
-            outdir = tempfile.mkdtemp(prefix="kgl_out_")
+
+def _wait_kernel(api, user, slug, deadline_min):
+    """Пулинг статуса ядра. Возвращает 'complete' / 'error' / 'timeout'.
+
+    409 при статус-запросе — сервер занят предыдущей версией ядра,
+    это не фатально, продолжаем ждать.
+
+    Статусы 'cancel_acknowledged'/'cancel_requested' — Kaggle отдаёт их
+    как enum-строки; после .lower() там подчёркивания, которых нет в
+    старом точном сравнении. Используем подстроку 'cancel', чтобы ловить
+    любую формулировку.
+    """
+    t0 = time.time()
+    budget = deadline_min * 60
+    while time.time() - t0 < budget:
+        try:
+            st = api.kernels_status(user, slug)
+            status = getattr(st, "status", None) or (st.get("status") if isinstance(st, dict) else None)
+        except Exception as e:
+            msg = str(e)
+            if "409" in msg:
+                time.sleep(30)
+                continue
+            print(f"Kaggle: статус недоступен ({type(e).__name__}: {msg[:80]})")
+            time.sleep(30)
+            continue
+        status = (status or "").lower()
+        if status == "complete" or "complete" in status:
+            return "complete"
+        if "error" in status or "cancel" in status:
+            return "error"
+        time.sleep(20)
+    return "timeout"
+
+
+def _pull_output(api, user, slug, dst):
+    os.makedirs(dst, exist_ok=True)
+    api.kernels_output(user, slug, path=dst)
+
+
+# ---------- Публичный API ----------
+
+def animate_scenes_batch(items, out_dir):
+    """Батч-оживление: ОДИН запуск ядра обрабатывает все кадры.
+
+    items — список кортежей (image_path, prompt).
+    Возвращает список путей к mp4 (или None для неоживлённых сцен).
+
+    Тайминги при 6 кадрах и steps=24: модель ~4 мин + генерация ~3 мин/кадр
+    + RIFE ~1 мин/кадр ≈ 28–30 мин на всё. Против ~17 мин на каждый
+    отдельный запуск ядра (6 × 17 = 102 мин) — выигрыш ~3.5x.
+    """
+    if not items:
+        return []
+    api, user = _api()
+    slug = (os.getenv("KAGGLE_KERNEL_SLUG") or "shorts-i2v-runner").strip()
+
+    payload = _build_payload(items)
+    code = _kernel_code(payload)
+    if len(code) > CODE_HARD_LIMIT:
+        print(f"Kaggle: исходник ядра {len(code) // 1024} КБ > "
+              f"{CODE_HARD_LIMIT // 1024} КБ — сжимаю кадры до минимума (q60/560)")
+        payload = _force_payload(items)
+        code = _kernel_code(payload)
+        if len(code) > CODE_HARD_LIMIT:
+            raise RuntimeError(
+                f"исходник ядра {len(code) // 1024} КБ всё ещё больше лимита "
+                f"{CODE_HARD_LIMIT // 1024} КБ — слишком много или больших кадров в батче")
+    _push_kernel(api, user, slug, code)
+
+    deadline_min = _env_int("KAGGLE_MAX_WAIT_MIN", 45)
+    status = _wait_kernel(api, user, slug, deadline_min)
+    if status != "complete":
+        raise RuntimeError(f"ядро завершилось со статусом {status} "
+                           f"(окно {deadline_min} мин)")
+
+    with tempfile.TemporaryDirectory() as od:
+        _pull_output(api, user, slug, od)
+        res = {}
+        res_path = os.path.join(od, "batch_result.json")
+        if os.path.exists(res_path):
             try:
-                _cli(["kernels", "output", kernel_id, "-p", outdir], timeout=300)
-                got = os.path.join(outdir, OUT_NAME)
-                if not os.path.exists(got):
-                    raise RuntimeError("Kaggle: запуск завершился, но animated.mp4 нет")
-                # mp4 от imageio бывает с нестандартными метаданными (без faststart,
-                # чужой timebase, без аудио-потока) — moviepy на нём спотыкается при
-                # записи звука сцены. Перекодируем в канонический H.264/yuv420p/30fps.
-                # audio=False в _render_scene убирает саму запись звука сцен (мёртвый
-                # груз: финальная сборка берёт звук только из микса), а перекодировка
-                # — вторая страховка от причуд контейнера imageio.
-                try:
-                    subprocess.run(
-                        [_ffmpeg_exe(), "-y", "-loglevel", "error", "-i", got,
-                         "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                         "-pix_fmt", "yuv420p", "-r", "30", "-an",
-                         "-movflags", "+faststart", out_path],
-                        capture_output=True, timeout=300)
-                    if not os.path.exists(out_path) or os.path.getsize(out_path) < 1000:
-                        raise RuntimeError("файл не создан")
-                    print(f"Kaggle: видео перекодировано -> {out_path}")
-                except Exception as e:
-                    print(f"Kaggle: перекодировка не удалась ({str(e)[:80]}) — беру как есть")
-                    shutil.move(got, out_path)
-            finally:
-                # finally на внешнем try: если _cli output упадёт, outdir всё
-                # равно удалится (раньше оставался). kdir чистим тут же —
-                # успешная ветка больше не нужна.
-                shutil.rmtree(outdir, ignore_errors=True)
-                shutil.rmtree(kdir, ignore_errors=True)
-            print(f"Kaggle: видео получено -> {out_path}")
-            return out_path
-        if "error" in st or "cancel" in st:
-            try:
-                _cli(["kernels", "output", kernel_id, "-p", kdir], timeout=120)
-            except Exception:
-                pass
-            log_tail = ""
-            logp = os.path.join(kdir, "log")
-            if os.path.exists(logp):
-                with open(logp, encoding="utf-8", errors="ignore") as f:
-                    log_tail = f.read()[-400:]
-            shutil.rmtree(kdir, ignore_errors=True)
-            raise RuntimeError(f"Kaggle: kernel упал: {st.strip()} {log_tail}")
-    raise RuntimeError("Kaggle: kernel не завершился за отведённое время")
+                res = json.load(open(res_path, encoding="utf-8"))
+            except Exception as e:
+                print(f"Kaggle: batch_result.json не прочитался ({e})")
+        for r in res.get("results", []):
+            if not r.get("ok"):
+                print(f"Kaggle: клип {r.get('i')} не удался в ядре: {r.get('err')}")
+
+        os.makedirs(out_dir, exist_ok=True)
+        out_paths = []
+        for i in range(len(items)):
+            src = os.path.join(od, f"clip{i}.mp4")
+            if os.path.exists(src):
+                dst = os.path.join(out_dir, f"scene{i}_anim.mp4")
+                shutil.copy(src, dst)
+                out_paths.append(dst)
+            else:
+                out_paths.append(None)
+        ok = sum(1 for p in out_paths if p)
+        if ok == 0:
+            raise RuntimeError("Kaggle: ни одного клипа в output — ядро отработало пусто")
+        print(f"Kaggle: получено клипов {ok} из {len(items)}")
+        return out_paths
+
+
+def animate_kaggle(image_path, prompt, out):
+    """Оживление одной сцены — обёртка над батчем (совместимость со старым кодом).
+
+    Вызывающий код в gs_clips.py продолжает вызывать animate_kaggle без правок.
+    Для оживления ВСЕХ сцен одним ядром используйте animate_scenes_batch.
+    """
+    out_dir = os.path.dirname(out) or "."
+    res = animate_scenes_batch([(image_path, prompt)], out_dir)
+    if res and res[0]:
+        if os.path.abspath(res[0]) != os.path.abspath(out):
+            shutil.copy(res[0], out)
+        return out
+    return None
