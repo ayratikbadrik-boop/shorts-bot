@@ -103,6 +103,90 @@ def _ffmpeg_exe():
         return "ffmpeg"
 
 
+def safe_videoclip(path, fallback_image=None, label="video"):
+    """Открывает VideoFileClip с валидацией и идемпотентным close().
+
+    Закрывает класс проблем, который в пайплайне регулярно всплывал:
+
+    - файл может отсутствовать (ffmpeg ещё не создал / путь собран неверно);
+    - файл может быть пустым (ffmpeg упал на середине и оставил 0 байт,
+      а `subprocess.run` при этом вернул returncode != 0, который уже
+      обработан выше — но защищаемся и здесь, на случай обрезанного файла
+      без исключения в вызывающем коде);
+    - файл может быть ещё не дописан (гонка с ffmpeg → невнятное
+      «moov atom not found» на открытии);
+    - у открытого клипа duration/размер могут быть нулевыми или None —
+      тогда `.set_duration(dur)` у вызывающего ведёт себя непредсказуемо;
+    - close() может вызываться повторно из finally-веток (в make_clip
+      и build_anim_clip есть `finally: base.close()`), и второй вызов
+      в исходном moviepy валит рендер (`reader=None`).
+
+    При наличии fallback_image ошибка открытия не валит сцену: возвращаем
+    ImageClip(fallback_image) — вызывающий код сам выставит duration.
+    Без fallback бросаем RuntimeError с понятным текстом, чтобы ошибка
+    не тонула в «moov atom not found» из недр moviepy.
+    """
+    def _fallback_or_raise(msg):
+        if fallback_image:
+            print(f"{label}: {msg} — статика")
+            return ImageClip(fallback_image)
+        raise RuntimeError(f"{label}: {msg}")
+
+    if not os.path.exists(path):
+        return _fallback_or_raise(f"файл не существует: {path}")
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        size = 0
+        print(f"{label}: getsize упал ({type(e).__name__}: {str(e)[:60]})")
+    if size <= 0:
+        return _fallback_or_raise(f"файл пуст ({size} байт): {path}")
+
+    clip = None
+    last_err = None
+    # Пара попыток: файл может быть ещё не дописан (moov atom not found).
+    for attempt in range(2):
+        try:
+            clip = VideoFileClip(path)
+            break
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(0.3)
+    if clip is None:
+        return _fallback_or_raise(
+            f"не открылся за 2 попытки "
+            f"({type(last_err).__name__}: {str(last_err)[:120]})")
+
+    dur = float(clip.duration or 0.0)
+    if dur <= 0 or clip.w <= 0 or clip.h <= 0:
+        try:
+            clip.close()
+        except Exception:
+            pass
+        return _fallback_or_raise(
+            f"битый клип (duration={dur}, size={clip.w}x{clip.h})")
+
+    # Идемпотентный close(): повторный вызов — no-op, первый — реальная работа.
+    # В пайплайне close() дёргается из finally-веток путей ошибок, а также
+    # финальной склейкой CompositeVideoClip — двойной close в moviepy валит
+    # рендер (reader=None), поэтому оборачиваем, а не полагаемся на удачу.
+    _orig_close = clip.close
+    _closed = [False]
+
+    def _safe_close(*args, **kwargs):
+        if _closed[0]:
+            return
+        _closed[0] = True
+        try:
+            _orig_close(*args, **kwargs)
+        except Exception:
+            pass
+
+    clip.close = _safe_close
+    return clip
+
+
 def _cover_crop(img, target_w, target_h):
     scale = max(target_w / img.width, target_h / img.height)
     new_w = max(target_w, int(round(img.width * scale)))
@@ -385,14 +469,21 @@ def _prepare_audio(scene, i, tmp, lang):
 
 
 def _build_base_video(img_path, dur, i, tmp):
-    """Ken Burns (still-motion/zoompan) с fallback на статичный ImageClip."""
+    """Ken Burns (still-motion/zoompan) с fallback на статичный ImageClip.
+
+    try/except вокруг `_zoompan_base` ловит падения ffmpeg-сабпроцесса
+    (returncode != 0, timeout, отсутствие бинаря). Открытие самого файла
+    и проверка его целостности — уже забота safe_videoclip, у него же
+    fallback на ImageClip, если base{i}.mp4 пуст/битый/недописан.
+    """
     base_path = os.path.join(tmp, f"base{i}.mp4")
     try:
         _zoompan_base(img_path, dur, i, base_path)
-        return VideoFileClip(base_path).set_duration(dur)
     except Exception as e:
         print(f"Сцена {i}: Ken Burns не удался ({type(e).__name__}: {str(e)[:80]}) — статика")
         return ImageClip(img_path).set_duration(dur)
+    clip = safe_videoclip(base_path, fallback_image=img_path, label=f"base{i}")
+    return clip.set_duration(dur)
 
 
 def _build_overlays(scene, i, tmp, dur, timing_path, lang, is_last):
@@ -638,9 +729,14 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
     и затирало друг друга: субтитры сцены N перекрывали бы субтитры сцены
     N+1, а hook-плашка первой сцены повисла бы на всех. generate_short.py
     передаёт cap_index=i (индекс сцены).
+
+    anim_path открывается через safe_videoclip без fallback: анимация уже
+    прошла animate_* и путь сюда попадает только при валидном файле —
+    если он битый, лучше бросить понятную ошибку, чем молча подменить
+    «оживление» статикой.
     """
     dur = source_clip.duration
-    anim = VideoFileClip(anim_path)
+    anim = safe_videoclip(anim_path, label=f"anim{cap_index}")
     ok = False
     try:
         scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
