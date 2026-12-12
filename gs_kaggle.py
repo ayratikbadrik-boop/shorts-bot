@@ -40,6 +40,12 @@ CODE_HARD_LIMIT = 950_000
 # Каскад сжатия кадров: (качество JPEG, большая сторона).
 _FRAME_QUALITY_TIERS = [(85, 896), (75, 768), (65, 640), (60, 560)]
 
+# FIX: аварийный tier на случай, если даже минимальный штатный не влез.
+# Раньше _force_payload использовал те же (60, 560), что и последний
+# штатный tier, и генерировал идентичный по размеру код — то есть
+# никогда не помогал, а RuntimeError срабатывал всегда.
+_FORCE_QUALITY, _FORCE_SIDE = 50, 480
+
 _MOTION_SUFFIX = (", the scene stays consistent, the character remains in "
                   "the frame, subtle natural movement, smooth slow camera "
                   "motion, no new objects appear")
@@ -204,7 +210,11 @@ def _build_payload(items):
 
 def _force_payload(items):
     translated = _translate_all(items)
-    frames = [{"img_b64": _frame_b64(p, 560, 60), "prompt": tp}
+    # FIX: (50, 480) сильнее последнего штатного tier (60, 560).
+    # Раньше здесь стояли те же (560, 60) и _force_payload давал
+    # побайтово тот же код — аварийный сценарий не срабатывал.
+    frames = [{"img_b64": _frame_b64(p, _FORCE_SIDE, _FORCE_QUALITY),
+               "prompt": tp}
               for (p, _), tp in zip(items, translated)]
     return dict(_payload_base(), frames=frames)
 
@@ -437,8 +447,13 @@ def _api():
         from kaggle.api.kaggle_api_extended import KaggleApi
     except ImportError:
         raise KaggleSkipped("пакет kaggle не установлен")
-    os.environ.setdefault("KAGGLE_USERNAME", user)
-    os.environ.setdefault("KAGGLE_KEY", key)
+    # FIX: setdefault не перезаписывает уже существующие в окружении
+    # переменные. Если у пользователя в ~/.bashrc или в env контейнера
+    # лежали старые/чужие KAGGLE_USERNAME/KAGGLE_KEY — api.authenticate()
+    # падал на 401/403, и это выглядело как «Kaggle не подключается».
+    # Присваиваем жёстко те значения, которые видит раннер.
+    os.environ["KAGGLE_USERNAME"] = user
+    os.environ["KAGGLE_KEY"] = key
     api = KaggleApi()
     api.authenticate()
     return api, user
@@ -454,6 +469,12 @@ def _push_kernel(api, user, slug, code):
             dataset_sources.append(ds)
         meta = {
             "id": f"{user}/{slug}",
+            # FIX: Kaggle генерирует URL-слаг из поля "title", а не из "id".
+            # Если title не задан — Kaggle берёт его из дефолта и слаг
+            # получается другим, чем в id. При повторном пуше Kaggle
+            # воспринимает это как создание нового ядра с занятым именем
+            # и возвращает 409 Conflict. Явно дублируем slug в title.
+            "title": slug,
             "licenses": [{"name": "apache-2.0"}],
             "language": "python",
             "enable_gpu": True,
@@ -477,11 +498,31 @@ def _push_kernel(api, user, slug, code):
                 return
             except Exception as e:
                 msg = str(e)
+                # FIX: 409 — конфликт слага или параллельный пуш.
                 if "409" in msg or "conflict" in msg.lower():
                     print(f"Kaggle: 409 (предыдущая версия ещё работает), "
                           f"жду 60 с ({attempt + 1}/3)")
                     time.sleep(60)
                     continue
+                # FIX: 400 по размеру кода — раньше просто пробрасывалось,
+                # и пользователь видел «непонятную» ошибку Kaggle API.
+                # Теперь явно сообщаем причину.
+                low = msg.lower()
+                if "400" in msg and ("megabyte" in low or "size" in low
+                                     or "too large" in low or "payload" in low):
+                    raise RuntimeError(
+                        f"Kaggle отклонил ядро по размеру кода "
+                        f"({len(code) // 1024} КБ > лимита 1 МБ). "
+                        f"Уменьшите батч кадров или агрессивнее сжимайте их."
+                    ) from e
+                # FIX: 401/403 — проблема с ключами. Даём понятный текст
+                # вместо голого стектрейса от Kaggle API.
+                if "401" in msg or "403" in msg or "unauthor" in low or "forbidden" in low:
+                    raise RuntimeError(
+                        f"Kaggle отклонил ключи (401/403). Проверьте "
+                        f"KAGGLE_USERNAME/KAGGLE_KEY, срок жизни API-токена "
+                        f"и что он не отозван в настройках аккаунта."
+                    ) from e
                 raise
         raise RuntimeError("не удалось запушить ядро: предыдущие версии не освободились")
 
@@ -595,7 +636,8 @@ def animate_scenes_batch(items, out_dir):
     payload, code = _build_payload(items)
     if len(code) > CODE_HARD_LIMIT:
         print(f"Kaggle: исходник ядра {len(code) // 1024} КБ > "
-              f"{CODE_HARD_LIMIT // 1024} КБ — сжимаю кадры до минимума (q60/560)")
+              f"{CODE_HARD_LIMIT // 1024} КБ — сжимаю кадры до минимума "
+              f"(q{_FORCE_QUALITY}/{_FORCE_SIDE})")
         payload = _force_payload(items)
         code = _kernel_code(payload)
         if len(code) > CODE_HARD_LIMIT:
