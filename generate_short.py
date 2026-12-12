@@ -26,6 +26,11 @@
 # 4. Добавлена система этапов (gs_progress): в логе появляются крупные
 #    заголовки "▶️ ЭТАП N/9: ..." с таймингом каждого этапа и финальный
 #    баннер "🎉 ВСЁ ОПУБЛИКОВАНО" / "❌ ПУБЛИКАЦИЙ НЕТ".
+# 5. _animate_batch: USE_KAGGLE теперь берётся из gs_config (там
+#    _flag("USE_KAGGLE", "on") читает GitHub Variables через env).
+#    При USE_KAGGLE=off Kaggle не вызывается вообще (0 секунд на этапе 5).
+#    Секреты KAGGLE_USERNAME/KAGGLE_KEY остаются, но не используются.
+#    Вернуть: удалить переменную или поставить USE_KAGGLE=on.
 
 import argparse
 import hashlib
@@ -55,6 +60,7 @@ from gs_config import (
     TG_CHAT,
     THUMB_ON,
     USER_TOKEN,
+    USE_KAGGLE,
     YA_API_KEY,
 )
 from gs_kaggle import KaggleSkipped, animate_scenes_batch
@@ -115,6 +121,13 @@ def _cleanup_output_videos(keep):
 def _animate_batch(items, tmp, t_pipeline):
     if not items:
         return None, t_pipeline
+    # USE_KAGGLE берётся из gs_config, где _flag("USE_KAGGLE", "on")
+    # читает GitHub Variables (проброшенную через env в workflow).
+    # При off Kaggle не вызывается вообще. Секреты KAGGLE_USERNAME/
+    # KAGGLE_KEY остаются, но не используются.
+    if not USE_KAGGLE:
+        print("Kaggle отключён (USE_KAGGLE=off) — все сцены останутся статичными")
+        return None, t_pipeline
     print(f"Оживление: Kaggle-батч на {len(items)} кадров — один запуск ядра")
     t_k = time.time()
     try:
@@ -145,7 +158,8 @@ def main(dry_run: bool = False, stage: str = "all"):
     # ── Баннер в начале: сразу видно, что пайплайн запустился ─────
     gs_progress.banner(
         [f"Запуск: {'DRY-RUN' if dry_run else stage}",
-         f"Всего этапов: {gs_progress.TOTAL_STEPS}"],
+         f"Всего этапов: {gs_progress.TOTAL_STEPS}",
+         f"USE_KAGGLE: {'on' if USE_KAGGLE else 'off'}"],
         emoji="🚀",
     )
 
