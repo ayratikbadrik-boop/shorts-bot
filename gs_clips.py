@@ -761,6 +761,30 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
         except Exception as e:
             print(f"Субтитры анимации не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
             overlays = []
+        # FIX: тизер-плашка, как в make_clip. Без неё оживлённая сцена
+        # теряла «…А ВОТ ТУТ ИНТЕРЕСНО», которая была в статичной версии.
+        if (ANSWER_TEASE and cap_index > 0 and not is_last
+                and anim_timing and os.path.exists(anim_timing)):
+            try:
+                with open(anim_timing, encoding="utf-8") as f:
+                    tdata = json.load(f)
+                if int(tdata.get("tease_after", 0) or 0) == 1:
+                    traw = tdata.get("raw") or []
+                    tpause = float(tdata.get("pause", 0.0) or 0.0)
+                    ttease = float(tdata.get("tease_dur", 0.0) or 0.0)
+                    ttotal = sum(traw) + tpause * max(0, len(traw) - 1) + ttease
+                    if ttotal > 0 and traw:
+                        ratio = dur / ttotal
+                        t_start = traw[0] * ratio
+                        gap = (tpause + ttease) * ratio
+                        badge = _tease_overlay(t_start, gap, tmp, lang,
+                                               f"tease{cap_index}a")
+                        if badge:
+                            overlays.append(badge)
+                            print(f"  тизер-плашка (анимация): "
+                                  f"{t_start:.2f}-{t_start + min(gap + 0.8, 2.2):.2f} с")
+            except Exception as e:
+                print(f"Тизер-плашка анимации не собралась ({str(e)[:60]})")
         layers = [anim, vignette_clip(dur, tmp)] + overlays
         # Паритет с make_clip: хук — только у первой сцены, CTA — только
         # у последней. Раньше build_anim_clip добавлял hook на КАЖДУЮ
