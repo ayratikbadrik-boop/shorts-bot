@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import json, os, shutil, subprocess, time, wave
+import hashlib, json, os, shutil, subprocess, time, wave
 import numpy as np
 from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        SILERO_SPEAKER2, SILERO_SPEAKER2_EN, SILERO_SPEAKER_EN, SLOWDOWN,
@@ -30,13 +30,20 @@ def slow_wav(path):
 
 _SILERO_REPO = _clean_env("SILERO_REPO") or "snakers4/silero-models"
 
-# Явный маркер «репозиторий/модель не найдены» — повторять бессмысленно.
 _SILERO_FATAL_MARKERS = ("Repository Not Found", "404", "Cannot find",
                           "not a valid", "Repo id must be")
 
 
 def get_silero(lang):
     import torch
+    # OPT: единая директория torch.hub — веса Silero (~1 ГБ) переживают
+    # перезапуски процесса. Без явного set_dir torch кэширует в
+    # ~/.cache/torch по умолчанию, что на CI теряется между джобами.
+    try:
+        torch.hub.set_dir(os.getenv("TORCH_HOME") or
+                          os.path.join(os.path.expanduser("~"), ".cache", "torch"))
+    except Exception:
+        pass
     if lang not in _silero_models:
         last_err = None
         for attempt in range(1, 4):
@@ -81,7 +88,6 @@ def _wav_duration(path):
 
 
 def _write_timing(timing_path, raw, pause, lines, tease_after, tease_dur, wav_path):
-    """Единая запись timing-файла для Silero и Yandex SpeechKit."""
     if not timing_path:
         return
     try:
@@ -95,12 +101,79 @@ def _write_timing(timing_path, raw, pause, lines, tease_after, tease_dur, wav_pa
         print(f"Тайминги субтитров не сохранились ({e})")
 
 
+# ---------- TTS-кэш (OPT) ----------
+# Ключ — backend + lang + голоса + текст. Хранит wav + timing.json.
+# Цель: не платить Яндексу повторно при перезапуске после падения на
+# поздней стадии (публикация VK упала, YouTube ещё нет, и т.п.).
+# Отключается через TTS_CACHE=0 (для отладки).
+
+def _tts_cache_enabled():
+    return (os.getenv("TTS_CACHE") or "1").strip().lower() not in ("0", "off", "no", "false")
+
+
+def _tts_cache_dir():
+    d = os.getenv("TTS_CACHE_DIR") or os.path.join("cache", "tts")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        return None
+    return d
+
+
+def _tts_cache_key(backend, lang, text):
+    if backend == "yandex":
+        voices = _yandex_voices(lang)
+    else:
+        voices = ([SILERO_SPEAKER, SILERO_SPEAKER2] if lang == "ru"
+                  else [SILERO_SPEAKER_EN, SILERO_SPEAKER2_EN])
+    key = f"{backend}|{lang}|{'|'.join(str(v) for v in voices)}|{text}"
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _tts_cached(backend, text, path, timing_path, lang):
+    """Синтез с кэшем. Хит → копирует wav + timing и возвращает raw из json."""
+    if not _tts_cache_enabled():
+        return _tts_yandex(text, path, timing_path, lang) if backend == "yandex" \
+               else _tts_silero(text, path, timing_path, lang)
+    cdir = _tts_cache_dir()
+    if not cdir:
+        return _tts_yandex(text, path, timing_path, lang) if backend == "yandex" \
+               else _tts_silero(text, path, timing_path, lang)
+    key = _tts_cache_key(backend, lang, text)
+    cached_wav = os.path.join(cdir, f"{key}.wav")
+    cached_timing = os.path.join(cdir, f"{key}.json")
+    if os.path.exists(cached_wav) and os.path.exists(cached_timing):
+        try:
+            shutil.copy(cached_wav, path)
+            if timing_path:
+                shutil.copy(cached_timing, timing_path)
+            with open(cached_timing, encoding="utf-8") as f:
+                data = json.load(f)
+            print(f"TTS: кэш {backend}/{key} — синтез пропущен")
+            return data.get("raw") or []
+        except Exception as e:
+            print(f"TTS: кэш битый ({e}) — синтезирую заново")
+    if backend == "yandex":
+        raw = _tts_yandex(text, path, timing_path, lang)
+    else:
+        raw = _tts_silero(text, path, timing_path, lang)
+    try:
+        shutil.copy(path, cached_wav)
+        if timing_path and os.path.exists(timing_path):
+            shutil.copy(timing_path, cached_timing)
+    except Exception as e:
+        print(f"TTS: не удалось положить в кэш ({e})")
+    return raw
+
+
 # ---------- Silero (fallback) ----------
 
 def _tts_silero(text, path, timing_path=None, lang="ru"):
     import torch
     model = get_silero(lang)
-    lines = [line for _, line in dialogue_lines(text)] or [text]
+    # FIX: пустые строки в dialogue_lines ломают apply_tts (пустой текст).
+    lines = [line for _, line in dialogue_lines(text)]
+    lines = [line for line in lines if line and line.strip()] or [text]
     voices = ([SILERO_SPEAKER, SILERO_SPEAKER2] if lang == "ru"
               else [SILERO_SPEAKER_EN, SILERO_SPEAKER2_EN])
     sample_rate = int(getattr(model, "sample_rate", 24000))
@@ -136,10 +209,6 @@ def _tts_silero(text, path, timing_path=None, lang="ru"):
 
 # ---------- Yandex SpeechKit (основной для РФ) ----------
 
-# Дефолтные голоса SpeechKit (можно переопределить через env):
-#   RU: filipp (M) / alena (Ж)  — живые, хорошо ставят ударения
-#   EN: john  (M)               — единственный en-US голос в v1
-# Список всех голосов: https://yandex.cloud/ru/docs/speechkit/tts/voices
 def _yandex_voices(lang):
     if lang == "en":
         return [YANDEX_VOICE_EN or "john", YANDEX_VOICE_EN2 or "john"]
@@ -147,7 +216,6 @@ def _yandex_voices(lang):
 
 
 def _yandex_synthesize(api_key, folder_id, text, voice, lang="ru", sample_rate=48000):
-    """Один запрос к SpeechKit TTS API v1. Возвращает int16-PCM (LPCM)."""
     import requests
     url = "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize"
     headers = {"Authorization": f"Api-Key {api_key}"}
@@ -182,26 +250,46 @@ def _tts_yandex(text, path, timing_path=None, lang="ru"):
             "TTS_BACKEND=yandex, но YANDEX_FOLDER_ID пуст. "
             "Укажите каталог Yandex Cloud.")
     voices = _yandex_voices(lang)
-    lines = [line for _, line in dialogue_lines(text)] or [text]
+    # FIX: пустые реплики после dialogue_lines → SpeechKit 400 "empty text"
+    # и падение всего прогона. Фильтруем; если всё пусто — синтезируем
+    # исходный текст одной репликой.
+    raw_lines = [line for _, line in dialogue_lines(text)]
+    lines = [line for line in raw_lines if line and line.strip()] or [text]
     sample_rate = 48000
-    total = None
-    raw = []
-    tease_after = 0
-    for idx, line in enumerate(lines):
+
+    # OPT: параллельный синтез реплик. SpeechKit отвечает ~1 с на реплику,
+    # 3 реплики последовательно = ~3 с, параллельно = ~1 с. max_workers
+    # ограничен, чтобы не упираться в rate-limit v1 API.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _synth(idx):
         voice = voices[idx % len(voices)]
         print(f"SpeechKit: реплика {idx + 1} голосом {voice} ({lang})")
-        # 1 retry на сетевые ошибки — если упало после списания, не платим дважды.
-        part = None
         for attempt in range(2):
             try:
-                part = _yandex_synthesize(api_key, folder_id, line, voice, lang, sample_rate)
-                break
+                return idx, _yandex_synthesize(
+                    api_key, folder_id, lines[idx], voice, lang, sample_rate), None
             except Exception as e:
                 if attempt == 1:
-                    raise
+                    return idx, None, e
                 print(f"SpeechKit: попытка {attempt + 1} не удалась "
                       f"({str(e)[:80]}), retry через 1 с...")
                 time.sleep(1)
+        return idx, None, RuntimeError("SpeechKit: unreachable")
+
+    max_workers = max(1, min(4, len(lines)))
+    results = [None] * len(lines)
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for idx, part, err in ex.map(_synth, range(len(lines))):
+            results[idx] = (part, err)
+
+    total = None
+    raw = []
+    tease_after = 0
+    for idx in range(len(lines)):
+        part, err = results[idx]
+        if err is not None:
+            raise err
         raw.append(len(part) / sample_rate)
         pause = np.zeros(int(DIALOGUE_PAUSE * sample_rate), dtype=np.int16)
         if total is None:
@@ -219,7 +307,6 @@ def _tts_yandex(text, path, timing_path=None, lang="ru"):
         w.setsampwidth(2)
         w.setframerate(sample_rate)
         w.writeframes(total.tobytes())
-    # slow_wav не нужен: SpeechKit уже выдаёт естественный темп.
     _write_timing(timing_path, raw, DIALOGUE_PAUSE, lines, tease_after,
                   TEASE_PAUSE if tease_after else 0.0, path)
     return raw
@@ -228,7 +315,6 @@ def _tts_yandex(text, path, timing_path=None, lang="ru"):
 # ---------- dispatch ----------
 
 def _backend_order():
-    """Основной бэкенд + резервный (если TTS_FALLBACK включён)."""
     primary = TTS_BACKEND if TTS_BACKEND in ("yandex", "silero") else "yandex"
     if primary != TTS_BACKEND:
         print(f"TTS_BACKEND={TTS_BACKEND!r} неизвестен — использую yandex")
@@ -241,29 +327,22 @@ def _backend_order():
 
 
 def tts(text, path, timing_path=None, lang="ru"):
-    """Синтез с деградацией: основной бэкенд, затем резервный.
+    """Синтез с деградацией и кэшем.
 
-    Раньше сбой SpeechKit (квота, 5xx, просроченный ключ) оставлял сцену
-    без звука: _prepare_audio подставлял 2.5 с тишины, и такой ролик уходил
-    в публикацию. Теперь при TTS_FALLBACK=on (по умолчанию) включается
-    второй бэкенд, а ошибка поднимается только если не сработали оба.
+    Основной бэкенд → резервный. Кэш на уровне сцены: повторный прогон
+    с тем же текстом/голосом/языком не платит Яндексy второй раз.
     """
     order = _backend_order()
     last_err = None
     for idx, backend in enumerate(order):
         try:
-            if backend == "yandex":
-                return _tts_yandex(text, path, timing_path, lang)
-            return _tts_silero(text, path, timing_path, lang)
+            return _tts_cached(backend, text, path, timing_path, lang)
         except Exception as e:
             last_err = e
             if idx + 1 >= len(order):
                 break
             print(f"TTS: {backend} не сработал ({type(e).__name__}: "
                   f"{str(e)[:100]}) — переключаюсь на {order[idx + 1]}")
-            # Частичный результат мог остаться от упавшего бэкенда:
-            # следующий пишет файл целиком, но старый timing/audio не должен
-            # пережить неудачную попытку.
             for p in (path, timing_path):
                 if p and os.path.exists(p):
                     try:
