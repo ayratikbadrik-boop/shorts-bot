@@ -28,19 +28,11 @@ from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
 
 MIN_SCENE_DUR = 0.3
-# Пан-сдвиг задан в долях кадра (а не в пикселях), чтобы одинаково
-# выглядеть на любой разрешающей способности.
 PAN_DX_FRACTION = 35 / 720
 PAN_DY_FRACTION = 50 / 1280
 
-# Дедлайн на оживление (HF Space). Раньше был жёстко 180 с — на холодном
-# старте Space может не уложиться, и мы теряли анимацию. Через env можно
-# поднять до 240–300 с, если CI позволяет по общему бюджету.
 HF_ANIM_DEADLINE_SEC = float(os.getenv("HF_ANIM_DEADLINE_SEC") or "180")
 
-# KENBURNS_FADE больше не нужен: переходы между сценами делает xfade
-# в gs_render (плавный диссолв вместо затемнения в чёрное).
-# Константу оставляем, чтобы не ломать чужие импорты.
 KENBURNS_FADE = 0.0
 
 
@@ -53,7 +45,6 @@ def _ffmpeg_exe():
 
 
 def _ease(x):
-    """Sine ease-in-out: мягкий старт и мягкая остановка движения."""
     x = min(max(x, 0.0), 1.0)
     return 0.5 - 0.5 * np.cos(np.pi * x)
 
@@ -78,7 +69,6 @@ def _zoompan_base_still_motion(img_path, dur, i, out_path):
     z = max(0.0, float(ZOOM_AMOUNT))
     mode = i % 4
 
-    # Четыре режима движения, аналогичные прежней логике.
     if mode == 0:      # классический зум-ин
         zoom_start, zoom_end = 1.0, 1.0 + z
         focus = (0.5, 0.5)
@@ -106,10 +96,11 @@ def _zoompan_base_still_motion(img_path, dur, i, out_path):
         easing="ease-in-out",
     )
     config = RenderConfig(
+        width=VIEW_W,
+        height=VIEW_H,
         crf=14,
         preset="veryfast",
         fps=RENDER_FPS,
-        size=(VIEW_W, VIEW_H),
         ffmpeg_binary=_ffmpeg_exe(),
     )
     clip.render(out_path, config=config)
@@ -125,7 +116,7 @@ def _zoompan_base(img_path, dur, i, out_path):
             print(f"still-motion не сработал ({type(e).__name__}: {str(e)[:80]}) — "
                   f"падаю обратно на ffmpeg zoompan")
 
-    # ---- fallback: прежний ffmpeg zoompan (оставлен без изменений) ----
+    # ---- fallback: прежний ffmpeg zoompan ----
     N = max(2, int(round(dur * RENDER_FPS)))
     z = max(0.0, float(ZOOM_AMOUNT))
     e = f"(0.5-0.5*cos(PI*on/{N}))"
@@ -269,7 +260,6 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         wav_path = None
         dur = 2.5
 
-    # Ken Burns: still-motion (или fallback на ffmpeg zoompan).
     base_path = os.path.join(tmp, f"base{i}.mp4")
     base = None
     try:
