@@ -56,6 +56,10 @@ import base64, io, os, subprocess
 subprocess.run(["pip", "install", "-q", "-U",
                 "diffusers>=0.32", "transformers", "accelerate"], check=False)
 
+# Расширяемые сегменты аллокатора: меньше фрагментации при работе с
+# большими компонентами. Должно быть выставлено ДО импорта torch.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 import torch
 from PIL import Image
@@ -73,10 +77,25 @@ img = img.resize((int(img.width * scale + 0.5), int(img.height * scale + 0.5)),
 left, top = (img.width - W) // 2, (img.height - H) // 2
 img = img.crop((left, top, left + W, top + H))
 
-pipe = LTXImageToVideoPipeline.from_pretrained(
-    "Lightricks/LTX-Video", torch_dtype=torch.float16)
-pipe.to("cuda")
+# dtype вместо устаревшего torch_dtype (в свежих diffusers); для старых
+# версий — фолбэк на torch_dtype. Загружаем в fp16: полная модель в fp32
+# занимала бы ~30 ГиБ.
 try:
+    pipe = LTXImageToVideoPipeline.from_pretrained(
+        "Lightricks/LTX-Video", dtype=torch.float16)
+except TypeError:
+    pipe = LTXImageToVideoPipeline.from_pretrained(
+        "Lightricks/LTX-Video", torch_dtype=torch.float16)
+
+# НЕ pipe.to("cuda"): у T4 всего 14.5 ГиБ, а полный пайплайн LTX-Video
+# даже в fp16 (~15 ГиБ: T5-XXL + трансформер + VAE) целиком не помещается —
+# отсюда CUDA OOM при переносе всех компонентов разом. CPU offload держит
+# компоненты в RAM и переносит на GPU только активный на время шага.
+# Медленнее (перегонка весов), зато гарантированно влезает.
+pipe.enable_model_cpu_offload()
+try:
+    # VAE-tiling: декод видео по плиткам — иначе декод 736x1280x121 кадров
+    # тоже может упереться в память на этапе выхода из VAE.
     pipe.enable_vae_tiling()
 except Exception:
     pass
