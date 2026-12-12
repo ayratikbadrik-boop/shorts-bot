@@ -28,7 +28,7 @@ from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_ca
                          load_font, vignette_clip, watermark_clip, wrap_words)
 from gs_config import (ANSWER_TEASE, HF_I2V_SPACE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
                        PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN,
-                       RENDER_FPS, VIEW_H, VIEW_W, ZOOM_AMOUNT)
+                       RENDER_FPS, USE_KAGGLE, VIEW_H, VIEW_W, ZOOM_AMOUNT)
 from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
 
@@ -579,6 +579,10 @@ def animate_first_scene(image_path, prompt, tmp):
     упало — включается старый путь через Space. Если и Space выключена
     (HF_I2V_SPACE пуст/off) — сцена остаётся статичной.
 
+    USE_KAGGLE=off полностью выключает Kaggle-путь: без обращений к API,
+    без 403 в логах, сцена сразу идёт в Space (или остаётся статичной,
+    если и Space выключена).
+
     Замечание: в батч-пайплайне (generate_short.py) эта функция НЕ
     используется — там animate_scenes_batch вызывается напрямую. Функция
     оставлена для обратной совместимости со старым однопоточным режимом.
@@ -588,21 +592,24 @@ def animate_first_scene(image_path, prompt, tmp):
         "gentle cartoon animation, subtle movement, smooth motion"
 
     # ---------- Основной путь: Kaggle ----------
-    try:
-        from gs_kaggle import animate_kaggle, KaggleSkipped
-    except ImportError as e:
-        print(f"Kaggle: gs_kaggle.py не импортировался ({e}) — пробую Space")
+    if not USE_KAGGLE:
+        print("Kaggle отключен (USE_KAGGLE=off) — сразу пробую Space")
     else:
-        out = os.path.join(tmp, "scene1_anim.mp4")
         try:
-            kaggle_path = animate_kaggle(image_path, prompt[:500], out)
-            if kaggle_path and os.path.exists(kaggle_path):
-                print(f"Сцена 1 оживлена через Kaggle ({time.time() - start:.0f} c)")
-                return kaggle_path
-        except KaggleSkipped as e:
-            print(f"Kaggle: пропущен ({e}) — пробую Space")
-        except Exception as e:
-            print(f"Kaggle: не удалось ({type(e).__name__}: {str(e)[:120]}) — пробую Space")
+            from gs_kaggle import animate_kaggle, KaggleSkipped
+        except ImportError as e:
+            print(f"Kaggle: gs_kaggle.py не импортировался ({e}) — пробую Space")
+        else:
+            out = os.path.join(tmp, "scene1_anim.mp4")
+            try:
+                kaggle_path = animate_kaggle(image_path, prompt[:500], out)
+                if kaggle_path and os.path.exists(kaggle_path):
+                    print(f"Сцена 1 оживлена через Kaggle ({time.time() - start:.0f} c)")
+                    return kaggle_path
+            except KaggleSkipped as e:
+                print(f"Kaggle: пропущен ({e}) — пробую Space")
+            except Exception as e:
+                print(f"Kaggle: не удалось ({type(e).__name__}: {str(e)[:120]}) — пробую Space")
 
     # ---------- Фолбэк: HF Space ----------
     if not HF_I2V_SPACE or HF_I2V_SPACE.lower() in ("off", "no", "0", "false"):
