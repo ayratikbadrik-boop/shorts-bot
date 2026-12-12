@@ -524,9 +524,32 @@ def animate_first_scene(image_path, prompt, tmp):
                 print("Оживление: быстрый отказ — вероятно signature/auth, "
                       "retry не поможет")
                 break
-    print(f"Оживление не удалось — сцена останется статичной "
-          f"(последняя причина: {last_err})")
-    return None
+
+    # ---------- Каскад: Space не сработал — пробуем Kaggle ----------
+    # Ленивый импорт: проблемы Kaggle-части не роняют импорт модуля,
+    # а отсутствие gs_kaggle.py просто оставляет статичную сцену.
+    try:
+        from gs_kaggle import animate_kaggle, KaggleSkipped
+    except ImportError as e:
+        print(f"Kaggle: gs_kaggle.py не импортировался ({e}) — остаётся статика")
+        return None
+    out = os.path.join(tmp, "scene1_anim.mp4")
+    try:
+        print(f"Оживление: пробую Kaggle (Space последняя причина: {last_err})")
+        kaggle_path = animate_kaggle(image_path,
+                                     (prompt or "gentle cartoon animation, subtle movement, smooth motion")[:500],
+                                     out)
+        if kaggle_path and os.path.exists(kaggle_path):
+            print(f"Сцена 1 оживлена через Kaggle (общий {time.time() - start:.0f} c)")
+            return kaggle_path
+        return None
+    except KaggleSkipped as e:
+        print(f"Kaggle: пропущен ({e}) — сцена останется статичной")
+        return None
+    except Exception as e:
+        print(f"Kaggle: не удалось ({type(e).__name__}: {str(e)[:120]}) — "
+              f"сцена останется статичной")
+        return None
 
 
 def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
