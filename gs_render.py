@@ -23,6 +23,18 @@ from gs_sound import make_music, make_pop, make_whoosh
 _PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast",
             "medium", "slow", "slower", "veryslow"}
 
+# Fade in/out на голосовых дорожках в миксе. Без них на стыке сцен
+# слышен резкий «тык» — последний сэмпл одного WAV-а обрывается,
+# первый сэмпл следующего начинается с ненулевой амплитуды.
+# 0.02 с на входе — не съедает начало фразы, но убирает щелчок.
+# 0.08 с на выходе — убирает «обрыв» последнего слова, не «съедая» его.
+VOICE_FADE_IN = 0.02
+VOICE_FADE_OUT = 0.08
+# Общий fade-in на самом старте микса. Музыка уже имеет свой fade-in
+# 2 с (make_music), но голос и эффекты стартуют резко — этот fade
+# сглаживает первый кадр.
+MIX_FADE_IN = 0.10
+
 
 def _ffmpeg_exe():
     try:
@@ -215,9 +227,19 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
     for idx, (in_idx, start, dur) in enumerate(voice_inputs):
         label = f"v{idx}"
         delay = max(0, int(round(start * 1000)))
+        dur_c = max(dur, 0.05)
+        # FIX: fade in/out на каждой голосовой дорожке.
+        # Без afade=out на стыке сцен слышен резкий обрыв: atrim режет
+        # WAV ровно на dur, последний сэмпл ненулевой → «тык».
+        # Без afade=in следующая сцена начинается с ненулевого сэмпла
+        # сразу после тишины — тоже «тык».
+        # fade_out_start = dur_c - VOICE_FADE_OUT, но не меньше 0.
+        fade_out_start = max(0.0, dur_c - VOICE_FADE_OUT)
         fc.append(
             f"[{in_idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
-            f"atrim=0:{max(dur, 0.05):.3f},asetpts=PTS-STARTPTS,"
+            f"atrim=0:{dur_c:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={VOICE_FADE_IN:.3f},"
+            f"afade=t=out:st={fade_out_start:.3f}:d={VOICE_FADE_OUT:.3f},"
             f"adelay={delay}|{delay},"
             f"apad=whole_len={full_samples}[{label}]"
         )
@@ -279,7 +301,11 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
     _fx(pop_path, pops, "p")
     _fx(whoosh_path, whooshes, "w")
 
-    tail_f = (f"afade=t=out:st={max(0.0, total - 0.5):.3f}:d=0.5,"
+    # FIX: общий fade-in на старте микса (0.1 с) + fade-out на конце (0.5 с).
+    # Раньше tail_f содержал только fade-out; первый кадр ролика стартовал
+    # с полной амплитуды голоса. Теперь вход тоже сглажен.
+    tail_f = (f"afade=t=in:st=0:d={MIX_FADE_IN:.3f},"
+              f"afade=t=out:st={max(0.0, total - 0.5):.3f}:d=0.5,"
               f"atrim=0:{total:.3f},asetpts=N/SR/TB[fa]")
 
     prefix = ";".join(fc) + ";" if fc else ""
