@@ -36,6 +36,19 @@ def _env_float(name, default):
         return default
 
 
+def _probe_audio_dur(path):
+    """Длительность аудиофайла из вывода ffmpeg -i (ffprobe может отсутствовать)."""
+    import re
+    try:
+        r = subprocess.run([_ffmpeg_exe(), "-i", path], capture_output=True, timeout=30)
+        m = re.search(rb"Duration:\s*(\d+):(\d+):([\d.]+)", r.stderr)
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return None
+
+
 # Раньше дефолт был "slow": на 2 ядрах CI это давало 16+ минут рендера.
 # veryfast при том же CRF почти не теряет в качестве, но в разы быстрее.
 # Переменная RENDER_PRESET в окружении по-прежнему перекрывает этот дефолт.
@@ -184,6 +197,11 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
             continue
         args += ["-i", wav]
         voice_inputs.append((len(voice_inputs), s, d))
+
+    # Диагностика обрыва озвучки: сколько сцен реально вошло в микс.
+    # Если здесь меньше, чем len(clips), — виновник найден: у части сцен
+    # не было _wav_path (TTS упал, плейсхолдер) или файл не сохранился.
+    print(f"Аудио-микс: голосовых сцен {len(voice_inputs)} из {len(clips)}")
 
     if not voice_inputs:
         _run_ffmpeg(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
@@ -442,6 +460,9 @@ def assemble_and_render(clips, tmp, out_path):
         music_path, MUSIC_VOLUME, pop_path, pops, whoosh_path, whooshes,
         duck_amount=MUSIC_DUCK,
     )
+    # Диагностика обрыва озвучки: длительность собранного микса.
+    mix_dur = _probe_audio_dur(mix_wav)
+    print(f"Микс собран: длительность {mix_dur} с (ожидалось {total:.1f} с)")
 
     print(f"Итоговая длительность: {total:.1f} с (цель 38-50)")
     tmp_out = out_path + ".tmp.mp4"
