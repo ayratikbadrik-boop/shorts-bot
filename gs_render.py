@@ -323,7 +323,7 @@ def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
     args += ["-i", _make_bar(tmp)]
 
     fc = []
-    prev = "0:v"
+    prev = "[0:v]"
     for k in range(1, len(scene_files)):
         fc.append(f"{prev}[{k}:v]xfade=transition=fade:duration={XF:.3f}:"
                   f"offset={starts[k]:.3f}[x{k}]")
