@@ -10,7 +10,7 @@
 # в 4 раза перед zoompan). Выставлен 2: примерно вдвое быстрее, плавность
 # сохраняют easing и финальный даунскейл. Если появится дрожь — вернуть 4.
 
-import hashlib, json, os, shutil, subprocess, time
+import hashlib, json, os, re, shutil, subprocess, time
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 from moviepy.editor import (AudioClip, AudioFileClip, CompositeVideoClip, ImageClip,
@@ -63,6 +63,37 @@ def _env_float(name, default):
 
 
 HF_ANIM_DEADLINE_SEC = _env_float("HF_ANIM_DEADLINE_SEC", 180.0)
+
+# ---------- ART-санитизация промтов ----------
+
+# Имя реального человека: два и более слова с заглавной буквы подряд,
+# кириллицей или латиницей («Андрей Макаревич», «Макаревич, Андрей»,
+# «Andrew McCartney»). Пары слов типа «Новый Год» под паттерн тоже
+# попадают — для ART это безопасно и на картинки не влияет.
+_CAP_SEQ = re.compile(
+    r"(?:[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)?|[A-Z][a-z]+)"
+    r"(?:\s+(?:[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)?|[A-Z][a-z]+))+"
+)
+_YEARS_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
+def _sanitize_prompt(text):
+    """Убираем имена реальных людей и даты из промта перед отправкой в ART.
+
+    Yandex ART отклоняет запросы с упоминанием реальных людей
+    (HTTP 400 «Я не могу сгенерировать…»). Википедия подкидывает
+    персоналии, и их имена просачиваются в промты кадров. Замена на
+    «известный человек» убирает целый класс отказов; грамматика в промте
+    для генератора не критична.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return text
+    cleaned = _CAP_SEQ.sub("известный человек", text)
+    cleaned = _YEARS_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    if cleaned != text:
+        print(f"  ART-санитизация: имя/даты обезличены в промте")
+    return cleaned
 
 
 def _ffmpeg_exe():
@@ -234,13 +265,20 @@ def _placeholder_image(prompt, path, w=PRE_CROP_W, h=PRE_CROP_H):
 # ---------- make_clip: разбит на хелперы ----------
 
 def _prepare_image(scene, i, tmp, style, master, reuse_image):
-    """Кадр сцены: reuse → кеш → генерация → заглушка, плюс лёгкая коррекция."""
+    """Кадр сцены: reuse → кеш → генерация → заглушка, плюс лёгкая коррекция.
+
+    Промт и мастер-описание перед ART проходят санитизацию: имена реальных
+    людей и годы заменяются на обезличенные формулировки — иначе фильтр
+    ART отклоняет кадр (см. _sanitize_prompt).
+    """
     img_path = os.path.join(tmp, f"img{i}.png")
     if reuse_image and os.path.exists(reuse_image):
         shutil.copy(reuse_image, img_path)
     else:
         raw_prompt = scene.get("prompt")
         img_prompt = raw_prompt if isinstance(raw_prompt, str) and raw_prompt.strip() else master
+        img_prompt = _sanitize_prompt(img_prompt)
+        master = _sanitize_prompt(master)
         cached = False
         cache_path = _cached_image_path(img_prompt, master, style)
         if cache_path and os.path.exists(cache_path):
