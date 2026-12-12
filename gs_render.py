@@ -173,12 +173,19 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
                                whoosh_path, whooshes, duck_amount=MUSIC_DUCK):
     """Микс с нативным sidechain ducking.
 
+    ГОЛОС + ПАДДИНГ: в ffmpeg 4.2.x amix не отрабатывает duration=longest и
+    обрывает микс по концу ПЕРВОГО входа (стаб: «Микс собран: длительность
+    10.6 с (ожидалось 50.0)»). Поэтому КАЖДЫЙ вход amix дотягивается apad
+    до полной длины ролика — длина микса перестаёт зависеть от того, как
+    сборка трактует duration. Вся остальная логика (asplit, sidechain,
+    компенсация volume=N) не изменилась.
+
     Голосовые дорожки сцен собираются в единый voice-поток. Одна ветка
     голоса идёт в микс, вторая (растянутая apad на всю длину ролика) —
     sidechain-ключом: где есть голос, музыка приглушается.
 
     ВАЖНО: fc содержит producer-фильтры для всех меток, которые потом
-    потребляет amix ([voice], [music_ducked], [pf0], [wf0] и т.д.).
+    потребляет amix ([voice], [music_ducked2], [pf0], [wf0] и т.д.).
 
     Совместимость со старым ffmpeg (в CI стоит 4.2.x imageio-сборка):
     - adelay=ms|ms вместо adelay=ms:all=1 (all появился в 4.3);
@@ -190,6 +197,7 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
       тише микса, и компрессор будет срабатывать слабее.
     """
     args = ["-y", "-loglevel", "error"]
+    full_samples = int(total * 44100)
     voice_inputs = []
     for c, s, d in zip(clips, starts, durs):
         wav = getattr(c, "_wav_path", None)
@@ -217,7 +225,8 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
         fc.append(
             f"[{in_idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
             f"atrim=0:{max(dur, 0.05):.3f},asetpts=PTS-STARTPTS,"
-            f"adelay={delay}|{delay}[{label}]"
+            f"adelay={delay}|{delay},"
+            f"apad=whole_len={full_samples}[{label}]"
         )
         voice_labels.append(f"[{label}]")
 
@@ -242,7 +251,8 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
         args += ["-i", music_path]
         fc.append(
             f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
-            f"atrim=0:{total:.3f},volume={music_vol:.3f}[music]"
+            f"atrim=0:{total:.3f},volume={music_vol:.3f},"
+            f"apad=whole_len={full_samples}[music]"
         )
         # ratio = 0.55 → 5 (заметное приглушение, близкое к прежнему поведению)
         ratio = max(1, int(round(duck_amount * 9))) if duck_amount > 0 else 8
@@ -251,13 +261,15 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
             # apad дотягивает ключ до конца ролика, иначе sidechaincompress
             # завершится по концу голоса и музыкальный хвост отрежется.
             fc.append("[vm]asplit=2[voice][voice_raw]")
-            fc.append(f"[voice_raw]apad=whole_len={int(total * 44100)}[voice_key]")
+            fc.append(f"[voice_raw]apad=whole_len={full_samples}[voice_key]")
             fc.append(
                 f"[music][voice_key]sidechaincompress="
                 f"threshold=0.03:ratio={ratio}:attack=20:release=400[music_ducked]"
             )
+            # Страховка: вывод sidechaincompress дотягиваем до полной длины.
+            fc.append(f"[music_ducked]apad=whole_len={full_samples}[music_ducked2]")
             labels.append("[voice]")
-            labels.append("[music_ducked]")
+            labels.append("[music_ducked2]")
         else:
             labels.append("[vm]")
             labels.append("[music]")
@@ -277,6 +289,7 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
             if ms > 0:
                 # 'ms|ms' вместо 'ms:all=1' — all у adelay появился в 4.3.
                 x += f",adelay={ms}|{ms}"
+            x += f",apad=whole_len={full_samples}"
             fc.append(f"[{tag}{k}]{x}[{tag}f{k}]")
             labels.append(f"[{tag}f{k}]")
         idx += 1
