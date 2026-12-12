@@ -54,27 +54,30 @@ def _cleanup_output_videos(keep):
 def _animate_batch(items, tmp, t_pipeline):
     """Батч-оживление всех кадров одним ядром. Возвращает (anim_paths, t_pipeline).
 
-    Время Kaggle добавляется к t_pipeline: бюджет пайплайна меряет работу
-    генерации, а не ожидание ядра. Любая ошибка (KaggleSkipped, пустые
-    секреты, падение ядра) даёт anim_paths=None — все сцены останутся
-    статичными, пайплайн продолжится.
+    Ожидание Kaggle сдвигает стартовую метку бюджета на своё время, поэтому
+    бюджет пайплайна меряет работу генерации, а не ожидание ядра. Компенсация
+    делается и при ошибке: иначе 45-минутный таймаут ядра съел бы весь бюджет
+    (1800 с), шаг 3 не собрал бы ни одного клипа, и статический fallback не
+    спас бы ролик. Любая ошибка (KaggleSkipped, пустые секреты, падение ядра)
+    даёт anim_paths=None — все сцены останутся статичными, пайплайн продолжится.
     """
     if not items:
         return None, t_pipeline
     print(f"Оживление: Kaggle-батч на {len(items)} кадров — один запуск ядра")
     t_k = time.time()
+    anim_paths = None
     try:
         anim_paths = animate_scenes_batch(items, tmp)
     except KaggleSkipped as e:
         print(f"Kaggle: пропущен ({e}) — все сцены останутся статичными")
-        return None, t_pipeline
     except Exception as e:
         print(f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]}) — "
               f"все сцены останутся статичными")
-        return None, t_pipeline
-    elapsed = time.time() - t_k
-    t_pipeline += elapsed
-    print(f"Kaggle-батч занял {elapsed / 60:.1f} мин — бюджет пайплайна компенсирован")
+    finally:
+        elapsed = time.time() - t_k
+        t_pipeline += elapsed
+    if anim_paths:
+        print(f"Kaggle-батч занял {elapsed / 60:.1f} мин — бюджет пайплайна компенсирован")
     return anim_paths or None, t_pipeline
 
 
@@ -181,7 +184,8 @@ def main():
             try:
                 clips[i] = build_anim_clip(ap, scenes[i]["text"], tmp_ru, old,
                                            hook_text=scenes[i].get("hook") if i == 0 else None,
-                                           cap_index=i)
+                                           cap_index=i, lang="ru",
+                                           is_last=(i == len(scenes) - 1))
                 try: old.close()
                 except Exception: pass
                 print(f"Сцена {i + 1}: анимация подменена")
@@ -239,7 +243,8 @@ def main():
                             try:
                                 clips_en[i] = build_anim_clip(ap, scenes_en[i]["text"],
                                                               tmp_en, old_en,
-                                                              cap_index=i)
+                                                              cap_index=i, lang="en",
+                                                              is_last=(i == len(scenes_en) - 1))
                                 try: old_en.close()
                                 except Exception: pass
                             except Exception as e:

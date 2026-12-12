@@ -44,6 +44,11 @@ HEADERS = {"Authorization": f"Api-Key {YA_API_KEY}"}
 # ---------- TTS backend ----------
 TTS_BACKEND = (_clean_env("TTS_BACKEND") or "yandex").strip().lower()
 
+# Автоматический переход на второй TTS-бэкенд, если основной упал
+# (нет квоты/ключа, 5xx, сеть). Без него один сбой SpeechKit превращает
+# все сцены в 2.5-секундные плейсхолдеры тишины, и ролик всё равно публикуется.
+TTS_FALLBACK = _flag("TTS_FALLBACK", "on")
+
 YANDEX_VOICE_RU = _clean_env("YANDEX_VOICE_RU") or "filipp"
 YANDEX_VOICE_RU2 = _clean_env("YANDEX_VOICE_RU2") or "alena"
 YANDEX_VOICE_EN = _clean_env("YANDEX_VOICE_EN") or "john"

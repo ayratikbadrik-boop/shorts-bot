@@ -148,9 +148,21 @@ _FALLBACK_TOPICS = [
 
 
 def _pick_fallback_topic(used=None):
-    seen = {u.strip().lower() for u in (used or [])}
+    """Аварийная тема, когда модель не дала ни одной свежей.
+
+    Если весь пул уже израсходован, НЕ берём случайную тему (это давало
+    мгновенный повтор: все 10 fallback-тем к этому моменту обычно уже
+    в журнале) — берём самую давнюю по журналу, чтобы повтор был
+    максимально отложен.
+    """
+    used = used or []
+    seen = {u.strip().lower() for u in used}
     fresh = [t for t in _FALLBACK_TOPICS if t.lower() not in seen]
-    return random.choice(fresh or _FALLBACK_TOPICS)
+    if fresh:
+        return random.choice(fresh)
+    order = {u.strip().lower(): i for i, u in enumerate(used)}
+    print("Все fallback-темы уже использованы — беру самую давнюю")
+    return min(_FALLBACK_TOPICS, key=lambda t: order.get(t.lower(), -1))
 
 
 # --- Фильтр персоналий ---
@@ -275,7 +287,13 @@ def read_used_topics():
 
 
 def save_used_topic(topic):
-    """Пишет тему в журнал только после успешного прогона и только не-отказ."""
+    """Пишет тему в журнал только после успешного прогона и только не-отказ.
+
+    Заодно убирает точные повторы (без учёта регистра): в старом журнале
+    уже была одна такая пара, а модель иногда возвращает тему, которую
+    фильтр не поймал из-за пунктуации. Повторно тему не дописываем —
+    она уже отмечена как использованная.
+    """
     topic = (topic or "").strip()
     if not topic or looks_like_refusal(topic):
         print("Журнал тем: запись пропущена (пустая тема или отказ)")
@@ -283,7 +301,18 @@ def save_used_topic(topic):
     tmp_path = USED_TOPICS_FILE + ".tmp"
     try:
         lines = read_used_topics()
-        lines.append(topic)
+        seen = set()
+        unique = []
+        for line in lines:
+            key = line.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                unique.append(line)
+        lines = unique
+        if topic.lower() in seen:
+            print("Журнал тем: тема уже была — повторно не пишу")
+        else:
+            lines.append(topic)
         if len(lines) > USED_MEMORY * 2:
             lines = lines[-USED_MEMORY * 2:]
         with open(tmp_path, "w", encoding="utf-8") as f:

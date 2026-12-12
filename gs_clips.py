@@ -720,7 +720,8 @@ def animate_first_scene(image_path, prompt, tmp):
     return None
 
 
-def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index=0):
+def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index=0,
+                    is_last=False, lang="ru"):
     """Собирает клип с оживлённым визуалом поверх исходного (статика/Ken Burns).
 
     cap_index — уникальный префикс для файлов субтитров, хук-плашки и
@@ -761,9 +762,18 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
             print(f"Субтитры анимации не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
             overlays = []
         layers = [anim, vignette_clip(dur, tmp)] + overlays
-        hook = _hook_overlay(text, dur, tmp, hook_prefix, hook_text=hook_text)
-        if hook:
-            layers.append(hook)
+        # Паритет с make_clip: хук — только у первой сцены, CTA — только
+        # у последней. Раньше build_anim_clip добавлял hook на КАЖДУЮ
+        # оживлённую сцену (плашка первых 5 слов поверх кадра), а CTA
+        # у последней терялся, потому что is_last сюда не передавался.
+        if cap_index == 0:
+            hook = _hook_overlay(text, dur, tmp, hook_prefix, hook_text=hook_text)
+            if hook:
+                layers.append(hook)
+        if is_last:
+            cta = _cta_overlay(lang, dur, tmp)
+            if cta:
+                layers.append(cta)
         wm = watermark_clip(dur, tmp)
         if wm:
             layers.append(wm.set_position((VIEW_W - wm.w - 18, 20)))

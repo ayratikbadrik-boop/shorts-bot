@@ -5,8 +5,9 @@ import json, os, shutil, subprocess, time, wave
 import numpy as np
 from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        SILERO_SPEAKER2, SILERO_SPEAKER2_EN, SILERO_SPEAKER_EN, SLOWDOWN,
-                       TEASE_PAUSE, TTS_BACKEND, YA_API_KEY, YANDEX_VOICE_EN,
-                       YANDEX_VOICE_EN2, YANDEX_VOICE_RU, YANDEX_VOICE_RU2, _clean_env)
+                       TEASE_PAUSE, TTS_BACKEND, TTS_FALLBACK, YA_API_KEY,
+                       YANDEX_VOICE_EN, YANDEX_VOICE_EN2, YANDEX_VOICE_RU,
+                       YANDEX_VOICE_RU2, _clean_env)
 from gs_utils import dialogue_lines
 
 
@@ -226,10 +227,50 @@ def _tts_yandex(text, path, timing_path=None, lang="ru"):
 
 # ---------- dispatch ----------
 
+def _backend_order():
+    """Основной бэкенд + резервный (если TTS_FALLBACK включён)."""
+    primary = TTS_BACKEND if TTS_BACKEND in ("yandex", "silero") else "yandex"
+    if primary != TTS_BACKEND:
+        print(f"TTS_BACKEND={TTS_BACKEND!r} неизвестен — использую yandex")
+    order = [primary]
+    if TTS_FALLBACK:
+        for backend in ("yandex", "silero"):
+            if backend not in order:
+                order.append(backend)
+    return order
+
+
 def tts(text, path, timing_path=None, lang="ru"):
-    if TTS_BACKEND == "yandex":
-        return _tts_yandex(text, path, timing_path, lang)
-    return _tts_silero(text, path, timing_path, lang)
+    """Синтез с деградацией: основной бэкенд, затем резервный.
+
+    Раньше сбой SpeechKit (квота, 5xx, просроченный ключ) оставлял сцену
+    без звука: _prepare_audio подставлял 2.5 с тишины, и такой ролик уходил
+    в публикацию. Теперь при TTS_FALLBACK=on (по умолчанию) включается
+    второй бэкенд, а ошибка поднимается только если не сработали оба.
+    """
+    order = _backend_order()
+    last_err = None
+    for idx, backend in enumerate(order):
+        try:
+            if backend == "yandex":
+                return _tts_yandex(text, path, timing_path, lang)
+            return _tts_silero(text, path, timing_path, lang)
+        except Exception as e:
+            last_err = e
+            if idx + 1 >= len(order):
+                break
+            print(f"TTS: {backend} не сработал ({type(e).__name__}: "
+                  f"{str(e)[:100]}) — переключаюсь на {order[idx + 1]}")
+            # Частичный результат мог остаться от упавшего бэкенда:
+            # следующий пишет файл целиком, но старый timing/audio не должен
+            # пережить неудачную попытку.
+            for p in (path, timing_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+    raise last_err if last_err else RuntimeError("TTS: нет доступных бэкендов")
 
 
 # ---------- общие утилиты (без изменений) ----------
