@@ -6,8 +6,7 @@
 # Ducking музыки переведён на нативный sidechaincompress FFmpeg:
 # голосовая дорожка собирается как ключ, музыка приглушается динамически.
 
-import os, shutil, subprocess, time, wave
-import numpy as np
+import os, shutil, subprocess, time
 from PIL import Image
 from gs_clips import _cover_crop
 from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
@@ -125,7 +124,6 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     музыка смешиваются вместе с pop/whoosh.
     """
     args = ["-y", "-loglevel", "error"]
-    # Входы: голосовые WAV сцен
     voice_inputs = []
     for c, s, d in zip(clips, starts, durs):
         wav = getattr(c, "_wav_path", None)
@@ -152,7 +150,6 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
         )
         voice_labels.append(f"[{label}]")
 
-    # Склеиваем голос в один поток (нужен и как sidechain-ключ, и как финальный голос)
     n_voice = len(voice_labels)
     if n_voice == 1:
         voice_mix = f"{voice_labels[0]}anull[voice]"
@@ -164,15 +161,14 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     labels = ["[voice]"]
     idx = len(voice_inputs)
 
-    # Музыка
     if music_path and os.path.exists(music_path):
         args += ["-i", music_path]
         fc.append(
             f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
             f"atrim=0:{total:.3f},volume={music_vol:.3f}[music]"
         )
-        # Sidechain: voice управляет приглушением music
-        ratio = max(2, min(20, round(duck_amount / 1.5))) if duck_amount > 0 else 8
+        # ratio = 0.55 → 5 (заметное приглушение, близкое к прежнему поведению)
+        ratio = max(1, int(round(duck_amount * 9))) if duck_amount > 0 else 8
         if duck_amount > 0:
             fc.append(
                 f"[music][voice]sidechaincompress="
@@ -183,7 +179,6 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
             labels.append("[music]")
         idx += 1
 
-    # Pop / whoosh
     def _fx(path, items, tag):
         nonlocal idx, args
         if not (path and os.path.exists(path) and items):
@@ -322,7 +317,6 @@ def assemble_and_render(clips, tmp, out_path):
               f"жёстко обрезаю хвост (хвост петли уходит первым)")
         total = MAX_TOTAL_SEC
 
-    # Музыка: генерируем, но больше не делаем ручной ducking.
     music_path = os.path.join(tmp, "music.wav")
     make_music(total + 0.5, music_path)
 
