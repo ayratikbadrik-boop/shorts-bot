@@ -106,6 +106,8 @@ jobs:
           KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
           KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '45' }}
           KAGGLE_I2V_STEPS: '24'                                            # шаги диффузии LTX: 24 вместо 40 — минус ~4 мин на прогон
+          KAGGLE_RIFE: ${{ vars.KAGGLE_RIFE || '1' }}                       # интерполяция 30→60 fps в Kaggle-ядре (0 — выключить)
+          KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}             # guidance_scale LTX
           KENBURNS_FADE: ${{ vars.KENBURNS_FADE || '0.15' }}                # длина затемнения на стыках
           VK_MODE: ${{ vars.VK_MODE || 'wall' }}                            # способ публикации VK: wall / clip / manual
           VK_DEBUG_NO_ATTACH: ${{ vars.VK_DEBUG_NO_ATTACH || '0' }}         # диагностика поста без вложения
