@@ -29,3 +29,8 @@ used_topics.txt
 vk_tokens.json
 vk_new_refresh.txt
 kaggle.json
+runs/
+state.json
+.env
+*.key
+*.pem
