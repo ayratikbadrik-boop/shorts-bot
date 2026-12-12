@@ -50,6 +50,38 @@ def _ensure_cli_and_creds():
         os.chmod(path, 0o600)
 
 
+_DEFAULT_ANIM_PROMPT = "gentle cartoon animation, subtle character movement, smooth motion, cinematic, high quality"
+
+
+def _translate_prompt(prompt):
+    """Перевод промта на английский и обрезка под лимит энкодера.
+
+    T5-энкодер LTX-Video — английский (max_sequence_length=128 токенов):
+    русский промт превращается в <unk>-токены и обрезается до половины —
+    в логе ядра это было видно как «с <unk>астел<unk>н<unk>ми стенами…».
+    Переводим через YandexGPT и режем до ~400 символов (~100-120 токенов).
+    При любом сбое — англоязычный дефолт: движение без семантики лучше,
+    чем шум вместо промта.
+    """
+    fallback = _DEFAULT_ANIM_PROMPT
+    try:
+        from gs_api import gpt
+        out = gpt(
+            "You are a translator for video generation prompts. Answer in English only.",
+            f"Translate this video animation prompt into simple English, "
+            f"keep it under 60 words, no explanations:\n{prompt}",
+            max_tokens=300, temperature=0.3)
+        if isinstance(out, str):
+            out = out.strip().strip("«»\"'")
+            if 20 <= len(out) <= 400:
+                print(f"Kaggle: промт переведён ({len(out)} симв.): {out[:80]}...")
+                return out[:400]
+            print(f"Kaggle: перевод не подошёл ({len(out)} симв.) — беру дефолт")
+    except Exception as e:
+        print(f"Kaggle: перевод промта не удался ({str(e)[:80]}) — беру дефолт")
+    return fallback
+
+
 _RUNNER_TMPL = r'''
 # runner.py — исполняется на Kaggle GPU (T4). Кадр и промт вшиты при пуше.
 import base64, io, os, subprocess
@@ -91,7 +123,6 @@ except TypeError:
 # даже в fp16 (~15 ГиБ: T5-XXL + трансформер + VAE) целиком не помещается —
 # отсюда CUDA OOM при переносе всех компонентов разом. CPU offload держит
 # компоненты в RAM и переносит на GPU только активный на время шага.
-# Медленнее (перегонка весов), зато гарантированно влезает.
 pipe.enable_model_cpu_offload()
 try:
     # VAE-tiling: декод видео по плиткам — иначе декод 736x1280x121 кадров
@@ -120,6 +151,9 @@ def animate_kaggle(image_path, prompt, out_path, timeout_min=None):
 
     kernel_id = f"{KAGGLE_USERNAME}/{KERNEL_SLUG}"
 
+    # Промт: перевод на английский (энкодер LTX не понимает кириллицу).
+    runner_prompt = _translate_prompt((prompt or "").strip())
+
     # Кадр -> JPEG (компактно) -> base64 прямо в скрипт раннера.
     buf = io.BytesIO()
     with Image.open(image_path) as im:
@@ -129,7 +163,7 @@ def animate_kaggle(image_path, prompt, out_path, timeout_min=None):
     kdir = tempfile.mkdtemp(prefix="kgl_")
     runner_path = os.path.join(kdir, "runner.py")
     with open(runner_path, "w", encoding="utf-8") as f:
-        f.write(_RUNNER_TMPL % {"prompt": (prompt or "")[:500], "img_b64": img_b64})
+        f.write(_RUNNER_TMPL % {"prompt": runner_prompt, "img_b64": img_b64})
     meta = {
         "id": kernel_id,
         "title": "Shorts I2V runner",
