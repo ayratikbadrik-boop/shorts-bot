@@ -528,6 +528,15 @@ def _push_kernel(api, user, slug, code):
 
 
 def _extract_status(st):
+    """Достаёт строковое имя статуса ядра.
+
+    FIX: в текущей версии kaggle API `status` — это IntEnum, где
+    .value = 0/1/2/3 (queued/running/complete/error). Старый код
+    возвращал str(.value) → "0", "1", и _wait_kernel не узнавал
+    ни complete, ни error, уходя в timeout. Теперь приоритет:
+    .name (строка, "QUEUED"/"RUNNING"/"COMPLETE"/"ERROR") → .value
+    (если это StrEnum или старая версия kaggle) → str(st).
+    """
     if st is None:
         return ""
     if isinstance(st, dict):
@@ -536,8 +545,14 @@ def _extract_status(st):
         st = getattr(st, "status", st)
     if st is None:
         return ""
-    if hasattr(st, "value"):
-        st = st.value
+    # Сначала .name — у IntEnum это "QUEUED"/"RUNNING"/"COMPLETE"/"ERROR".
+    name = getattr(st, "name", None)
+    if name:
+        return str(name).strip().lower()
+    # Потом .value — на случай, если это StrEnum или старая версия kaggle.
+    val = getattr(st, "value", None)
+    if val is not None:
+        return str(val).strip().lower()
     return str(st).strip().lower()
 
 
