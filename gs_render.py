@@ -1,29 +1,27 @@
 # -*- coding: utf-8 -*-
-# Часть проекта generate_short (разбивка из одного файла)
+# gs_render.py — сборка ролика: поэтапный рендер сцен + ffmpeg-сборка.
+# Сцены (Ken Burns, субтитры, оверлеи) рендерятся по одной в scene_i.mp4,
+# а склейка с кроссфейдами, хвост-петля, прогресс-бар и микс звука — ffmpeg.
+# Это убирает монолитный 15-минутный CompositeVideoClip-рендер.
 
 import os, shutil, subprocess, time, wave
 import numpy as np
 from PIL import Image
-from moviepy.editor import (AudioClip, AudioFileClip, CompositeAudioClip,
-                            CompositeVideoClip, ImageClip, concatenate_videoclips)
-from gs_clips import _cover_crop, make_progress_bar
+from gs_clips import _cover_crop
 from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
                        AUDIO_LOWPASS_HZ, LOOP_TAIL, MUSIC_DUCK, MUSIC_VOLUME, POP_VOLUME,
-                       RENDER_BUFSIZE, RENDER_CRF, RENDER_FPS, RENDER_MAXRATE, RENDER_PRESET,
-                       VIEW_H, VIEW_W, WHOOSH_VOLUME, XF, ZOOM_AMOUNT)
+                       PROGRESS_HEIGHT, PROGRESS_MARGIN, RENDER_BUFSIZE, RENDER_CRF,
+                       RENDER_FPS, RENDER_MAXRATE, VIEW_H, VIEW_W, WHOOSH_VOLUME,
+                       XF, ZOOM_AMOUNT)
 from gs_sound import make_music, make_pop, make_whoosh
 
-
-def _silent_audio(duration=60.0):
-    # Явный массив на канал, а не lambda t: 0 — moviepy 1.0.3 ждёт
-    # массив (n_channels,) на кадр, скаляр ломает CompositeAudioClip.
-    return AudioClip(lambda t: np.zeros(2, dtype=np.float32),
-                     duration=duration, fps=44100).set_start(0)
+# Раньше дефолт был "slow": на 2 ядрах CI это давало 16+ минут рендера.
+# veryfast при том же CRF почти не теряет в качестве, но в разы быстрее.
+# Переменная RENDER_PRESET в окружении по-прежнему перекрывает этот дефолт.
+RENDER_PRESET = (os.getenv("RENDER_PRESET") or "veryfast").strip().lower()
 
 
 def _ffmpeg_exe():
-    # imageio-ffmpeg идёт с moviepy, но если по какой-то причине его нет —
-    # падаем на системный ffmpeg (в CI страхует шаг "Ensure ffmpeg").
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
@@ -31,24 +29,22 @@ def _ffmpeg_exe():
         return "ffmpeg"
 
 
+def _run_ffmpeg(args, timeout=900, what="ffmpeg"):
+    try:
+        p = subprocess.run(args, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{what}: таймаут {timeout} с")
+    if p.returncode != 0:
+        err = p.stderr.decode("utf-8", "ignore")[-600:]
+        raise RuntimeError(f"{what} не удался: {err}")
+
+
 def normalize_audio(path):
     """Финальная обработка звука: cleanup → loudnorm в -14 LUFS.
 
-    Порядок фильтров ВАЖЕН:
-      1) highpass — срезает низкочастотный гул от TTS (Silero/ElevenLabs)
-      2) lowpass — срезает «шип» выше 12 кГц
-      3) acompressor — выравнивает громкость между репликами диалога
-      4) loudnorm — финальная нормализация по EBU R128 до -14 LUFS
+    Порядок фильтров ВАЖЕН: highpass → lowpass → acompressor → loudnorm.
     Компрессор идёт ДО loudnorm: иначе loudnorm «съест» динамику.
-
-    ВАЖНО: -c:v copy — видео не перекодируется, только аудио. Поэтому
-    потеря качества нулевая, а время — секунды. -movflags +faststart
-    обязателен: без него теряется moov-atom в начале, и видео грузится
-    в плеере медленно.
-
-    -loglevel error — обязателен: без него ffmpeg льёт прогресс в stderr,
-    а capture_output=True держит pipe фиксированного размера. На длинных
-    роликах pipe переполняется и subprocess.run уходит в TimeoutExpired.
+    -c:v copy — видео не перекодируется, время — секунды.
     """
     if not os.path.exists(path):
         return
@@ -90,12 +86,7 @@ def normalize_audio(path):
 
 
 def _moving_avg(a, win):
-    """Скользящее среднее через cumsum — O(n), без петель на питоне.
-
-    Используется дважды: для envelope голоса (сглаживание 0.18 с) и для
-    маски активной речи (0.25 с). На 45-секундном ролике это ~2 млн
-    сэмплов — цикл на питоне был бы в сотни раз медленнее.
-    """
+    """Скользящее среднее через cumsum — O(n), без петель на питоне."""
     win = max(1, int(win))
     if win <= 1 or len(a) <= win:
         return a.astype(np.float32, copy=False)
@@ -107,15 +98,10 @@ def _moving_avg(a, win):
 
 
 def _get_voice_envelope(clips, total_dur, xf, fps=44100):
-    """Собирает envelope голоса по WAV-файлам сцен с учётом кроссфейдов.
+    """Envelope голоса по WAV-файлам сцен с учётом кроссфейдов.
 
-    Зачем: чтобы приглушать музыку (ducking) только там, где реально
-    звучит голос. Без envelope музыка либо глушится всю дорогу, либо
-    не глушится нигде.
-
-    Тонкость: clips содержит только сцены (6 шт), а total_dur — уже
-    с хвостом петли. Хвост не входит в clips, поэтому envelope там
-    нулевой — и это правильно: в хвосте музыке глушиться незачем.
+    clips содержит только сцены, а total_dur — уже с хвостом петли,
+    поэтому envelope в хвосте нулевой — там музыке глушиться незачем.
     """
     n = int(total_dur * fps)
     env = np.zeros(n, dtype=np.float32)
@@ -141,9 +127,6 @@ def _get_voice_envelope(clips, total_dur, xf, fps=44100):
             except Exception as e:
                 print(f"Envelope сцены не получен ({type(e).__name__}: {e})")
         offset += c.duration - xf
-    # Плавное затухание envelope после последнего ненулевого сэмпла:
-    # иначе музыка резко «выпрыгнет» на полную громкость сразу после
-    # последнего слова, что звучит как рывок.
     last_nz = np.nonzero(env)[0]
     if len(last_nz):
         j = int(last_nz[-1])
@@ -154,18 +137,13 @@ def _get_voice_envelope(clips, total_dur, xf, fps=44100):
     return env
 
 
-def _duck_music_wav(music_path, voice_env, volume, tmp, fps=44100, duck=MUSIC_DUCK, duration=None):
-    """Приглушает музыку под голос и пишет готовый WAV.
-
-    duration — на случай, если музыки нет: _silent_audio получит
-    правильную длину итога, а не дефолтные 60 с. Без этого
-    CompositeAudioClip растягивался бы по максимальной длине.
-    """
+def _prepare_music(music_path, voice_env, volume, tmp, duck=MUSIC_DUCK):
+    """Приглушает музыку под голос и пишет готовый WAV. Возвращает (путь, громкость)."""
     if not os.path.exists(music_path):
         print(f"WARN: музыки нет ({music_path}) — работаю без фона")
-        return _silent_audio(duration or 60.0)
+        return None, 0.0
     if duck <= 0 or voice_env is None:
-        return AudioFileClip(music_path).volumex(volume).set_start(0)
+        return music_path, volume
     try:
         with wave.open(music_path, "rb") as w:
             rate = w.getframerate()
@@ -177,18 +155,12 @@ def _duck_music_wav(music_path, voice_env, volume, tmp, fps=44100, duck=MUSIC_DU
         else:
             raw = raw.reshape(-1, 1)
         n = min(len(raw), len(voice_env))
-        if n < fps:
-            # Меньше секунды данных — ducking бессмысленен, играем как есть.
-            return AudioFileClip(music_path).volumex(volume).set_start(0)
+        if n < rate:
+            return music_path, volume
         m = raw[:n].copy()
-        # envelope сглаживаем, чтобы gain не «дрожал» на согласных.
-        env = _moving_avg(voice_env[:n], 0.18 * fps)
-        # Порог тишины: ниже — считаем, что голоса нет.
+        env = _moving_avg(voice_env[:n], 0.18 * rate)
         threshold = max(0.005, float(env.max()) * 0.07)
-        # Маска «голос активен» тоже сглажена — плавные нарастания/затухания.
-        active = _moving_avg((env > threshold).astype(np.float32), 0.25 * fps)
-        # gain от 1.0 (тишина) до (1 - duck) (голос). Ниже 0.40 не опускаем —
-        # иначе музыка совсем пропадает, и ролик звучит «голо».
+        active = _moving_avg((env > threshold).astype(np.float32), 0.25 * rate)
         gain = 1.0 - duck * np.clip(active, 0.0, 1.0)
         gain = np.clip(gain, 0.40, 1.0)
         m *= gain[:, None]
@@ -200,183 +172,255 @@ def _duck_music_wav(music_path, voice_env, volume, tmp, fps=44100, duck=MUSIC_DU
             w.setsampwidth(2)
             w.setframerate(rate)
             w.writeframes(pcm.tobytes())
-        print(f"Музыка: ducking применён ({n / fps:.1f} сек)")
-        return AudioFileClip(out_path).set_start(0)
+        print(f"Музыка: ducking применён ({n / rate:.1f} сек)")
+        return out_path, 1.0
     except Exception as e:
         print(f"Приглушение музыки не удалось ({type(e).__name__}: {e}) — обычный фон")
-        if os.path.exists(music_path):
-            return AudioFileClip(music_path).volumex(volume).set_start(0)
-        return _silent_audio(duration or 60.0)
+        return music_path, volume
+
+
+def _render_scene(clip, path):
+    # Промежуточный рендер сцены: качество с запасом (crf 14), пресет быстрый.
+    clip.write_videofile(
+        path, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
+        audio_bitrate="192k", preset="veryfast", threads=os.cpu_count(),
+        ffmpeg_params=["-crf", "14", "-pix_fmt", "yuv420p"],
+        logger=None)
+
+
+def _make_tail(tmp):
+    """Хвост петли: зум первого кадра через zoompan — вместо moviepy-resize."""
+    src = os.path.join(tmp, "loop_tail.png")
+    fade = min(0.4, LOOP_TAIL / 2)
+    frames = max(1, int(round(LOOP_TAIL * RENDER_FPS)))
+    zmax = 1.0 + ZOOM_AMOUNT * 0.5
+    big_w, big_h = VIEW_W * 2, VIEW_H * 2
+    out = os.path.join(tmp, "tail.mp4")
+    vf = (f"scale={big_w}:{big_h}:flags=lanczos,"
+          f"zoompan=z='1+{zmax - 1:.5f}*on/{frames}':"
+          f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+          f"d={frames}:s={VIEW_W}x{VIEW_H}:fps={RENDER_FPS}")
+    _run_ffmpeg(["-y", "-loglevel", "error", "-i", src, "-vf", vf,
+                 "-frames:v", str(frames),
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                 "-pix_fmt", "yuv420p", out], what="хвост петли")
+    return out, fade
+
+
+def _make_bar(tmp):
+    """Жёлтая полоска-прогресс: статичный PNG, ширину «растит» overlay-выражение."""
+    p = os.path.join(tmp, "bar.png")
+    Image.new("RGB", (VIEW_W, PROGRESS_HEIGHT), (255, 210, 0)).save(p)
+    return p
+
+
+def _build_audio_mix(ff, clips, starts, durs, tmp, total, out_wav,
+                     music_path, music_vol, pop_path, pops, whoosh_path, whooshes):
+    """Микс: голос сцен + музыка + pop + whoosh одним вызовом ffmpeg."""
+    args = [ff, "-y", "-loglevel", "error"]
+    fc, labels = [], []
+    idx = 0
+
+    for c, s, d in zip(clips, starts, durs):
+        wav = getattr(c, "_wav_path", None)
+        if not (wav and os.path.exists(wav)):
+            continue
+        args += ["-i", wav]
+        x = f"aresample=44100,aformat=channel_layouts=stereo,atrim=0:{max(d, 0.05):.3f}"
+        ms = int(round(s * 1000))
+        if ms > 0:
+            x += f",adelay={ms}:all=1"
+        fc.append(f"[{idx}:a]{x}[v{idx}]")
+        labels.append(f"[v{idx}]")
+        idx += 1
+
+    if music_path and os.path.exists(music_path):
+        args += ["-i", music_path]
+        fc.append(f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
+                  f"atrim=0:{total:.3f},volume={music_vol:.3f}[m{idx}]")
+        labels.append(f"[m{idx}]")
+        idx += 1
+
+    def _fx(path, items, tag):
+        nonlocal idx
+        if not (path and os.path.exists(path) and items):
+            return
+        args += ["-i", path]
+        fc.append(f"[{idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
+                  f"asplit={len(items)}" + "".join(f"[{tag}{k}]" for k in range(len(items))))
+        for k, it in enumerate(items):
+            st, vol = it if isinstance(it, tuple) else (it, 1.0)
+            x = f"volume={max(0.0, float(vol)):.3f}"
+            ms = int(round(st * 1000))
+            if ms > 0:
+                x += f",adelay={ms}:all=1"
+            fc.append(f"[{tag}{k}]{x}[{tag}f{k}]")
+            labels.append(f"[{tag}f{k}]")
+        idx += 1
+
+    _fx(pop_path, pops, "p")
+    _fx(whoosh_path, whooshes, "w")
+
+    if not labels:
+        _run_ffmpeg(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                     "-t", f"{total:.3f}", "-c:a", "pcm_s16le", out_wav],
+                    what="тихая дорожка")
+        return
+
+    n_in = len(labels)
+    head = "".join(labels)
+    tail_f = (f"afade=t=out:st={max(0.0, total - 0.5):.3f}:d=0.5,"
+              f"atrim=0:{total:.3f},asetpts=N/SR/TB[fa]")
+    # normalize=0 отключает деление громкости на число входов (ffmpeg >= 4.4).
+    # Старые сборки — запасной вариант: обычный amix + компенсация громкости.
+    attempts = [
+        f"{head}amix=inputs={n_in}:normalize=0:duration=longest[mix];[mix]{tail_f}",
+        f"{head}amix=inputs={n_in}:duration=longest[mix];[mix]volume={n_in},{tail_f}",
+    ]
+    last_err = None
+    for expr in attempts:
+        try:
+            _run_ffmpeg(args + ["-filter_complex", expr, "-map", "[fa]",
+                                "-ar", "44100", "-ac", "2",
+                                "-c:a", "pcm_s16le", out_wav],
+                        what="микс звука")
+            return
+        except RuntimeError as e:
+            last_err = e
+    raise last_err
+
+
+def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
+                 audio_wav, out_path):
+    args = [ff, "-y", "-loglevel", "error"]
+    for p in scene_files:
+        args += ["-i", p]
+    ti = len(scene_files)
+    if tail_file:
+        args += ["-i", tail_file]
+    ai = ti + (1 if tail_file else 0)
+    args += ["-i", audio_wav]
+    bi = ai + 1
+    args += ["-i", _make_bar(tmp)]
+
+    fc = []
+    prev = "0:v"
+    for k in range(1, len(scene_files)):
+        fc.append(f"{prev}[{k}:v]xfade=transition=fade:duration={XF:.3f}:"
+                  f"offset={starts[k]:.3f}[x{k}]")
+        prev = f"[x{k}]"
+    if tail_file:
+        fade = min(0.4, LOOP_TAIL / 2)
+        off = starts[-1] + dur_last - fade
+        fc.append(f"{prev}[{ti}:v]xfade=transition=fade:duration={fade:.3f}:"
+                  f"offset={off:.3f}[xt]")
+        prev = "[xt]"
+    y = VIEW_H - PROGRESS_HEIGHT - PROGRESS_MARGIN
+    # Полоса «выезжает» слева: x = min(0, W*t/total - W). Полный PNG-стрип,
+    # сдвинутый влево, виден ровно настолько, насколько пройден ролик.
+    fc.append(f"{prev}[{bi}:v]overlay=x='min(0\\,{VIEW_W}*t/{total:.3f}\\,-{VIEW_W})'"
+              f":y={y}:eof_action=repeat[vb]")
+
+    args += ["-filter_complex", ";".join(fc),
+             "-map", "[vb]", "-map", f"{ai}:a",
+             "-c:v", "libx264", "-preset", RENDER_PRESET,
+             "-crf", str(RENDER_CRF),
+             "-tune", "animation",
+             "-pix_fmt", "yuv420p",
+             "-profile:v", "high",
+             "-level", "4.1",
+             "-maxrate", str(RENDER_MAXRATE),
+             "-bufsize", str(RENDER_BUFSIZE),
+             "-color_primaries", "bt709",
+             "-color_trc", "bt709",
+             "-colorspace", "bt709",
+             "-movflags", "+faststart",
+             "-c:a", "aac", "-b:a", "256k", "-ar", "44100", "-ac", "2",
+             out_path]
+    _run_ffmpeg(args, what="финальная сборка")
 
 
 def assemble_and_render(clips, tmp, out_path):
     if not clips:
         raise RuntimeError("assemble_and_render: пустой список клипов")
-    resources = []
-    t_render_start = time.time()
+    ff = _ffmpeg_exe()
+    t0 = time.time()
 
-    def _track(c):
-        # Регистрирует клип в resources: всё, что создали, закроется в finally.
-        # Это критично для moviepy 1.0.3: AudioFileClip/VideoFileClip держат
-        # открытыми дескрипторы, и на CI они утекают, если их не закрыть.
-        if c is not None:
-            resources.append(c)
-        return c
+    durs = [float(c.duration) for c in clips]
+    starts = [0.0]
+    for d in durs[:-1]:
+        starts.append(starts[-1] + d - XF)
+    base_total = starts[-1] + durs[-1]
 
-    try:
-        # 1. Склейка сцен с кроссфейдами.
-        if XF > 0:
-            faded = [c.crossfadein(XF) for c in clips[1:]]
-            final = _track(concatenate_videoclips([clips[0]] + faded, method="compose", padding=-XF))
-        else:
-            final = _track(concatenate_videoclips(clips, method="compose"))
+    print(f"Рендер сцен: {len(clips)} шт")
+    scene_files = []
+    for i, c in enumerate(clips):
+        p = os.path.join(tmp, f"scene_{i}.mp4")
+        try:
+            _render_scene(c, p)
+            scene_files.append(p)
+            print(f"  сцена {i + 1}/{len(clips)} готова ({c.duration:.1f} с)")
+        except Exception:
+            for q in scene_files:
+                try: os.remove(q)
+                except OSError: pass
+            raise
 
-        # 2. Звуковые эффекты — собираем ДО хвоста петли, чтобы добавить
-        #    в те же списки эффект на переходе в хвост (см. блок 3).
-        pops, whooshes = [], []
-        if POP_VOLUME > 0:
+    tail_file = None
+    fade = 0.0
+    if LOOP_TAIL > 0:
+        first_img = os.path.join(tmp, "img0.png")
+        if os.path.exists(first_img):
             try:
-                pop_path = os.path.join(tmp, "pop.wav")
-                make_pop(pop_path)
-                starts = [0.0]
-                for c in clips[:-1]:
-                    starts.append(starts[-1] + c.duration - XF)
-                pops = [_track(AudioFileClip(pop_path).volumex(POP_VOLUME).set_start(s)) for s in starts]
-                if WHOOSH_VOLUME > 0:
-                    whoosh_path = os.path.join(tmp, "whoosh.wav")
-                    make_whoosh(whoosh_path)
-                    whooshes = [_track(AudioFileClip(whoosh_path).volumex(WHOOSH_VOLUME)
-                                .set_start(max(0.0, s - 0.15))) for s in starts[1:]]
-            except Exception as e:
-                print(f"Звуковые эффекты не добавились ({e})")
-
-        # 3. Хвост петли: кроссфейд последней сцены в первый кадр.
-        #    Делается ПОСЛЕ эффектов, но эффекты на переход дописываем
-        #    в уже готовые списки pops/whooshes — до сборки parts.
-        if LOOP_TAIL > 0 and clips:
-            try:
-                first_img = os.path.join(tmp, "img0.png")
-                if os.path.exists(first_img):
-                    with Image.open(first_img) as im:
-                        pil0 = im.convert("RGB")
-                    if pil0.size != (VIEW_W, VIEW_H):
-                        pil0 = _cover_crop(pil0, VIEW_W, VIEW_H)
-                    tail_img = os.path.join(tmp, "loop_tail.png")
-                    pil0.save(tail_img)
-                    tail = ImageClip(tail_img).set_duration(LOOP_TAIL)
-                    if ZOOM_AMOUNT > 0:
-                        tail = tail.resize(lambda t, d=LOOP_TAIL, z=ZOOM_AMOUNT * 0.5: 1 + z * (t / d))
-                    fade = min(0.4, LOOP_TAIL / 2)
-                    base_dur = final.duration
-                    tail = tail.crossfadein(fade).set_position("center")
-                    final = _track(concatenate_videoclips([final, tail], method="compose", padding=-fade))
-                    # Вуш: стартует за 0.15 с до кроссфейда — так его пик
-                    # совпадает с моментом перехода, а не запаздывает.
-                    if WHOOSH_VOLUME > 0:
-                        try:
-                            whoosh_path = os.path.join(tmp, "whoosh.wav")
-                            if not os.path.exists(whoosh_path):
-                                make_whoosh(whoosh_path)
-                            whooshes.append(_track(AudioFileClip(whoosh_path)
-                                                   .volumex(WHOOSH_VOLUME)
-                                                   .set_start(max(0.0, base_dur - fade - 0.15))))
-                        except Exception as e:
-                            print(f"Ктош на петле не добавился ({str(e)[:60]})")
-                    # Pop на переходе в хвост — симметрия с обычными сменами
-                    # сцен. * 0.7: это не смена сцены, а «мягкий возврат»,
-                    # полная громкость звучит навязчиво.
-                    if POP_VOLUME > 0:
-                        try:
-                            pop_path = os.path.join(tmp, "pop.wav")
-                            if os.path.exists(pop_path):
-                                pops.append(_track(AudioFileClip(pop_path)
-                                                   .volumex(POP_VOLUME * 0.7)
-                                                   .set_start(max(0.0, base_dur - fade))))
-                        except Exception as e:
-                            print(f"Поп на петле не добавился ({str(e)[:60]})")
-                    print(f"Петля финала: кроссфейд последней сцены в первый кадр (+{LOOP_TAIL:.1f} с)")
+                with Image.open(first_img) as im:
+                    pil0 = im.convert("RGB")
+                if pil0.size != (VIEW_W, VIEW_H):
+                    pil0 = _cover_crop(pil0, VIEW_W, VIEW_H)
+                pil0.save(os.path.join(tmp, "loop_tail.png"))
+                tail_file, fade = _make_tail(tmp)
+                print(f"Петля финала: кроссфейд в первый кадр (+{LOOP_TAIL:.1f} с)")
             except Exception as e:
                 print(f"Хвост петли не добавился ({str(e)[:80]})")
+    total = base_total + LOOP_TAIL - fade if tail_file else base_total
 
-        # 4. Музыка + ducking. duration=final.duration — чтобы
-        #    _silent_audio получил правильную длину, если музыки нет.
-        music_path = os.path.join(tmp, "music.wav")
-        make_music(final.duration + 0.5, music_path)
-        voice_env = _get_voice_envelope(clips, final.duration, XF)
-        music = _track(_duck_music_wav(music_path, voice_env, MUSIC_VOLUME, tmp,
-                                       duration=final.duration))
+    # Звук: музыка + ducking по envelope голоса.
+    music_path = os.path.join(tmp, "music.wav")
+    make_music(total + 0.5, music_path)
+    voice_env = _get_voice_envelope(clips, total, XF)
+    music_src, music_vol = _prepare_music(music_path, voice_env, MUSIC_VOLUME, tmp)
 
-        # 5. Итоговый микс: голос сцен + музыка + pop + whoosh.
-        parts = ([final.audio] if final.audio is not None else []) + [music] + pops + whooshes
-        final = _track(final.set_audio(CompositeAudioClip(parts)))
+    pop_path = os.path.join(tmp, "pop.wav")
+    whoosh_path = os.path.join(tmp, "whoosh.wav")
+    pops = [(s, POP_VOLUME) for s in starts]
+    whooshes = [max(0.0, s - 0.15) for s in starts[1:]]
+    if tail_file:
+        whooshes.append(max(0.0, base_total - fade - 0.15))
+        pops.append((max(0.0, base_total - fade), POP_VOLUME * 0.7))
+    if POP_VOLUME > 0 and not os.path.exists(pop_path):
+        try: make_pop(pop_path)
+        except Exception as e: print(f"pop не сгенерировался ({e})")
+    if WHOOSH_VOLUME > 0 and whooshes and not os.path.exists(whoosh_path):
+        try: make_whoosh(whoosh_path)
+        except Exception as e: print(f"whoosh не сгенерировался ({e})")
 
-        # 6. Fade-out всей аудиодорожки — убирает резкий обрыв на стыке
-        #    последней сцены и хвоста петли. Делается ДО наложения
-        #    прогресс-бара, чтобы fadeout применился именно к аудио.
-        orig_audio = final.audio
-        if orig_audio is not None:
-            orig_audio = _track(orig_audio.audio_fadeout(0.5))
-            final = _track(final.set_audio(orig_audio))
-        else:
-            print("WARN: у итогового клипа нет аудио — музыка не сгенерировалась?")
+    mix_wav = os.path.join(tmp, "final_mix.wav")
+    _build_audio_mix(ff, clips, starts, durs, tmp, total, mix_wav,
+                     music_src, music_vol, pop_path, pops, whoosh_path, whooshes)
 
-        # 7. Прогресс-бар поверх финала. CompositeVideoClip в moviepy 1.0.3
-        #    не всегда сохраняет .audio — поэтому audio переустанавливаем
-        #    ещё раз после композита.
-        bar = make_progress_bar(final.duration)
-        final = _track(CompositeVideoClip([final, bar], size=(VIEW_W, VIEW_H)))
-        if orig_audio is not None:
-            final = _track(final.set_audio(orig_audio))
-
-        # 8. Рендер. -tune animation — меньше «звона» на резких контурах
-        #    мультяшного стиля. audio_bitrate 256k — вытягивает музыку и
-        #    голос после AAC-кодирования. faststart — для мгновенного
-        #    старта в плеере Telegram/VK/YouTube.
-        tmp_out = out_path + ".tmp.mp4"
-        print(f"Итоговая длительность: {final.duration:.1f} с (цель 38-50)")
+    print(f"Итоговая длительность: {total:.1f} с (цель 38-50)")
+    tmp_out = out_path + ".tmp.mp4"
+    try:
+        _build_video(ff, scene_files, tail_file, durs[-1], tmp, starts,
+                     total, mix_wav, tmp_out)
+        normalize_audio(tmp_out)
+        os.replace(tmp_out, out_path)
+    except Exception:
         try:
-            final.write_videofile(
-                tmp_out,
-                fps=RENDER_FPS,
-                codec="libx264",
-                audio_codec="aac",
-                audio_bitrate="256k",
-                preset=str(RENDER_PRESET),
-                threads=os.cpu_count(),
-                ffmpeg_params=[
-                    "-crf",     str(RENDER_CRF),
-                    "-tune",    "animation",
-                    "-pix_fmt", "yuv420p",
-                    "-profile:v", "high",
-                    "-level",   "4.1",
-                    "-maxrate", str(RENDER_MAXRATE),
-                    "-bufsize", str(RENDER_BUFSIZE),
-                    "-color_primaries", "bt709",
-                    "-color_trc",       "bt709",
-                    "-colorspace",      "bt709",
-                    "-movflags", "+faststart",
-                ],
-            )
-            normalize_audio(tmp_out)
-            os.replace(tmp_out, out_path)
-        except Exception:
-            for p in (tmp_out,):
-                try:
-                    if os.path.exists(p):
-                        os.remove(p)
-                except Exception:
-                    pass
-            raise
-        try:
-            size_mib = os.path.getsize(out_path) // 1024 // 1024
-        except OSError:
-            size_mib = -1
-        elapsed = time.time() - t_render_start
-        print(f"Файл готов: {out_path} ({size_mib} MiB), рендер {elapsed:.1f} c")
-    finally:
-        # Закрываем ВСЁ, что зарегистрировали через _track(). На CI это
-        # критично: moviepy не закрывает AudioFileClip/VideoFileClip сам,
-        # и дескрипторы копятся между прогонами.
-        for c in resources:
-            try: c.close()
-            except Exception: pass
+            if os.path.exists(tmp_out): os.remove(tmp_out)
+        except OSError: pass
+        raise
+    try:
+        size_mib = os.path.getsize(out_path) // 1024 // 1024
+    except OSError:
+        size_mib = -1
+    print(f"Файл готов: {out_path} ({size_mib} MiB), сборка {time.time() - t0:.1f} c")
