@@ -507,6 +507,19 @@ def main(dry_run: bool = False, stage: str = "all"):
     if crashed or not published_any:
         log.error("успешных публикаций нет: failures=%s", failures)
         print(f"ИТОГ: успешных публикаций нет (failures={failures})")
+        # FIX: раньше notify_failure вызывался только из except (краш).
+        # Если все _try_publish вернули False через PublishSkipped (нет токенов,
+        # платформа выключена в PLATFORMS) — падения нет, crashed=False,
+        # но job красный и без уведомления. Шлём failure и здесь.
+        if not crashed:
+            try:
+                notify_failure(
+                    run_id,
+                    current_stage,
+                    f"нет успешных публикаций (failures={failures})",
+                )
+            except Exception as e:
+                log.exception("notify_failure упал: %s", e)
         return 1
     if failures:
         log.warning("частичный успех: %s", failures)
