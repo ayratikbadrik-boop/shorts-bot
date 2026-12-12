@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import os, random, re, time
-import requests
+import os, random, re
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
+
+import requests
+
 from gs_config import HOLIDAY_WINDOW, USED_MEMORY, USED_TOPICS_FILE, WIKI_API, WIKI_HEADERS
 
 HOLIDAYS = [
@@ -54,14 +57,13 @@ HOLIDAYS = [
 
 
 def _msk_now():
-    from datetime import datetime, timezone, timedelta
+    """Текущее время в UTC+3 (МСК, без перехода на летнее время)."""
     return datetime.now(timezone(timedelta(hours=3)))
 
 
 def holiday_seed():
     if HOLIDAY_WINDOW <= 0:
         return None
-    from datetime import date
     today = _msk_now().date()
     best = None
     for m, d, name, tips in HOLIDAYS:
