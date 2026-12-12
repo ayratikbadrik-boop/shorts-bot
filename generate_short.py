@@ -17,6 +17,12 @@
 # 2. EN-версия: добавлен per-scene контроль бюджета — если бюджет
 #    исчерпан в середине EN-сборки, EN отменяется целиком (клипы
 #    закрываются, video_yt остаётся RU), а не рендерится огрызок.
+# 3. YouTube: русская версия больше НЕ публикуется в YouTube.
+#    Если EN-версия не собралась (EN_YOUTUBE=off, ошибка перевода,
+#    прерывание по бюджету, ошибка рендера) — YouTube пропускается
+#    целиком. Раньше был fallback на short_ru.mp4, из-за которого
+#    русская озвучка/заголовок уезжали в англоязычный канал.
+#    VK / Telegram по-прежнему работают с русской версией.
 
 import argparse
 import hashlib
@@ -188,6 +194,18 @@ def main(dry_run: bool = False, stage: str = "all"):
     clips_en = []
     current_stage = "init"
 
+    # FIX: русская версия больше не публикуется в YouTube.
+    # youtube_ready=True — только когда EN-видео реально собралось и
+    # готово к загрузке. Любая причина «нет EN» (EN_YOUTUBE=off, ошибка
+    # перевода, прерывание по бюджету, ошибка рендера) оставляет
+    # youtube_ready=False, и YouTube пропускается целиком.
+    youtube_ready = False
+    yt_video = None
+    yt_title = None
+    yt_desc = None
+    yt_tags = None
+    yt_lang = "en"
+
     try:
         PIPELINE_BUDGET_SEC = max(
             120, int(os.getenv("PIPELINE_BUDGET_SEC") or "1800")
@@ -266,8 +284,6 @@ def main(dry_run: bool = False, stage: str = "all"):
                     old,
                     hook_text=scenes[i].get("hook") if i == 0 else None,
                     cap_index=i,
-                    # FIX: is_last не передавался — при оживлённой последней
-                    # сцене CTA-плашка терялась. Теперь паритет с make_clip.
                     is_last=(i == len(scenes) - 1),
                 )
                 try:
@@ -326,116 +342,139 @@ def main(dry_run: bool = False, stage: str = "all"):
             if p.strip()
         }
 
-        video_yt, title_yt, desc_yt, tags_en, lang_yt = (
-            "short_ru.mp4",
-            title_ru,
-            desc,
-            tags_ru,
-            "ru",
+        # EN-версия: собираем ТОЛЬКО для YouTube. Если любое из условий
+        # не выполнено — youtube_ready останется False, и YouTube будет
+        # пропущен целиком (русская версия в YouTube не публикуется).
+        en_wanted = (
+            EN_YOUTUBE
+            and yt_env
+            and yt_ready
+            and "youtube" in platforms
         )
+        if not en_wanted:
+            reasons = []
+            if not EN_YOUTUBE:
+                reasons.append("EN_YOUTUBE=off")
+            if not yt_env:
+                reasons.append("YT_UPLOAD=off")
+            if not yt_ready:
+                reasons.append("нет YT_* токенов")
+            if "youtube" not in platforms:
+                reasons.append("'youtube' не в PLATFORMS")
+            print(
+                "EN-версия: не собирается ("
+                + ", ".join(reasons)
+                + ") — YouTube будет пропущен, русская версия в YouTube не идёт"
+            )
 
-        if EN_YOUTUBE and yt_env and yt_ready and "youtube" in platforms:
+        if en_wanted:
             try:
                 scenes_en = make_scenes_en(scenes)
-                if scenes_en:
-                    if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
-                        log.warning("пайплайн: бюджет исчерпан — EN-версию пропускаем")
-                        print("EN-версия: пропущена (бюджет пайплайна исчерпан)")
-                    else:
-                        tmp_en = tempfile.mkdtemp()
-                        clips_en = []
-                        en_aborted = False
-                        for i, s in enumerate(scenes_en):
-                            if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
-                                en_aborted = True
-                                log.warning(
-                                    "пайплайн: бюджет исчерпан — EN прерываю на сцене %d", i
-                                )
-                                print(f"EN-версия: прервана по бюджету на сцене {i + 1}")
-                                break
-                            if i == len(scenes_en) - 1 and i > 0 and _is_cta(s):
-                                reuse_en = os.path.join(tmp_ru, f"img{i - 1}.png")
-                            else:
-                                reuse_en = os.path.join(tmp_ru, f"img{i}.png")
-                            clips_en.append(
-                                make_clip(
-                                    s,
-                                    i,
-                                    tmp_en,
-                                    style,
-                                    master,
-                                    reuse_image=reuse_en,
-                                    lang="en",
-                                    is_last=(i == len(scenes_en) - 1),
-                                )
-                            )
-                        if en_aborted:
-                            for c in clips_en:
-                                try:
-                                    c.close()
-                                except Exception:
-                                    pass
-                            clips_en = []
-                            print("EN-версия: отменена, публикую русскую")
-                        else:
-                            for i, ap in enumerate(anim_paths or []):
-                                if not ap or i >= len(clips_en):
-                                    continue
-                                old_en = clips_en[i]
-                                try:
-                                    clips_en[i] = build_anim_clip(
-                                        ap,
-                                        scenes_en[i]["text"],
-                                        tmp_en,
-                                        old_en,
-                                        cap_index=i,
-                                        # FIX: is_last не передавался — при
-                                        # оживлённой последней сцене EN-версии
-                                        # CTA-плашка терялась.
-                                        is_last=(i == len(scenes_en) - 1),
-                                        lang="en",
-                                    )
-                                    try:
-                                        old_en.close()
-                                    except Exception:
-                                        pass
-                                except Exception as e:
-                                    print(
-                                        f"EN: анимация сцены {i + 1} не собралась ({e}) — статика"
-                                    )
-                            current_stage = "render_en"
-                            en_out = str(run_dir(run_id) / "short_en.mp4")
-                            if stage_done(run_id, "render_en") and os.path.exists(en_out):
-                                print(f"[cache] render_en уже готов — использую {en_out}")
-                                shutil.copyfile(en_out, "short_en.mp4")
-                            else:
-                                assemble_and_render(clips_en, tmp_en, "short_en.mp4")
-                                shutil.copyfile("short_en.mp4", en_out)
-                                mark_stage(run_id, "render_en")
-                            video_yt, lang_yt = "short_en.mp4", "en"
-                            title_yt = make_title_en(topic)
-                            tags_en = make_hashtags(topic, "en")
-                            desc_yt = (
-                                f"{title_yt}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}"
-                            )
-                            if DONATE:
-                                desc_yt += f"\n\nSupport: {DONATE}"
-                            if PARTNERS:
-                                desc_yt += f"\n\n{PARTNERS}"
-                            desc_yt += "\n\n" + tags_en
-                            print("Английская версия готова: short_en.mp4")
-                else:
+                if not scenes_en:
                     log.warning(
-                        "make_scenes_en вернул пусто — YouTube пойдёт с русской"
+                        "make_scenes_en вернул пусто — YouTube пропущен "
+                        "(русскую версию в YouTube не публикуем)"
                     )
                     print(
-                        "EN-версия: перевод сцен не получен — YouTube пойдёт с русской"
+                        "YouTube: пропущен — EN-перевод сцен не получен, "
+                        "русскую версию в YouTube не публикуем"
                     )
+                elif time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
+                    log.warning("пайплайн: бюджет исчерпан — EN-версию пропускаем")
+                    print(
+                        "YouTube: пропущен — бюджет пайплайна исчерпан до EN, "
+                        "русскую версию в YouTube не публикуем"
+                    )
+                else:
+                    tmp_en = tempfile.mkdtemp()
+                    clips_en = []
+                    en_aborted = False
+                    for i, s in enumerate(scenes_en):
+                        if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
+                            en_aborted = True
+                            log.warning(
+                                "пайплайн: бюджет исчерпан — EN прерываю на сцене %d", i
+                            )
+                            print(f"EN-версия: прервана по бюджету на сцене {i + 1}")
+                            break
+                        if i == len(scenes_en) - 1 and i > 0 and _is_cta(s):
+                            reuse_en = os.path.join(tmp_ru, f"img{i - 1}.png")
+                        else:
+                            reuse_en = os.path.join(tmp_ru, f"img{i}.png")
+                        clips_en.append(
+                            make_clip(
+                                s,
+                                i,
+                                tmp_en,
+                                style,
+                                master,
+                                reuse_image=reuse_en,
+                                lang="en",
+                                is_last=(i == len(scenes_en) - 1),
+                            )
+                        )
+                    if en_aborted:
+                        for c in clips_en:
+                            try:
+                                c.close()
+                            except Exception:
+                                pass
+                        clips_en = []
+                        print(
+                            "YouTube: пропущен — EN-версия прервана по бюджету, "
+                            "русскую версию в YouTube не публикуем"
+                        )
+                    else:
+                        for i, ap in enumerate(anim_paths or []):
+                            if not ap or i >= len(clips_en):
+                                continue
+                            old_en = clips_en[i]
+                            try:
+                                clips_en[i] = build_anim_clip(
+                                    ap,
+                                    scenes_en[i]["text"],
+                                    tmp_en,
+                                    old_en,
+                                    cap_index=i,
+                                    is_last=(i == len(scenes_en) - 1),
+                                    lang="en",
+                                )
+                                try:
+                                    old_en.close()
+                                except Exception:
+                                    pass
+                            except Exception as e:
+                                print(
+                                    f"EN: анимация сцены {i + 1} не собралась ({e}) — статика"
+                                )
+                        current_stage = "render_en"
+                        en_out = str(run_dir(run_id) / "short_en.mp4")
+                        if stage_done(run_id, "render_en") and os.path.exists(en_out):
+                            print(f"[cache] render_en уже готов — использую {en_out}")
+                            shutil.copyfile(en_out, "short_en.mp4")
+                        else:
+                            assemble_and_render(clips_en, tmp_en, "short_en.mp4")
+                            shutil.copyfile("short_en.mp4", en_out)
+                            mark_stage(run_id, "render_en")
+                        yt_video, yt_lang = "short_en.mp4", "en"
+                        yt_title = make_title_en(topic)
+                        yt_tags = make_hashtags(topic, "en")
+                        yt_desc = (
+                            f"{yt_title}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}"
+                        )
+                        if DONATE:
+                            yt_desc += f"\n\nSupport: {DONATE}"
+                        if PARTNERS:
+                            yt_desc += f"\n\n{PARTNERS}"
+                        yt_desc += "\n\n" + yt_tags
+                        youtube_ready = True
+                        print("Английская версия готова: short_en.mp4")
             except Exception as e:
-                log.exception("EN версия не собралась — YouTube пойдёт с русской")
+                log.exception("EN-версия не собралась — YouTube пропущен")
                 print(
-                    f"EN версия не собралась ({type(e).__name__}: {str(e)[:120]}) — "
-                    f"YouTube пойдёт с русской"
+                    f"YouTube: пропущен — EN-версия не собралась "
+                    f"({type(e).__name__}: {str(e)[:120]}), "
+                    f"русскую версию в YouTube не публикуем"
                 )
 
         thumb_ru = (
@@ -444,8 +483,9 @@ def main(dry_run: bool = False, stage: str = "all"):
             else None
         )
         thumb_en = None
-        if thumb_base and video_yt == "short_en.mp4":
-            thumb_en = _add_thumb_caption(thumb_base, tmp_en, title_yt, "en")
+        # thumb_en имеет смысл только если реально постим EN в YouTube.
+        if youtube_ready and thumb_base and tmp_en:
+            thumb_en = _add_thumb_caption(thumb_base, tmp_en, yt_title, "en")
 
         def _try_publish(name, fn, *args, **kwargs):
             try:
@@ -466,21 +506,27 @@ def main(dry_run: bool = False, stage: str = "all"):
 
         current_stage = "publish"
         if stage in ("all", "publish") and not dry_run:
-            if yt_env and yt_ready and "youtube" in platforms:
-                yt_thumb = thumb_en if lang_yt == "en" else thumb_ru
+            if youtube_ready:
+                yt_thumb = thumb_en  # всегда EN, раз youtube_ready=True
                 if _try_publish(
                     "YouTube",
                     upload_youtube,
-                    video_yt,
-                    title_yt,
-                    desc_yt,
-                    tags_en,
-                    lang_yt,
+                    yt_video,
+                    yt_title,
+                    yt_desc,
+                    yt_tags,
+                    yt_lang,
                     yt_thumb,
                 ):
                     published_any = True
-            else:
-                print("YouTube: пропущен (off / нет токенов / не в PLATFORMS)")
+            elif "youtube" in platforms:
+                # Явно: русская версия в YouTube не публикуется.
+                # Каждая причина уже залогирована выше (в EN-блоке или
+                # в en_wanted-проверке), здесь только финальная строка.
+                print(
+                    "YouTube: пропущен — нет готовой EN-версии "
+                    "(русская версия в YouTube не публикуется)"
+                )
 
             if "vk" in platforms and COMMUNITY_TOKEN:
                 if _try_publish("VK", publish_vk, "short_ru.mp4", title_ru, desc):
@@ -535,9 +581,6 @@ def main(dry_run: bool = False, stage: str = "all"):
     if crashed or not published_any:
         log.error("успешных публикаций нет: failures=%s", failures)
         print(f"ИТОГ: успешных публикаций нет (failures={failures})")
-        # notify_failure уже вызван в except при краше. Если же краша не было,
-        # но публикаций нет (все платформы вернули PublishSkipped) — шлём
-        # уведомление здесь, иначе job красный, а в TG тишина.
         if not crashed:
             try:
                 notify_failure(
