@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import os, random, time
+import os, random, re, time
 import requests
 from urllib.parse import quote
 from gs_config import HOLIDAY_WINDOW, USED_MEMORY, USED_TOPICS_FILE, WIKI_API, WIKI_HEADERS
@@ -153,6 +153,46 @@ def _pick_fallback_topic(used=None):
     return random.choice(fresh or _FALLBACK_TOPICS)
 
 
+# --- Фильтр персоналий ---
+# Википедия в mostread часто выдаёт биографические статьи (актёры, политики,
+# спортсмены). На таких фактах генератор видеопромтов получает отказы модели
+# («попытка 1/2/3 — отказ») — модель избегает персоналий в детском контенте.
+# Решение: факты о конкретных людях не возвращаем вообще.
+
+_PERSON_MARKERS = [
+    "актриса", "актёр", "актер", "певец", "певица", "политик",
+    "футболист", "хоккеист", "шахматист", "писатель", "поэт", "учёный",
+    "композитор", "режиссёр", "режиссер", "художник", "президент",
+    "премьер", "гимнастка", "фигуристка", "теннисист", "боксёр", "боксер",
+    "государственный деятель", "маршал", "полководец", "царь", "император",
+    "чемпион мира", "олимпийский чемпион", "нобелевский лауреат",
+]
+# Годы жизни/рождения в скобках — почти всегда биография:
+#   "(1982)", "(1964—2025)", "(род. 1985)"
+_PERSON_YEARS_RE = re.compile(
+    r"\(\s*(?:18|19|20)\d\d(?:\s*[—–-]\s*(?:18|19|20)\d\d)?\s*\)"
+    r"|\(\s*род\.?\s", re.IGNORECASE)
+
+
+def _is_person_fact(title, extract=""):
+    """True, если статья о конкретном человеке. Эвристики:
+
+    1. Запятая в заголовке — инвертированный формат «Фамилия, Имя Отчество».
+    2. Годы жизни/рождения в скобках в extract.
+    3. Профессиональные маркеры в extract.
+    Ложные срабатывания возможны (редко), но цена ошибки низкая:
+    пропустить факт — просто взять другой заголовок.
+    """
+    t = (title or "")
+    if "," in t:
+        return True
+    text = (extract or "")
+    if _PERSON_YEARS_RE.search(text):
+        return True
+    low = text.lower()
+    return any(m in low for m in _PERSON_MARKERS)
+
+
 def wiki_seed():
     def _get(url, timeout=20):
         return requests.get(url, headers=WIKI_HEADERS, timeout=timeout)
@@ -163,24 +203,32 @@ def wiki_seed():
         if feed.status_code == 200:
             data = feed.json()
             tfa = (data.get("tfa") or {}).get("title")
-            if tfa:
+            if tfa and not _is_person_fact(tfa):
                 titles.append(tfa)
             for a in (data.get("mostread") or {}).get("articles") or []:
                 tt = a.get("title") or ""
-                if tt and tt != "Главная страница" and not tt.startswith("Служебная"):
+                if (tt and tt != "Главная страница"
+                        and not tt.startswith("Служебная")
+                        and not _is_person_fact(tt)):
                     titles.append(tt)
     except Exception as e:
         print(f"Википедия: лента дня недоступна ({str(e)[:80]})")
     random.shuffle(titles)
-    for title in titles[:4]:
+    for title in titles[:8]:
         try:
+            # Двойная проверка: заголовок без запятой может всё равно быть
+            # о человеке — смотрим extract перед возвратом факта.
             s = _get(f"{WIKI_API}/page/summary/{quote(title)}")
             if s.status_code != 200:
                 continue
             j = s.json()
             extract = (j.get("extract") or "").strip()
-            if len(extract) >= 120:
-                return {"title": j.get("title") or title, "extract": extract[:400]}
+            if len(extract) < 120:
+                continue
+            if _is_person_fact(j.get("title") or title, extract):
+                print(f"Википедия: факт про персону пропущен («{title}»)")
+                continue
+            return {"title": j.get("title") or title, "extract": extract[:400]}
         except Exception:
             continue
     print("Википедия: подходящий факт не подобрался — тема без заземления")
