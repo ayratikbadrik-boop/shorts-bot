@@ -74,6 +74,11 @@ omegaconf==2.3.0
 num2words==0.5.13
 torch==2.2.2+cpu
 
+# --- Kaggle: каскад оживления (gs_kaggle.py) ---
+# CLI kaggle при старте импортирует six; без него падает
+# ModuleNotFoundError: No module named 'six' и весь каскад пропускается.
+six>=1.16.0
+
 # --- Ken Burns через still-motion (субпиксельный zoompan) ---
 # Заменяет «сырой» ffmpeg zoompan в gs_clips.py. still-motion делает
 # временный апскейл (×4 по умолчанию, temp_scale_factor) перед zoompan
