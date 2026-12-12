@@ -1,5 +1,17 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
+#
+# Правки этого прохода:
+# 1. load_segments: null-safe для pause / tease_after / tease_dur —
+#    раньше "pause": null в timing-json молча ронял сборку субтитров
+#    (float(None) → TypeError → try/except → return None).
+# 2. build_caption_clips: кешируется один uint8 RGBA-массив вместо пары
+#    (RGB-view + float64-маска). Пиковая память на кадр: 4 байта/пиксель
+#    вместо ~12. На 30 кадрах × ~10 чанках × 6 сценах экономия ~600 МБ.
+# 3. _badge_image: stroke_width включается только при наличии 4-го
+#    элемента в stroke — защита от 3-tuple RGB.
+# 4. caption_frame: ширина строки считается без двойного getlength(" ").
+# 5. Комментарий о том, почему lru_cache пересоздаётся на каждый чанк.
 
 import json, os, re
 from functools import lru_cache
@@ -158,9 +170,8 @@ def _is_keyword(w):
 def caption_frame(words, active_idx, font):
     """Рендер плашки субтитров.
 
-    Обводка 4 px (было 3) + двойная тень вместо одной — субтитры
-    уверенно читаются на светлом фоне (небо, снег), где раньше
-    белый текст «плавал».
+    Обводка 4 px + двойная тень вместо одной — субтитры уверенно читаются
+    на светлом фоне (небо, снег), где раньше белый текст «плавал».
     """
     if not words:
         return Image.new("RGBA", (10, 10), (0, 0, 0, 0))
@@ -169,7 +180,9 @@ def caption_frame(words, active_idx, font):
         return Image.new("RGBA", (10, 10), (0, 0, 0, 0))
     lh = int(CAPTION_SIZE * 1.3)
     pad_x, pad_y = 30, 16
-    widths = [int(sum(font.getlength(w.upper() + " ") for w in ln) - font.getlength(" "))
+    space_w = font.getlength(" ")
+    widths = [int(sum(font.getlength(w.upper()) for w in ln)
+                  + space_w * max(0, len(ln) - 1))
               for ln in lines]
     bw = max(widths) + pad_x * 2
     bh = lh * len(lines) + pad_y * 2
@@ -186,12 +199,13 @@ def caption_frame(words, active_idx, font):
                 col = CAPTION_KEY
             else:
                 col = CAPTION_IDLE
+            wu = w.upper()
             # Двойная тень + толстая обводка: объём и читаемость на светлом фоне.
-            d.text((x + 3, y + 5), w.upper(), font=font, fill=(0, 0, 0, 100))
-            d.text((x + 1, y + 2), w.upper(), font=font, fill=(0, 0, 0, 160))
-            d.text((x, y), w.upper(), font=font, fill=col,
+            d.text((x + 3, y + 5), wu, font=font, fill=(0, 0, 0, 100))
+            d.text((x + 1, y + 2), wu, font=font, fill=(0, 0, 0, 160))
+            d.text((x, y), wu, font=font, fill=col,
                    stroke_width=4, stroke_fill=(0, 0, 0, 240))
-            x += font.getlength(w.upper() + " ")
+            x += font.getlength(wu) + space_w
             idx += 1
         y += lh
     return img
@@ -199,8 +213,11 @@ def caption_frame(words, active_idx, font):
 
 def _badge_image(text, tmp, tag, size, fg, bg, stroke=(0, 0, 0, 0),
                  max_w=None, pad_x=28, pad_y=15):
-    """Универсальная плашка: хук, CTA, тизер. size — размер шрифта,
-    фактические размеры вычисляются из текста и паддингов."""
+    """Универсальная плашка: хук, CTA, тизер.
+
+    stroke_width включается только если в stroke есть 4-й элемент
+    и он ненулевой — иначе 3-tuple RGB вызовет IndexError.
+    """
     if max_w is None:
         max_w = CAPTION_MAX_W
     font = load_font(size)
@@ -212,13 +229,15 @@ def _badge_image(text, tmp, tag, size, fg, bg, stroke=(0, 0, 0, 0),
     img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=min(28, bh // 2), fill=bg)
+    has_stroke = len(stroke) > 3 and bool(stroke[3])
     y = pad_y
     for ln, width in zip(lines, widths):
         ln_text = " ".join(ln)
         x = (bw - width) / 2
         d.text((x + 2, y + 3), ln_text, font=font, fill=(0, 0, 0, 90))
         d.text((x, y), ln_text, font=font, fill=fg,
-               stroke_width=2 if stroke[3] else 0, stroke_fill=stroke)
+               stroke_width=2 if has_stroke else 0,
+               stroke_fill=stroke if has_stroke else None)
         y += lh
     path = os.path.join(tmp, f"{tag}.png")
     img.save(path)
@@ -291,14 +310,18 @@ def load_segments(timing_path, dur):
     ratio = dur / total: если озвучку обрезали по MAX_SCENE_DUR, все
     сегменты пропорционально сжимаются под новую длину. Поэтому
     предупреждение «субтитры поплывут при обрезке» в gs_clips — ложное.
+
+    None-safe для pause / tease_after / tease_dur: JSON может содержать
+    "pause": null — раньше float(None) падал, try/except возвращал None,
+    и субтитры молча переставали строиться вообще.
     """
     try:
         with open(timing_path, encoding="utf-8") as f:
             data = json.load(f)
         raw, lines = data.get("raw") or [], data.get("lines") or []
-        pause = float(data.get("pause", 0.0))
-        tease_after = int(data.get("tease_after", 0) or 0)
-        tease_dur = float(data.get("tease_dur", 0.0) or 0.0)
+        pause = float(data.get("pause") or 0.0)
+        tease_after = int(data.get("tease_after") or 0)
+        tease_dur = float(data.get("tease_dur") or 0.0)
         if not raw or not lines or len(raw) != len(lines):
             return None
         total = sum(raw) + pause * (len(raw) - 1) + tease_dur
@@ -359,8 +382,15 @@ def build_caption_clips(segs, tmp, tag, dur):
             words_t = tuple(words)
             edges_t = tuple(edges)
 
+            # lru_cache пересоздаётся на каждый чанк (функция объявлена
+            # в цикле) — кеш локален для чанка. Это ожидаемо: между
+            # чанками разделяется только _cached_frame (PIL-картинка
+            # без pop-скейла), а дорогая часть — caption_frame — уже
+            # кешируется там. make_rgba кеширует композит (RGBA-массив)
+            # для rgb_frame и mask_frame одного tt_r.
             @lru_cache(maxsize=32)
-            def make_canvas_pair(tt_r, words_t=words_t, edges_t=edges_t, base_size=base_size):
+            def make_rgba(tt_r, words_t=words_t, edges_t=edges_t,
+                          base_size=base_size):
                 idx = 0
                 for wi in range(len(words_t)):
                     if tt_r + 1e-6 >= edges_t[wi]:
@@ -377,19 +407,19 @@ def build_caption_clips(segs, tmp, tag, dur):
                 canvas = Image.new("RGBA", base_size, (0, 0, 0, 0))
                 # paste с alpha-каналом как маской, а не alpha_composite:
                 # при pop-скейле img может вылезти за base_size, а
-                # alpha_composite требует dest >= 0 и img.width + dest[0]
-                # <= canvas.width — падает ValueError. paste корректно
-                # обрезает по краям холста.
+                # alpha_composite требует dest >= 0 — падает ValueError.
+                # paste корректно обрезает по краям холста.
                 canvas.paste(img, ((base_size[0] - img.width) // 2,
                                    (base_size[1] - img.height) // 2), img.split()[3])
-                arr = np.array(canvas)
-                return arr[:, :, :3], arr[:, :, 3] / 255.0
+                return np.array(canvas)
 
-            def rgb_frame(tt, mk=make_canvas_pair):
-                return mk(round(tt * RENDER_FPS) / RENDER_FPS)[0]
+            def rgb_frame(tt, mk=make_rgba):
+                # view (без копии): moviepy 1.x не модифицирует кадр in-place.
+                return mk(round(tt * RENDER_FPS) / RENDER_FPS)[:, :, :3]
 
-            def mask_frame(tt, mk=make_canvas_pair):
-                return mk(round(tt * RENDER_FPS) / RENDER_FPS)[1]
+            def mask_frame(tt, mk=make_rgba):
+                return (mk(round(tt * RENDER_FPS) / RENDER_FPS)[:, :, 3]
+                        .astype(np.float32) / 255.0)
 
             clip = (VideoClip(rgb_frame, ismask=False).set_duration(end - start)
                     .set_mask(VideoClip(mask_frame, ismask=True).set_duration(end - start))
