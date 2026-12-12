@@ -169,6 +169,12 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     Раньше эти producer'ы собирались в fc, но в filter_complex не попадали —
     ffmpeg падал с 'Invalid stream specifier: voice', потому что amix
     ссылался на поток, которого в том же графе нет.
+
+    adelay записывается как 'adelay=ms|ms', а не 'adelay=ms:all=1':
+    опция 'all' появилась только в ffmpeg 4.3, а в CI стоит старая сборка
+    (Option 'all' not found). Два одинаковых числа через '|' работают
+    и в старых, и в новых ffmpeg и дают ту же задержку для обоих каналов
+    стерео (поток уже приведён к channel_layouts=stereo выше).
     """
     args = ["-y", "-loglevel", "error"]
     voice_inputs = []
@@ -193,7 +199,7 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
         fc.append(
             f"[{in_idx}:a]aresample=44100,aformat=channel_layouts=stereo,"
             f"atrim=0:{max(dur, 0.05):.3f},asetpts=PTS-STARTPTS,"
-            f"adelay={delay}:all=1[{label}]"
+            f"adelay={delay}|{delay}[{label}]"
         )
         voice_labels.append(f"[{label}]")
 
@@ -245,7 +251,8 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
             x = f"volume={max(0.0, float(vol)):.3f}"
             ms = int(round(st * 1000))
             if ms > 0:
-                x += f",adelay={ms}:all=1"
+                # 'ms|ms' вместо 'ms:all=1' — см. docstring функции.
+                x += f",adelay={ms}|{ms}"
             fc.append(f"[{tag}{k}]{x}[{tag}f{k}]")
             labels.append(f"[{tag}f{k}]")
         idx += 1
