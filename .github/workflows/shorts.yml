@@ -46,6 +46,19 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Check critical deps
+        run: |
+          python - <<'PY'
+          import importlib
+          missing = [m for m in ("kaggle", "moviepy", "still_motion") if not importlib.util.find_spec(m)]
+          if missing:
+              print("НЕ УСТАНОВЛЕНО:", ", ".join(missing))
+              print("Проверь requirements.txt в репозитории — job падает намеренно,")
+              print("чтобы не тратить прогон на статичный ролик.")
+              raise SystemExit(1)
+          print("Критичные зависимости на месте")
+          PY
+
       - name: Cache Silero model
         uses: actions/cache@v4
         with:
@@ -125,7 +138,7 @@ jobs:
           MAX_TOTAL_SEC: '50'
           KEEP_VIDEO: '1'
           KEEP_TMP: '0'
-        run: python generate_short.py
+        run: python -u generate_short.py
 
       - name: Rotate VK refresh token
         if: always()
