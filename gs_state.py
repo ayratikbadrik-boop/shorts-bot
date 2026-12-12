@@ -8,20 +8,38 @@ STATE_PATH = Path(os.getenv("STATE_PATH", "state.json"))
 TOPIC_COOLDOWN_DAYS = int(os.getenv("TOPIC_COOLDOWN_DAYS", "7"))
 
 
+def _empty() -> dict:
+    return {"published": [], "topics_used": {}, "failed": []}
+
+
 def _load() -> dict:
     if not STATE_PATH.exists():
-        return {"published": [], "topics_used": {}, "failed": []}
+        return _empty()
     try:
         return json.loads(STATE_PATH.read_text(encoding="utf-8"))
     except Exception:
-        return {"published": [], "topics_used": {}, "failed": []}
+        return _empty()
 
 
 def _save(state: dict) -> None:
-    STATE_PATH.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    """Атомарная запись: tmp + rename. Иначе убийство процесса посреди
+    write_text оставляет обрезанный state.json, _load тихо возвращает
+    пустое состояние, и следующий прогон повторно публикует тот же ролик.
+    """
+    tmp = STATE_PATH.with_name(STATE_PATH.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_PATH)
+    except OSError as e:
+        print(f"state: не удалось сохранить ({type(e).__name__}: {str(e)[:80]})")
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def is_published(run_id: str) -> bool:
@@ -30,7 +48,12 @@ def is_published(run_id: str) -> bool:
 
 def mark_published(run_id: str, topic: str, url: str = "") -> None:
     state = _load()
-    state.setdefault("published", []).append(run_id)
+    published = state.setdefault("published", [])
+    # Идемпотентность: если уже помечен (например, повторный вызов после
+    # частичного сбоя) — не добавляем дубль.
+    if run_id in published:
+        return
+    published.append(run_id)
     state.setdefault("topics_used", {})[topic] = datetime.utcnow().isoformat()
     _save(state)
 
