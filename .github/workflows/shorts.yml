@@ -119,6 +119,7 @@ jobs:
           ANSWER_TEASE: ${{ vars.ANSWER_TEASE || 'on' }}
           HOLIDAY_WINDOW: ${{ vars.HOLIDAY_WINDOW || '21' }}
           PIPELINE_BUDGET_SEC: ${{ vars.PIPELINE_BUDGET_SEC || '1800' }}
+          MAX_TOTAL_SEC: '50'
           KEEP_VIDEO: '1'
           KEEP_TMP: '0'
         run: python generate_short.py
