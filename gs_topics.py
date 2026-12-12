@@ -62,6 +62,17 @@ def _msk_now():
 
 
 def holiday_seed():
+    """Ближайший праздник в окне HOLIDAY_WINDOW дней.
+
+    FIX: праздник, который СЕГОДНЯ (days_left == 0), пропускается.
+    gs_script.make_topic строит из результата строку вида
+    «СКОРО ПРАЗДНИК ЗАВТРА: {name} ({date})», и в день праздника это
+    прямая неправда — ролик публикуется в день самого праздника.
+    Модель, увидев «завтра», может сгенерировать «подождите до завтра»,
+    что зритель прочитает в день праздника. Лучше не подсказывать вовсе:
+    тема сгенерируется как обычная познавательная, а сам факт того,
+    что сегодня праздник, зритель знает и без подсказки.
+    """
     if HOLIDAY_WINDOW <= 0:
         return None
     today = _msk_now().date()
@@ -77,6 +88,10 @@ def holiday_seed():
             except ValueError:
                 continue
         days = (dt - today).days
+        if days <= 0:
+            # dt < today уже пересчитан на следующий год, значит days == 0
+            # возможен только когда праздник СЕГОДНЯ. Пропускаем — см. docstring.
+            continue
         if days > HOLIDAY_WINDOW:
             continue
         if best is None or days < best["days_left"]:
@@ -230,8 +245,6 @@ def wiki_seed():
     random.shuffle(titles)
     for title in titles[:8]:
         try:
-            # Двойная проверка: заголовок без запятой может всё равно быть
-            # о человеке — смотрим extract перед возвратом факта.
             s = _get(f"{WIKI_API}/page/summary/{quote(title)}")
             if s.status_code != 200:
                 continue
@@ -250,9 +263,15 @@ def wiki_seed():
 
 
 def _compact_used_topics_if_needed():
-    """Усекает журнал до USED_MEMORY*2 записей. Побочный эффект вынесен
-    из read_used_topics в отдельную функцию, чтобы чтение не модифицировало
-    файл (например, когда его читает дашборд/тесты)."""
+    """Усекает журнал до USED_MEMORY*2 записей.
+
+    Побочный эффект вынесен из read_used_topics в отдельную функцию, чтобы
+    чтение не модифицировало файл (например, когда его читает дашборд/тесты).
+    Внутри save_used_topic уже сделана truncation, поэтому вызов отсюда —
+    страховка на случай, если в файл писал кто-то ещё (руками/скриптом).
+    Используем отдельный суффикс `.compact.tmp`, чтобы не пересечься с `.tmp`
+    из save_used_topic, если когда-нибудь будет параллельный вызов.
+    """
     try:
         with open(USED_TOPICS_FILE, encoding="utf-8") as f:
             lines = [t.strip() for t in f.read().splitlines() if t.strip()]
@@ -261,7 +280,7 @@ def _compact_used_topics_if_needed():
     if len(lines) <= USED_MEMORY * 2:
         return
     lines = lines[-USED_MEMORY * 2:]
-    tmp_path = USED_TOPICS_FILE + ".tmp"
+    tmp_path = USED_TOPICS_FILE + ".compact.tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
@@ -295,6 +314,11 @@ def save_used_topic(topic):
     уже была одна такая пара, а модель иногда возвращает тему, которую
     фильтр не поймал из-за пунктуации. Повторно тему не дописываем —
     она уже отмечена как использованная.
+
+    Truncation до USED_MEMORY*2 делается здесь же, ДО записи, — это
+    единственное место, где журнал реально растёт. Отдельный вызов
+    _compact_used_topics_if_needed() в конце убран: он был no-op (файл
+    уже усечён строкой выше) и только перечитывал его.
     """
     topic = (topic or "").strip()
     if not topic or looks_like_refusal(topic):
@@ -328,4 +352,3 @@ def save_used_topic(topic):
                 os.remove(tmp_path)
         except OSError:
             pass
-    _compact_used_topics_if_needed()
