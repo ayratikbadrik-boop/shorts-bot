@@ -20,6 +20,10 @@ from gs_sound import make_music, make_pop, make_whoosh
 # Переменная RENDER_PRESET в окружении по-прежнему перекрывает этот дефолт.
 RENDER_PRESET = (os.getenv("RENDER_PRESET") or "veryfast").strip().lower()
 
+# Жёсткий потолок итоговой длительности, сек. 0 = не обрезать.
+# Включается переменной MAX_TOTAL_SEC=50 в окружении/workflow.
+MAX_TOTAL_SEC = max(0.0, float(os.getenv("MAX_TOTAL_SEC") or "0"))
+
 
 def _ffmpeg_exe():
     try:
@@ -208,7 +212,7 @@ def _make_tail(tmp):
 
 
 def _make_bar(tmp):
-    """Жёлтая полоска-прогресс: статичный PNG, ширину «растит» overlay-выражение."""
+    """Жёлтая полоска-прогресс: статичный PNG, сдвигается overlay-выражением."""
     p = os.path.join(tmp, "bar.png")
     Image.new("RGB", (VIEW_W, PROGRESS_HEIGHT), (255, 210, 0)).save(p)
     return p
@@ -334,6 +338,7 @@ def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
              "-color_trc", "bt709",
              "-colorspace", "bt709",
              "-movflags", "+faststart",
+             "-t", f"{total:.3f}",
              "-c:a", "aac", "-b:a", "256k", "-ar", "44100", "-ac", "2",
              out_path]
     _run_ffmpeg(args, what="финальная сборка")
@@ -381,6 +386,11 @@ def assemble_and_render(clips, tmp, out_path):
             except Exception as e:
                 print(f"Хвост петли не добавился ({str(e)[:80]})")
     total = base_total + LOOP_TAIL - fade if tail_file else base_total
+
+    if MAX_TOTAL_SEC > 0 and total > MAX_TOTAL_SEC:
+        print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
+              f"жёстко обрезаю хвост (хвост петли уходит первым)")
+        total = MAX_TOTAL_SEC
 
     # Звук: музыка + ducking по envelope голоса.
     music_path = os.path.join(tmp, "music.wav")
