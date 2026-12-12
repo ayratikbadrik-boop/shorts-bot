@@ -19,11 +19,19 @@ concurrency:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    # FIX: было 75 — при KAGGLE_MAX_WAIT_MIN=35 + ~12 мин setup + ~30 мин
+    # пайплайна + сохранение артефактов job мог упасть по таймауту уже
+    # ПОСЛЕ публикации (видео ушло, job красный, артефакты не сохранены).
+    timeout-minutes: 95
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # FIX: было по умолчанию (fetch-depth: 1) — git pull --rebase
+          # на shallow-клоне падал с "shallow update not allowed",
+          # ошибка глушилась || true, used_topics.txt не пушился.
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -117,7 +125,9 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
-          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '45' }}
+          # FIX: было 45 — с timeout-minutes=95 запас есть, но 35 безопаснее:
+          # оставляет время на рендер RU+EN и публикацию.
+          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '35' }}
           KAGGLE_I2V_STEPS: '24'                                            # шаги диффузии LTX: 24 вместо 40 — минус ~4 мин на прогон
           KAGGLE_RIFE: ${{ vars.KAGGLE_RIFE || '1' }}                       # интерполяция 30→60 fps в Kaggle-ядре (0 — выключить)
           KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}             # guidance_scale LTX
@@ -135,7 +145,10 @@ jobs:
           ANSWER_TEASE: ${{ vars.ANSWER_TEASE || 'on' }}
           HOLIDAY_WINDOW: ${{ vars.HOLIDAY_WINDOW || '21' }}
           PIPELINE_BUDGET_SEC: ${{ vars.PIPELINE_BUDGET_SEC || '1800' }}
-          MAX_TOTAL_SEC: '50'
+          # FIX: теперь читается в gs_config.py и обрезает финальный рендер
+          # до ≤58 с (лимит Shorts). gs_render.py должен импортировать
+          # MAX_TOTAL_SEC из gs_config и делать ffmpeg -t MAX_TOTAL_SEC.
+          MAX_TOTAL_SEC: ${{ vars.MAX_TOTAL_SEC || '50' }}
           KEEP_VIDEO: '1'
           KEEP_TMP: '0'
         run: python -u generate_short.py
@@ -202,8 +215,12 @@ jobs:
           git pull --rebase --autostash origin main || true
           git push origin HEAD:main || echo "push не удался — не блокируем job"
 
+      # FIX: раньше — if: always(), то есть 2 видео × 5 прогонов в день
+      # × 7 дней удержания ≈ 2-3.5 ГБ артефактов. Лимит Free — 500 МБ,
+      # Team — 2 ГБ: упёрлись бы за первые сутки. Теперь — только при
+      # падении или при ручном запуске (для ревью).
       - name: Save videos for review
-        if: always()
+        if: failure() || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: debug-short-${{ github.run_id }}
