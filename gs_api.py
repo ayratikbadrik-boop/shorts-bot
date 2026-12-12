@@ -9,19 +9,12 @@ from PIL import Image
 
 from gs_config import ART_URL, FOLDER, GPT_URL, HEADERS, PROMPT_LIMIT
 
-# 3 попытки × timeout 120 с + 2 паузы по ≤30 с = 420 с — ровно дедлайн.
-# При превышении — ошибка с понятной причиной, а не «job killed».
 HARD_DEADLINE_SEC = 420
 MIN_PROMPT_LIMIT = 200
 MIN_API_KEY_LEN = 8
 
-# QUALITY_BOOST применяется внутри _compose_prompt (см. flux → _compose_prompt).
-# Импортировать его в gs_script.py не нужно: сценарий только формирует
-# scene-описание, а стилевой хвост добавляет image-API здесь.
 QUALITY_BOOST = "яркий мультяшный стиль, без текста"
 
-# Нейтральный fallback для третьей стратегии в _flux_safe.
-# Если домен проекта не про классы — переопределите параметром fallback_prompt.
 _DEFAULT_FALLBACK_PROMPT = (
     "яркая мультяшная сцена в классе: мягкий свет, тёплые цвета, "
     "добрые персонажи, простые формы"
@@ -33,7 +26,6 @@ def _check_credentials() -> None:
         raise RuntimeError(
             "YANDEX_FOLDER_ID не задан — запросы к Yandex Cloud API не имеют смысла"
         )
-    # requests шлёт заголовки регистронезависимо, но dict — нет.
     auth = HEADERS.get("Authorization") or HEADERS.get("authorization") or ""
     if not auth.startswith("Api-Key "):
         raise RuntimeError(
@@ -49,7 +41,6 @@ def _check_credentials() -> None:
 def _retry_after_seconds(
     r: Optional[requests.Response], default: float = 3, cap: int = 30
 ) -> float:
-    """P1-4: уважаем Retry-After, если он есть в ответе API."""
     if r is not None:
         ra = r.headers.get("Retry-After")
         if ra and ra.isdigit():
@@ -66,18 +57,6 @@ def _post_with_retry(
     max_attempts: int = 3,
     timeout_per_attempt: int = 120,
 ) -> Any:
-    """POST с повторами, уважением Retry-After и жёстким общим дедлайном.
-
-    ``parser`` вызывается только на HTTP 200; должен вернуть результат или
-    бросить ``ValueError`` с причиной — тогда попытка считается неудачной
-    и повторяется. 4xx (кроме 429) не ретраятся: это ошибка запроса,
-    а не временная проблема.
-
-    Жёсткость дедлайна обеспечивается тем, что в ``requests.post`` уходит
-    ``timeout=min(timeout_per_attempt, remaining)``, а пауза между попытками
-    ограничена тем же ``remaining``. Раньше проверка была только на входе
-    в попытку, и последняя могла вылезти за 420 с.
-    """
     _check_credentials()
     last_err = "нет ответа"
     t_all = time.time()
@@ -122,8 +101,6 @@ def _post_with_retry(
             f"{time.time() - t_att:.2f} c — {last_err}"
         )
         if attempt < max_attempts:
-            # Пауза не должна выводить за общий дедлайн: иначе последняя
-            # попытка стартует уже после HARD_DEADLINE_SEC.
             remaining = HARD_DEADLINE_SEC - (time.time() - t_all)
             if remaining <= 0:
                 break
@@ -137,15 +114,24 @@ def _post_with_retry(
     )
 
 
-def _parse_gpt_response(r: requests.Response) -> str:
+def _parse_gpt_response(
+    r: requests.Response, strict_truncation: bool = False
+) -> str:
+    """FIX: `finish_reason=length` теперь может валить попытку.
+
+    Старое поведение (strict_truncation=False) — warning и возврат
+    усечённого текста. Это правильно для free-text (заголовки, описания),
+    но если вызывающий парсит JSON — усечённый JSON даст непонятную
+    ошибку глубоко в caller'е. `strict_truncation=True` превращает
+    усечение в ValueError → _post_with_retry сделает retry (может помочь,
+    если причина — случайный «дополнительный» токен).
+    """
     try:
         j = r.json()
         content = j["choices"][0]["message"]["content"]
         finish = j["choices"][0].get("finish_reason")
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise ValueError("HTTP 200, но невалидный ответ API")
-    # content=None раньше проваливался между ветками и оставлял last_err
-    # от предыдущей попытки — итоговая ошибка врала о причине.
     if content is None:
         raise ValueError("пришёл пустой ответ (content=null)")
     if not isinstance(content, str):
@@ -153,13 +139,26 @@ def _parse_gpt_response(r: requests.Response) -> str:
     if not content.strip():
         raise ValueError("пришёл пустой ответ")
     if finish == "length":
-        print("  ВНИМАНИЕ: ответ обрезан по лимиту токенов")
+        msg = f"ответ обрезан по лимиту токенов (finish_reason=length, {len(content)} симв.)"
+        if strict_truncation:
+            raise ValueError(msg)
+        print(f"  ВНИМАНИЕ: {msg}")
     return content
 
 
 def gpt(
-    system: str, prompt: str, max_tokens: int = 1400, temperature: float = 0.7
+    system: str,
+    prompt: str,
+    max_tokens: int = 1400,
+    temperature: float = 0.7,
+    *,
+    strict_truncation: bool = False,
 ) -> str:
+    """Вызов YandexGPT.
+
+    ``strict_truncation=True`` — усечённый ответ считается ошибкой и
+    ретраится. Включайте, если результат парсится как JSON.
+    """
     payload = {
         "model": f"gpt://{FOLDER}/yandexgpt-5.1",
         "temperature": temperature,
@@ -169,19 +168,14 @@ def gpt(
             {"role": "user", "content": prompt},
         ],
     }
-    return _post_with_retry(
-        GPT_URL, payload, label="YandexGPT", parser=_parse_gpt_response
-    )
+
+    def _parser(r: requests.Response) -> str:
+        return _parse_gpt_response(r, strict_truncation=strict_truncation)
+
+    return _post_with_retry(GPT_URL, payload, label="YandexGPT", parser=_parser)
 
 
 def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
-    """Собирает промт под PROMPT_LIMIT с приоритетом scene > master > style > quality.
-
-    QUALITY_BOOST добавляется здесь, а не в gs_script: сценарий не должен
-    знать про стилевой хвост image-API. Если сцена длинная и master/style
-    не влезли — печатает предупреждение, чтобы при отладке «почему картинка
-    не в стиле» не лезть в код.
-    """
     scene = (scene_prompt or "").strip().rstrip(", ")
     master = (master or "").strip().rstrip(", ")
     style = (style or "").strip().rstrip(", ")
@@ -262,18 +256,6 @@ def _flux_safe(
     label: str = "",
     fallback_prompt: Optional[str] = None,
 ) -> Optional[bytes]:
-    """Три стратегии на один кадр.
-
-    Первые две попытки сохраняют master и style. Третья — полностью
-    автономная: без master и без style. Иначе фильтр, споткнувшийся
-    о master (космос и т.п.), валит и «безопасный» fallback, потому что
-    master всё равно дописывается к промту через _compose_prompt.
-    Ошибка печатается до 300 символов: тело JSON содержит "type" с
-    кодом причины — обрезка на 120 символах его прятала.
-
-    ``fallback_prompt`` можно переопределить, если домен проекта не про
-    классы (по умолчанию — нейтральная «классная» сцена).
-    """
     scene = (prompt or "").strip()
     fb = fallback_prompt or _DEFAULT_FALLBACK_PROMPT
     attempts = [
