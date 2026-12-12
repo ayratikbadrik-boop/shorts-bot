@@ -68,9 +68,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/torch
-          # Иммутабельный ключ: кэш не пересоздаётся, пока не поднимешь SILERO_CACHE_VER.
-          # Если Silero обновит веса модели — бампни vars.SILERO_CACHE_VER (например, на 'v2').
-          key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}-${{ vars.SILERO_CACHE_VER || 'v1' }}
+          key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}
 
       - name: Pre-fetch Silero models
         continue-on-error: true
@@ -116,13 +114,11 @@ jobs:
           VK_USER_REFRESH: ${{ secrets.VK_USER_REFRESH }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          # Голоса: если vars.* не задана — используем дефолты, совпадающие
-          # с Pre-fetch выше. Если у тебя другие голоса — задай vars.* явно.
-          SILERO_SPEAKER: ${{ vars.TTS_VOICE || 'v4_ru' }}
-          SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 || 'v4_ru' }}
-          SILERO_SPEAKER_EN: ${{ vars.TTS_VOICE_EN || 'v3_en' }}
-          SILERO_SPEAKER2_EN: ${{ vars.TTS_VOICE2_EN || 'v3_en' }}
-          SILERO_REPO: ${{ vars.SILERO_REPO || 'snakers4/silero-models' }}
+          SILERO_SPEAKER: ${{ vars.TTS_VOICE }}
+          SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 }}
+          SILERO_SPEAKER_EN: ${{ vars.TTS_VOICE_EN }}
+          SILERO_SPEAKER2_EN: ${{ vars.TTS_VOICE2_EN }}
+          SILERO_REPO: ${{ vars.SILERO_REPO }}
           SLOWDOWN: ${{ vars.SLOWDOWN || '0.97' }}
           DIALOGUE_PAUSE: ${{ vars.DIALOGUE_PAUSE || '0.35' }}
           LINK_DONATE: ${{ vars.LINK_DONATE }}
@@ -140,7 +136,7 @@ jobs:
           KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}
           # OPT: если залить веса LTX как Kaggle Dataset (один раз),
           # ядро будет грузить их из /kaggle/input — минус 5–10 мин на запуск.
-          # Пустой vars.* = "" — gs_kaggle.py должен трактовать это как «не задано».
+          # Оставьте пустым, чтобы не активировать.
           KAGGLE_MODEL_DATASET: ${{ vars.KAGGLE_MODEL_DATASET }}
           KAGGLE_MODEL_DIR: ${{ vars.KAGGLE_MODEL_DIR }}
           # OPT: кэш TTS-синтеза между прогонами (переживает перезапуск CI).
