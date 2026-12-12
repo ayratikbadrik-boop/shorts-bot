@@ -1,11 +1,22 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
+#
+# Оживление: батч-режим Kaggle — все кадры одним запуском ядра.
+# Сначала готовятся кадры всех сцен (_prepare_image, с кешем и санитизацией),
+# затем один вызов animate_scenes_batch (~28-30 мин на 6 сцен) возвращает
+# scene{i}_anim.mp4 (60 fps при KAGGLE_RIFE=1). Клипы строятся как раньше
+# (make_clip с reuse_image — кадры не генерируются второй раз), а визуал
+# оживлённых сцен подменяется через build_anim_clip. Неудача какой-то сцены
+# в батче не роняет ролик — она остаётся статичной.
+# Время работы Kaggle вычитается из бюджета пайплайна (t_pipeline += ...),
+# чтобы ожидание ядра не съедало бюджет генерации сцен.
 
 import logging, os, shutil, sys, tempfile, time
-from gs_clips import animate_first_scene, build_anim_clip, make_clip
+from gs_clips import _prepare_image, build_anim_clip, make_clip
 from gs_config import (CHANNELS, CHANNELS_EN, COMMUNITY_TOKEN, DONATE, EN_YOUTUBE,
                        FOLDER, KEEP_TMP, KEEP_VIDEO, PARTNERS, TG, TG_CHAT, THUMB_ON,
                        USER_TOKEN, YA_API_KEY)
+from gs_kaggle import KaggleSkipped, animate_scenes_batch
 from gs_publish import PublishSkipped, VkAmbiguous, publish_vk, publish_vk_clip, send_tg, upload_youtube
 from gs_render import assemble_and_render
 from gs_script import (_is_cta, make_hashtags, make_scenes, make_scenes_en, make_title,
@@ -38,6 +49,33 @@ def _cleanup_output_videos(keep):
                 os.remove(p)
         except Exception as e:
             print(f"Не удалось удалить {p}: {str(e)[:60]}")
+
+
+def _animate_batch(items, tmp, t_pipeline):
+    """Батч-оживление всех кадров одним ядром. Возвращает (anim_paths, t_pipeline).
+
+    Время Kaggle добавляется к t_pipeline: бюджет пайплайна меряет работу
+    генерации, а не ожидание ядра. Любая ошибка (KaggleSkipped, пустые
+    секреты, падение ядра) даёт anim_paths=None — все сцены останутся
+    статичными, пайплайн продолжится.
+    """
+    if not items:
+        return None, t_pipeline
+    print(f"Оживление: Kaggle-батч на {len(items)} кадров — один запуск ядра")
+    t_k = time.time()
+    try:
+        anim_paths = animate_scenes_batch(items, tmp)
+    except KaggleSkipped as e:
+        print(f"Kaggle: пропущен ({e}) — все сцены останутся статичными")
+        return None, t_pipeline
+    except Exception as e:
+        print(f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]}) — "
+              f"все сцены останутся статичными")
+        return None, t_pipeline
+    elapsed = time.time() - t_k
+    t_pipeline += elapsed
+    print(f"Kaggle-батч занял {elapsed / 60:.1f} мин — бюджет пайплайна компенсирован")
+    return anim_paths or None, t_pipeline
 
 
 def main():
@@ -74,7 +112,7 @@ def main():
     tmp_en = None
     crashed = False
     published_any = False
-    anim_path = None
+    anim_paths = None
     clips = []
     clips_en = []
 
@@ -85,6 +123,8 @@ def main():
     t_pipeline = time.time()
 
     try:
+        # ---------- 1. Кадры всех сцен заранее ----------
+        items_ru = []
         for i, s in enumerate(scenes):
             if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
                 log.warning(
@@ -96,27 +136,58 @@ def main():
             reuse = None
             if i == len(scenes) - 1 and i > 0 and _is_cta(s):
                 reuse = os.path.join(tmp_ru, f"img{i - 1}.png")
-            clips.append(make_clip(s, i, tmp_ru, style, master, reuse_image=reuse,
-                                   is_last=(i == len(scenes) - 1)))
+            img = _prepare_image(s, i, tmp_ru, style, master, reuse)
+            prompt = f"{s.get('prompt') or master}, {master}, {style}"
+            items_ru.append((img, prompt))
+
+        # ---------- 2. Батч-оживление одним ядром ----------
+        anim_paths, t_pipeline = _animate_batch(items_ru, tmp_ru, t_pipeline)
+
+        # ---------- 3. Клипы (кадры уже готовы — только озвучка и оверлеи) ----------
+        # Один проход по сценам в правильном порядке. Для сцен [0, n_items)
+        # кадр уже подготовлен в шаге 1 и лежит по пути tmp_ru/img{i}.png —
+        # _prepare_image (с ранним выходом, см. gs_clips.py) вернёт его как
+        # есть, без повторного усиления контраста. Для сцен [n_items, len)
+        # _prepare_image сгенерирует кадр через кеш/API. Результат складываем
+        # в dict по индексу, чтобы порядок не зависел от прерываний по бюджету.
+        clips_by_idx = {}
+        for i, s in enumerate(scenes):
+            if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
+                log.warning(
+                    "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
+                    PIPELINE_BUDGET_SEC, i, len(scenes) - 1)
+                print(f"Пайплайн: бюджет {PIPELINE_BUDGET_SEC} с исчерпан — "
+                      f"сцены {i + 1}/{len(scenes)} не генерим")
+                break
+            if i == len(scenes) - 1 and i > 0 and _is_cta(s):
+                # CTA всегда показывает кадр предыдущей сцены
+                reuse = os.path.join(tmp_ru, f"img{i - 1}.png")
+            else:
+                reuse = None
+            clip = make_clip(s, i, tmp_ru, style, master, reuse_image=reuse,
+                             is_last=(i == len(scenes) - 1))
+            clips_by_idx[i] = clip
+        clips = [clips_by_idx[i] for i in sorted(clips_by_idx)]
         if not clips:
             log.error("пайплайн: бюджет исчерпан до первой сцены — рендерить нечего")
             print("КРИТИЧНО: бюджет пайплайна исчерпан до первой сцены")
             return 1
-        try:
-            anim_path = animate_first_scene(
-                os.path.join(tmp_ru, "img0.png"),
-                f"{scenes[0].get('prompt') or master}, {master}, {style}", tmp_ru)
-        except Exception as e:
-            print(f"Оживление не удалось ({e}) — статика")
-        if anim_path and clips:
+
+        # ---------- 4. Подмена визуала оживлённых сцен ----------
+        for i, ap in enumerate(anim_paths or []):
+            if not ap or i >= len(clips):
+                continue
+            old = clips[i]
             try:
-                old = clips[0]
-                clips[0] = build_anim_clip(anim_path, scenes[0]["text"], tmp_ru,
-                                           old, hook_text=scenes[0].get("hook"))
+                clips[i] = build_anim_clip(ap, scenes[i]["text"], tmp_ru, old,
+                                           hook_text=scenes[i].get("hook") if i == 0 else None,
+                                           cap_index=i)
                 try: old.close()
                 except Exception: pass
+                print(f"Сцена {i + 1}: анимация подменена")
             except Exception as e:
-                print(f"Анимированную сцену не собрали ({e}) — статика")
+                print(f"Анимация сцены {i + 1} не собралась ({e}) — статика")
+
         assemble_and_render(clips, tmp_ru, "short_ru.mp4")
         print("Русская версия готова: short_ru.mp4")
         thumb_base = None
@@ -148,16 +219,31 @@ def main():
                         print("EN-версия: пропущена (бюджет пайплайна исчерпан)")
                     else:
                         tmp_en = tempfile.mkdtemp()
-                        clips_en = [make_clip(s, i, tmp_en, style, master,
-                                              reuse_image=os.path.join(tmp_ru, f"img{i}.png"),
-                                              lang="en", is_last=(i == len(scenes_en) - 1))
-                                    for i, s in enumerate(scenes_en)]
-                        if anim_path and clips_en:
-                            old_en = clips_en[0]
-                            clips_en[0] = build_anim_clip(anim_path, scenes_en[0]["text"],
-                                                           tmp_en, old_en)
-                            try: old_en.close()
-                            except Exception: pass
+                        # EN использует те же кадры из tmp_ru — оживление тоже
+                        # достаётся бесплатно, без второго запуска ядра.
+                        # CTA, как и в RU, показывает кадр предыдущей сцены.
+                        clips_en = []
+                        for i, s in enumerate(scenes_en):
+                            if i == len(scenes_en) - 1 and i > 0 and _is_cta(s):
+                                reuse_en = os.path.join(tmp_ru, f"img{i - 1}.png")
+                            else:
+                                reuse_en = os.path.join(tmp_ru, f"img{i}.png")
+                            clips_en.append(make_clip(s, i, tmp_en, style, master,
+                                                      reuse_image=reuse_en,
+                                                      lang="en",
+                                                      is_last=(i == len(scenes_en) - 1)))
+                        for i, ap in enumerate(anim_paths or []):
+                            if not ap or i >= len(clips_en):
+                                continue
+                            old_en = clips_en[i]
+                            try:
+                                clips_en[i] = build_anim_clip(ap, scenes_en[i]["text"],
+                                                              tmp_en, old_en,
+                                                              cap_index=i)
+                                try: old_en.close()
+                                except Exception: pass
+                            except Exception as e:
+                                print(f"EN: анимация сцены {i + 1} не собралась ({e}) — статика")
                         assemble_and_render(clips_en, tmp_en, "short_en.mp4")
                         video_yt, lang_yt = "short_en.mp4", "en"
                         title_yt = make_title_en(topic)
