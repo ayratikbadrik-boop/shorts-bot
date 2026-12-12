@@ -33,9 +33,12 @@ def _ffmpeg_exe():
         return "ffmpeg"
 
 
+# _run_ffmpeg всегда добавляет путь к ffmpeg первым аргументом —
+# в передаваемых списках его НЕТ (иначе будет дубликат).
 def _run_ffmpeg(args, timeout=900, what="ffmpeg"):
+    ff = _ffmpeg_exe()
     try:
-        p = subprocess.run(args, capture_output=True, timeout=timeout)
+        p = subprocess.run([ff] + list(args), capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{what}: таймаут {timeout} с")
     if p.returncode != 0:
@@ -220,8 +223,12 @@ def _make_bar(tmp):
 
 def _build_audio_mix(ff, clips, starts, durs, tmp, total, out_wav,
                      music_path, music_vol, pop_path, pops, whoosh_path, whooshes):
-    """Микс: голос сцен + музыка + pop + whoosh одним вызовом ffmpeg."""
-    args = [ff, "-y", "-loglevel", "error"]
+    """Микс: голос сцен + музыка + pop + whoosh одним вызовом ffmpeg.
+
+    Параметр ff оставлен для совместимости сигнатуры, но пути к ffmpeg
+    сюда не встраиваются: _run_ffmpeg добавляет его сама.
+    """
+    args = ["-y", "-loglevel", "error"]
     fc, labels = [], []
     idx = 0
 
@@ -246,7 +253,7 @@ def _build_audio_mix(ff, clips, starts, durs, tmp, total, out_wav,
         idx += 1
 
     def _fx(path, items, tag):
-        nonlocal idx
+        nonlocal idx, args
         if not (path and os.path.exists(path) and items):
             return
         args += ["-i", path]
@@ -296,7 +303,7 @@ def _build_audio_mix(ff, clips, starts, durs, tmp, total, out_wav,
 
 def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
                  audio_wav, out_path):
-    args = [ff, "-y", "-loglevel", "error"]
+    args = ["-y", "-loglevel", "error"]
     for p in scene_files:
         args += ["-i", p]
     ti = len(scene_files)
