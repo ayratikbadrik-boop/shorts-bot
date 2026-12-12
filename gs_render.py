@@ -121,7 +121,7 @@ def _render_scene(clip, path):
     # preset здесь зафиксирован на veryfast намеренно: сцена рендерится в
     # crf 14, а финальную сборку потом всё равно делает RENDER_PRESET.
     # Менять здесь пресет вслед за env не нужно — это замедлит все сцены
-    # без выигрыша в качестве (финальный xfade/overlay всё равно пережмёт).
+    # без выигрыша в качестве (финальная сборка всё равно пережмёт).
     clip.write_videofile(
         path, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
         audio_bitrate="192k", preset="veryfast", threads=os.cpu_count(),
@@ -170,17 +170,16 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     ffmpeg падал с 'Invalid stream specifier: voice', потому что amix
     ссылался на поток, которого в том же графе нет.
 
-    Совместимость со старым ffmpeg (в CI он моложе 4.3 — судя по тому,
-    что 'all' у adelay не найден):
+    Совместимость со старым ffmpeg (в CI стоит 4.2.x imageio-сборка):
     - adelay=ms|ms вместо adelay=ms:all=1 (all появился в 4.3);
     - amix=inputs=N:dropout_transition=100000 + volume=N вместо
-      amix:normalize=0 (normalize появился в 4.4). Semantically эквивалентно:
-      dropout_transition отключает перенормировку посреди потока, amix
-      делит каждый вход на N, volume=N возвращает исходный уровень.
+      amix:normalize=0 (normalize появился в 4.4). Семантически эквивалентно:
+      dropout_transition отключает перенормировку громкости посреди потока,
+      amix делит каждый вход на N, volume=N возвращает исходный уровень.
       Компенсация стоит ДО asplit, иначе ключ sidechain окажется в N раз
       тише микса, и компрессор будет срабатывать слабее.
 
-    Никаких опций новее 4.0 в графе не остаётся: adelay=ms|ms,
+    Никаких опций новее 4.0 в аудиографе не остаётся: adelay=ms|ms,
     amix с dropout_transition, asplit, apad=whole_len, sidechaincompress,
     aresample, aformat, atrim, afade, volume — всё из классического набора.
     """
@@ -297,9 +296,7 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
     # amix без normalize делит громкость на число входов; dropout_transition
     # =100000 отключает перенормировку посреди ролика, volume=n_in возвращает
     # полный уровень. Тот же результат, что у normalize=0, но работает на
-    # любой версии ffmpeg. Второй attempt (с normalize=0) больше не нужен:
-    # после компенсации голоса выше оба варианта отличались только синтаксисом,
-    # которого в старом ffmpeg нет.
+    # любой версии ffmpeg.
     expr = (f"{prefix}{head}"
             f"amix=inputs={n_in}:duration=longest:dropout_transition=100000[mix];"
             f"[mix]volume={n_in},{tail_f}")
@@ -311,6 +308,20 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
 
 def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
                  audio_wav, out_path):
+    """Финальная сборка.
+
+    Кроссфейды БЕЗ xfade: фильтр появился в ffmpeg 4.3, а в CI стоит
+    imageio-сборка 4.2.x — 'No such filter: xfade'. Вместо него — классический
+    приём: входящая сцена сдвигается по времени (setpts), её альфа-канал
+    плавно проявляется fade-ом (fade=t=in:st=...:d=...:alpha=1), а overlay
+    кладёт её поверх предыдущего потока. До момента st сцена невидима
+    (альфа 0, overlay пропускает нижний слой), после своего конца
+    eof_action=pass перестаёт мешать. Результат визуально тот же кроссфейд,
+    работает на любом ffmpeg.
+
+    Ссылка на вход в filter_complex обязана быть в скобках ([0:v], а не 0:v) —
+    иначе ffmpeg читает её как имя фильтра ('No such filter: 0:v').
+    """
     args = ["-y", "-loglevel", "error"]
     for p in scene_files:
         args += ["-i", p]
@@ -325,14 +336,18 @@ def _build_video(ff, scene_files, tail_file, dur_last, tmp, starts, total,
     fc = []
     prev = "[0:v]"
     for k in range(1, len(scene_files)):
-        fc.append(f"{prev}[{k}:v]xfade=transition=fade:duration={XF:.3f}:"
-                  f"offset={starts[k]:.3f}[x{k}]")
+        fc.append(f"[{k}:v]setpts=PTS+{starts[k]:.3f}/TB,"
+                  f"format=yuva420p,"
+                  f"fade=t=in:st={starts[k]:.3f}:d={XF:.3f}:alpha=1[kf{k}]")
+        fc.append(f"{prev}[kf{k}]overlay=0:0:eof_action=pass[x{k}]")
         prev = f"[x{k}]"
     if tail_file:
         fade = min(0.4, LOOP_TAIL / 2)
         off = starts[-1] + dur_last - fade
-        fc.append(f"{prev}[{ti}:v]xfade=transition=fade:duration={fade:.3f}:"
-                  f"offset={off:.3f}[xt]")
+        fc.append(f"[{ti}:v]setpts=PTS+{off:.3f}/TB,"
+                  f"format=yuva420p,"
+                  f"fade=t=in:st={off:.3f}:d={fade:.3f}:alpha=1[kft]")
+        fc.append(f"{prev}[kft]overlay=0:0:eof_action=pass[xt]")
         prev = "[xt]"
     y = VIEW_H - PROGRESS_HEIGHT - PROGRESS_MARGIN
     # Полоса выезжает слева: x = W*t/total - W (от -W при t=0 до 0 при t=total).
