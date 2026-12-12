@@ -12,6 +12,8 @@ env/
 *.log
 tmp_ru/
 tmp_en/
+runs/
+state.json
 
 # Сгенерированные артефакты
 short_ru.mp4
