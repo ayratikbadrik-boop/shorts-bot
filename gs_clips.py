@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
+#
+# Ken Burns теперь делает ffmpeg (zoompan с easing): тяжёлый покадровый
+# resize большой картинки в MoviePy заменён на быстрый видеокодек.
+# Поверх базы по-прежнему накладываются субтитры/плашки/водяной знак.
 
-import hashlib, json, os, shutil, time
+import hashlib, json, os, shutil, subprocess, time
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 from moviepy.editor import (AudioClip, AudioFileClip, CompositeVideoClip, ImageClip,
@@ -10,8 +14,8 @@ from gs_api import _flux_safe
 from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
 from gs_config import (ANSWER_TEASE, HF_I2V_SPACE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
-                       PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN, VIEW_H, VIEW_W,
-                       ZOOM_AMOUNT)
+                       PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN,
+                       RENDER_FPS, VIEW_H, VIEW_W, ZOOM_AMOUNT)
 from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
 
@@ -21,14 +25,21 @@ MIN_SCENE_DUR = 0.3
 PAN_DX_FRACTION = 35 / 720
 PAN_DY_FRACTION = 50 / 1280
 
-# Дедлайн на оживление (HF Space). Раньше был жёстко 180 с — на холодном
-# старте Space может не уложиться, и мы теряли анимацию. Через env можно
-# поднять до 240–300 с, если CI позволяет по общему бюджету.
+# Дедлайн на оживление (HF Space). Через env можно поднять до 240–300 с.
 HF_ANIM_DEADLINE_SEC = float(os.getenv("HF_ANIM_DEADLINE_SEC") or "180")
 
-# Плавность Ken Burns: длина затемнения на стыке сцен (секунды).
-# 0 — отключить затемнение полностью.
-KENBURNS_FADE = float(os.getenv("KENBURNS_FADE") or "0.15")
+# KENBURNS_FADE больше не нужен: переходы между сценами делает xfade
+# в gs_render (плавный диссолв вместо затемнения в чёрное).
+# Константу оставляем, чтобы не ломать чужие импорты.
+KENBURNS_FADE = 0.0
+
+
+def _ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
 
 
 def _ease(x):
@@ -46,6 +57,43 @@ def _cover_crop(img, target_w, target_h):
     left = (new_w - target_w) // 2
     top = (new_h - target_h) // 2
     return img.crop((left, top, left + target_w, top + target_h))
+
+
+def _zoompan_base(img_path, dur, i, out_path):
+    """Ken Burns силами ffmpeg: зум + пан с синус-переходом.
+
+    Апскейл в 2 раза перед zoompan — чтобы субпиксельное движение не
+    дрожало (известная болячка zoompan на целых пикселях).
+    """
+    N = max(2, int(round(dur * RENDER_FPS)))
+    z = max(0.0, float(ZOOM_AMOUNT))
+    e = f"(0.5-0.5*cos(PI*on/{N}))"
+    mode = i % 4
+    if mode == 0:      # классический зум-ин
+        zexpr = f"1+{z:.6f}*{e}"
+    elif mode == 1:    # зум-аут
+        zexpr = f"1+{z:.6f}-{z:.6f}*{e}"
+    elif mode == 2:    # старт с пол-зума, мягкий догон
+        zexpr = f"1+{z:.6f}*(0.6+0.4*{e})"
+    else:              # туда-обратно «дыхание»
+        zexpr = f"1+{z:.6f}*(0.5+0.5*sin(PI*on/{N}))"
+    sgn_x = 1 if mode in (0, 2) else -1
+    sgn_y = 1 if i % 2 == 0 else -1
+    dx = 2 * PAN_DX_FRACTION * PRE_CROP_W * sgn_x
+    dy = 2 * PAN_DY_FRACTION * PRE_CROP_H * sgn_y
+    W2, H2 = PRE_CROP_W * 2, PRE_CROP_H * 2
+    vf = (f"scale={W2}:{H2}:flags=lanczos,"
+          f"zoompan=z='{zexpr}'"
+          f":x='iw/2-(iw/zoom/2)+{dx:.1f}*{e}'"
+          f":y='ih/2-(ih/zoom/2)+{dy:.1f}*(1-{e})'"
+          f":d={N}:s={VIEW_W}x{VIEW_H}:fps={RENDER_FPS}")
+    args = ["-y", "-loglevel", "error", "-i", img_path,
+            "-vf", vf, "-frames:v", str(N),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
+            "-pix_fmt", "yuv420p", out_path]
+    p = subprocess.run(args, capture_output=True, timeout=300)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.decode("utf-8", "ignore")[-300:])
 
 
 def _cached_image_path(img_prompt, master, style):
@@ -162,32 +210,18 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         wav_path = None
         dur = 2.5
 
-    base = ImageClip(img_path).set_duration(dur)
+    # Ken Burns: ffmpeg zoompan. Если не вышел — статичная картинка.
+    base_path = os.path.join(tmp, f"base{i}.mp4")
+    base = None
+    try:
+        _zoompan_base(img_path, dur, i, base_path)
+        base = VideoFileClip(base_path).set_duration(dur)
+    except Exception as e:
+        print(f"Сцена {i}: Ken Burns не удался ({type(e).__name__}: {str(e)[:80]}) — статика")
+        base = ImageClip(img_path).set_duration(dur)
+
     ok = False
     try:
-        mode = i % 4
-        if ZOOM_AMOUNT > 0:
-            z = ZOOM_AMOUNT
-            if mode == 3:
-                # туда-обратно по синусу — «дыхание» кадра
-                zf = lambda t, d=dur, z=z: 1 + z * (0.5 + 0.5 * np.sin(np.pi * t / d))
-            elif mode == 1:
-                # зум-аут с плавным easing
-                zf = lambda t, d=dur, z=z: 1 + z - z * _ease(t / d)
-            elif mode == 2:
-                # старт с пол-зума, мягкий догон до полного
-                zf = lambda t, d=dur, z=z: 1 + z * (0.6 + 0.4 * _ease(t / d))
-            else:
-                # классический зум-ин
-                zf = lambda t, d=dur, z=z: 1 + z * _ease(t / d)
-            base = base.resize(zf)
-        dx = VIEW_W * PAN_DX_FRACTION * (1 if mode in (0, 2) else -1)
-        dy = VIEW_H * PAN_DY_FRACTION * (1 if i % 2 == 0 else -1)
-        # Пан ходит по тому же easing, что и зум: движение синхронное,
-        # без int-округления — меньше дрожания на субпикселях.
-        base = base.set_position(lambda t, d=dur, x=dx, y=dy:
-                                 (x * _ease(t / d), y * (1 - _ease(t / d))))
-
         try:
             overlays = dynamic_captions(plain_text(scene["text"]), tmp, f"cap{i}", dur,
                                         timing_path=timing_path)
@@ -227,16 +261,15 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         if wm:
             layers.append(wm.set_position((VIEW_W - wm.w - 18, 20)))
         clip = CompositeVideoClip(layers, size=(VIEW_W, VIEW_H))
-        if KENBURNS_FADE > 0:
-            clip = clip.fx(vfx.fadein, KENBURNS_FADE)
-            if not is_last:
-                clip = clip.fx(vfx.fadeout, KENBURNS_FADE)
         clip._wav_path = wav_path
         ok = True
         return clip.set_audio(audio).set_duration(dur)
     finally:
-        if not ok and audio is not None:
-            try: audio.close()
+        if not ok:
+            if audio is not None:
+                try: audio.close()
+                except Exception: pass
+            try: base.close()
             except Exception: pass
 
 
