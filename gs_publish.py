@@ -14,8 +14,10 @@ VK_MODE = (os.environ.get("VK_MODE") or "wall").strip().lower()
 
 
 def _env_int(name, default):
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
+    # FIX: убраны кавычки/пробелы — как в gs_config._clean_env.
+    # Раньше VK_PROCESSING_POLLS='"24"' парсился как дефолт с ложным WARN.
+    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
+    if not raw:
         return default
     try:
         return int(raw)
@@ -221,6 +223,10 @@ def publish_vk(path, title, desc):
           может не иметь video, а пользовательский токен — иметь;
         - прочие ошибки (сеть, права на объект) — оставляем COMMUNITY_TOKEN
           и не дёргаем второй токен.
+
+        FIX: если оба токена провалили пробу — печатаем предупреждение.
+        Возврат COMMUNITY_TOKEN оставлен для совместимости с вызывающим
+        кодом; сам вызов ниже упадёт с понятной VkApiError.
         """
         for tok in (COMMUNITY_TOKEN, user_token):
             if not tok:
@@ -234,6 +240,8 @@ def publish_vk(path, title, desc):
                 break
             except requests.RequestException:
                 break
+        print(f"VK: {test_method} — ни один токен не принят пробой, "
+              "падаю на COMMUNITY_TOKEN (см. ошибку ниже)")
         return COMMUNITY_TOKEN
 
     wall_token = _pick_token("wall.get", owner_id=f"-{GROUP}", count=1)
@@ -244,14 +252,19 @@ def publish_vk(path, title, desc):
     def _save(wallpost):
         """video.save: ключ сообщества права video не имеет в принципе,
         поэтому загружаем пользовательским токеном в секцию видео группы.
-        privacy_view=0 — видео открыто для всех."""
+        privacy_view=0 — видео открыто для всех.
+
+        FIX: user_token пробуется ПЕРВЫМ — раньше порядок был обратным,
+        и каждый прогон тратил один video.save на гарантированную
+        error 15 от community-ключа.
+        """
         p = dict(group_id=GROUP, name=title[:120], description=desc[:9000],
                  privacy_view="0", privacy_comment="0")
         if wallpost:
             p["wallpost"] = 1
         last = None
-        for tok, label in ((COMMUNITY_TOKEN, "ключ сообщества"),
-                           (user_token, "пользовательский токен")):
+        for tok, label in ((user_token, "пользовательский токен"),
+                           (COMMUNITY_TOKEN, "ключ сообщества")):
             if not tok:
                 continue
             try:
@@ -269,11 +282,28 @@ def publish_vk(path, title, desc):
         raise last or RuntimeError("VK: video.save не удался ни одним токеном")
 
     def _upload(save):
+        """Загрузка файла. FIX: HTTP 4xx — это НЕ «неизвестный статус»,
+        а конкретный отказ сервера (битый файл, формат, размер). Раньше
+        raise_for_status ловился вызывающим как RequestException и
+        превращался в VkAmbiguous → публикация считалась успешной, хотя
+        видео на стене не было. Теперь 4xx → RuntimeError (реальный фейл),
+        5xx и сетевые обрывы → VkAmbiguous (статус неизвестен).
+        """
         nonlocal upload_started
         upload_started = True
-        with open(path, "rb") as f:
-            r = requests.post(save["upload_url"], files={"video_file": f}, timeout=900)
-        r.raise_for_status()
+        try:
+            with open(path, "rb") as f:
+                r = requests.post(save["upload_url"], files={"video_file": f}, timeout=900)
+        except requests.RequestException as e:
+            raise VkAmbiguous(
+                f"VK: сеть во время загрузки ({type(e).__name__}) — статус неизвестен")
+        if r.status_code >= 500:
+            raise VkAmbiguous(f"VK: загрузка {r.status_code} — статус неизвестен")
+        try:
+            r.raise_for_status()
+        except requests.HTTPError as e:
+            raise RuntimeError(
+                f"VK: загрузка отклонена {r.status_code}: {r.text[:300]}") from e
         try:
             j = r.json()
         except ValueError:
