@@ -58,7 +58,11 @@ YANDEX_VOICE_EN2 = _clean_env("YANDEX_VOICE_EN2") or "john"
 # или кавычки уходили как есть в TTS и в URL Google Fonts.
 SILERO_SPEAKER = _clean_env("SILERO_SPEAKER") or "eugene"
 SILERO_SPEAKER2 = _clean_env("SILERO_SPEAKER2") or "xenia"
+
+# EN_YOUTUBE используется только в generate_short.py (гейт EN-версии).
+# Дефолт "on" — если не задан, EN-версия включена.
 EN_YOUTUBE = _flag("EN_YOUTUBE", "on")
+
 SILERO_SPEAKER_EN = _clean_env("SILERO_SPEAKER_EN") or "en_0"
 SILERO_SPEAKER2_EN = _clean_env("SILERO_SPEAKER2_EN") or "en_1"
 SLOWDOWN = max(0.5, min(2.0, _safe_float("SLOWDOWN", "0.97")))
@@ -117,8 +121,9 @@ RENDER_FPS = max(15, min(60, _safe_int("RENDER_FPS", "30")))
 # RENDER_PRESET здесь больше не читается: gs_render.py делает это сам
 # с whitelist'ом допустимых значений — один источник правды.
 RENDER_CRF = _safe_int("RENDER_CRF", "18")
-RENDER_MAXRATE = (_clean_env("RENDER_MAXRATE") or "14M").strip()
-RENDER_BUFSIZE = (_clean_env("RENDER_BUFSIZE") or "28M").strip()
+# _clean_env уже стрипает — повторный .strip() был избыточен.
+RENDER_MAXRATE = _clean_env("RENDER_MAXRATE") or "14M"
+RENDER_BUFSIZE = _clean_env("RENDER_BUFSIZE") or "28M"
 
 # FIX: жёсткий потолок длительности ролика (Shorts ≤ 60 с, лучше ≤ 58 с).
 # Раньше MAX_TOTAL_SEC задавался в workflow, но нигде не читался —
