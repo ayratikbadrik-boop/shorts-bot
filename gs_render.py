@@ -24,6 +24,14 @@ _PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast",
             "medium", "slow", "slower", "veryslow"}
 
 
+def _ffmpeg_exe():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
 def _env_float(name, default):
     """Устойчивый парсинг float из env: битое значение — fallback, не краш импорта."""
     raw = os.getenv(name)
@@ -62,14 +70,6 @@ if RENDER_PRESET not in _PRESETS:
 MAX_TOTAL_SEC = max(0.0, _env_float("MAX_TOTAL_SEC", 0.0))
 
 
-def _ffmpeg_exe():
-    try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return "ffmpeg"
-
-
 # _run_ffmpeg всегда добавляет путь к ffmpeg первым аргументом —
 # в передаваемых списках его НЕТ (иначе будет дубликат).
 def _run_ffmpeg(args, timeout=900, what="ffmpeg"):
@@ -93,7 +93,10 @@ def normalize_audio(path):
     if not os.path.exists(path):
         return
     ff = _ffmpeg_exe()
-    out = (path[:-4] if path.endswith(".mp4") else path) + "_ln.mp4"
+    # os.path.splitext безопаснее, чем path[:-4]: работает и для .mp4,
+    # и для неожиданных расширений (функция выглядит публичной).
+    stem, _ = os.path.splitext(path)
+    out = stem + "_ln.mp4"
     af = (
         f"highpass=f={int(AUDIO_HIGHPASS_HZ)},"
         f"lowpass=f={int(AUDIO_LOWPASS_HZ)},"
@@ -135,11 +138,28 @@ def _render_scene(clip, path):
     # crf 14, а финальную сборку потом всё равно делает RENDER_PRESET.
     # Менять здесь пресет вслед за env не нужно — это замедлит все сцены
     # без выигрыша в качестве (финальная сборка всё равно пережмёт).
-    clip.write_videofile(
-        path, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
-        audio_bitrate="192k", preset="veryfast", threads=os.cpu_count(),
-        ffmpeg_params=["-crf", "14", "-pix_fmt", "yuv420p"],
-        logger=None)
+    try:
+        clip.write_videofile(
+            path, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
+            audio_bitrate="192k", preset="veryfast", threads=os.cpu_count(),
+            ffmpeg_params=["-crf", "14", "-pix_fmt", "yuv420p"],
+            logger=None)
+    finally:
+        # Освобождаем ресурсы явно. CompositeVideoClip.close() в moviepy 1.x
+        # не закрывает VideoFileClip-слои (base-клип Ken Burns, anim-клип),
+        # а на длинных прогонах это копит открытые ffmpeg-читатели.
+        # Список слоёв захватываем ДО close — на случай, если close() занулит
+        # clip.clips в будущих версиях moviepy.
+        layers = list(getattr(clip, "clips", None) or [])
+        try:
+            clip.close()
+        except Exception:
+            pass
+        for layer in layers:
+            try:
+                layer.close()
+            except Exception:
+                pass
 
 
 def _make_tail(tmp):
@@ -168,7 +188,7 @@ def _make_bar(tmp):
     return p
 
 
-def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
+def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
                                music_path, music_vol, pop_path, pops,
                                whoosh_path, whooshes, duck_amount=MUSIC_DUCK):
     """Микс с нативным sidechain ducking.
@@ -324,8 +344,8 @@ def _build_audio_mix_sidechain(ff, clips, starts, durs, tmp, total, out_wav,
                 what="микс звука (sidechain)")
 
 
-def _build_video(ff, scene_files, tail_file, dur_last, dur0, tmp, starts, total,
-                 audio_wav, out_path):
+def _build_video(scene_files, tail_file, tail_fade, dur_last, dur0, tmp, starts,
+                 total, audio_wav, out_path):
     """Финальная сборка.
 
     Кроссфейды БЕЗ xfade (его нет в ffmpeg 4.2.x imageio-сборки):
@@ -369,11 +389,11 @@ def _build_video(ff, scene_files, tail_file, dur_last, dur0, tmp, starts, total,
         fc.append(f"{prev}[kf{k}]overlay=0:0:eof_action=pass[x{k}]")
         prev = f"[x{k}]"
     if tail_file:
-        fade = min(0.4, LOOP_TAIL / 2)
-        off = starts[-1] + dur_last - fade
+        # tail_fade пришёл из _make_tail — не пересчитываем формулу второй раз.
+        off = starts[-1] + dur_last - tail_fade
         fc.append(f"[{ti}:v]setpts=PTS+{off:.3f}/TB,"
                   f"format=yuva420p,"
-                  f"fade=t=in:st={off:.3f}:d={fade:.3f}:alpha=1[kft]")
+                  f"fade=t=in:st={off:.3f}:d={tail_fade:.3f}:alpha=1[kft]")
         fc.append(f"{prev}[kft]overlay=0:0:eof_action=pass[xt]")
         prev = "[xt]"
     y = VIEW_H - PROGRESS_HEIGHT - PROGRESS_MARGIN
@@ -404,7 +424,6 @@ def _build_video(ff, scene_files, tail_file, dur_last, dur0, tmp, starts, total,
 def assemble_and_render(clips, tmp, out_path):
     if not clips:
         raise RuntimeError("assemble_and_render: пустой список клипов")
-    ff = _ffmpeg_exe()
     t0 = time.time()
 
     durs = [float(c.duration) for c in clips]
@@ -428,7 +447,7 @@ def assemble_and_render(clips, tmp, out_path):
             raise
 
     tail_file = None
-    fade = 0.0
+    tail_fade = 0.0
     if LOOP_TAIL > 0:
         first_img = os.path.join(tmp, "img0.png")
         if os.path.exists(first_img):
@@ -438,11 +457,11 @@ def assemble_and_render(clips, tmp, out_path):
                 if pil0.size != (VIEW_W, VIEW_H):
                     pil0 = _cover_crop(pil0, VIEW_W, VIEW_H)
                 pil0.save(os.path.join(tmp, "loop_tail.png"))
-                tail_file, fade = _make_tail(tmp)
+                tail_file, tail_fade = _make_tail(tmp)
                 print(f"Петля финала: кроссфейд в первый кадр (+{LOOP_TAIL:.1f} с)")
             except Exception as e:
                 print(f"Хвост петли не добавился ({str(e)[:80]})")
-    total = base_total + LOOP_TAIL - fade if tail_file else base_total
+    total = base_total + LOOP_TAIL - tail_fade if tail_file else base_total
 
     if MAX_TOTAL_SEC > 0 and total > MAX_TOTAL_SEC:
         print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
@@ -458,8 +477,8 @@ def assemble_and_render(clips, tmp, out_path):
     pops = [(s, POP_VOLUME) for s in starts]
     whooshes = [max(0.0, s - 0.15) for s in starts[1:]]
     if tail_file:
-        whooshes.append(max(0.0, base_total - fade - 0.15))
-        pops.append((max(0.0, base_total - fade), POP_VOLUME * 0.7))
+        whooshes.append(max(0.0, base_total - tail_fade - 0.15))
+        pops.append((max(0.0, base_total - tail_fade), POP_VOLUME * 0.7))
     if POP_VOLUME > 0 and not os.path.exists(pop_path):
         try: make_pop(pop_path)
         except Exception as e: print(f"pop не сгенерировался ({e})")
@@ -469,7 +488,7 @@ def assemble_and_render(clips, tmp, out_path):
 
     mix_wav = os.path.join(tmp, "final_mix.wav")
     _build_audio_mix_sidechain(
-        ff, clips, starts, durs, tmp, total, mix_wav,
+        clips, starts, durs, tmp, total, mix_wav,
         music_path, MUSIC_VOLUME, pop_path, pops, whoosh_path, whooshes,
         duck_amount=MUSIC_DUCK,
     )
@@ -480,8 +499,8 @@ def assemble_and_render(clips, tmp, out_path):
     print(f"Итоговая длительность: {total:.1f} с (цель 38-50)")
     tmp_out = out_path + ".tmp.mp4"
     try:
-        _build_video(ff, scene_files, tail_file, durs[-1], durs[0], tmp, starts,
-                     total, mix_wav, tmp_out)
+        _build_video(scene_files, tail_file, tail_fade, durs[-1], durs[0], tmp,
+                     starts, total, mix_wav, tmp_out)
         normalize_audio(tmp_out)
         os.replace(tmp_out, out_path)
     except Exception:
