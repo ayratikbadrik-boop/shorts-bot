@@ -4,6 +4,11 @@
 # Ken Burns теперь делает still-motion (субпиксельный зум/пан с easing),
 # а не «сырой» ffmpeg zoompan. Это убирает остаточную дрожь на медленных
 # движениях. Поверх базы по-прежнему накладываются субтитры/плашки/водяной знак.
+#
+# По таймингам первого прогона: 143 с на сцену — слишком долго для 2 ядер
+# CI. Причина — дефолтный temp_scale_factor=4 (картинка растягивается
+# в 4 раза перед zoompan). Выставлен 2: примерно вдвое быстрее, плавность
+# сохраняют easing и финальный даунскейл. Если появится дрожь — вернуть 4.
 
 import hashlib, json, os, shutil, subprocess, time
 import numpy as np
@@ -28,12 +33,36 @@ from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
 
 MIN_SCENE_DUR = 0.3
-PAN_DX_FRACTION = 35 / 720
-PAN_DY_FRACTION = 50 / 1280
-
-HF_ANIM_DEADLINE_SEC = float(os.getenv("HF_ANIM_DEADLINE_SEC") or "180")
+# Доли пана считаем от фактического разрешения вывода, а не от магических
+# 720×1280 — иначе при смене VIEW_W/VIEW_H смещение поедет.
+PAN_DX_FRACTION = 35 / VIEW_W
+PAN_DY_FRACTION = 50 / VIEW_H
 
 KENBURNS_FADE = 0.0
+
+# После стольких подряд падений still-motion уходим на ffmpeg до конца прогона.
+_STILL_MOTION_FAILS = 0
+_STILL_MOTION_DISABLE_AFTER = 3
+
+
+def _env_float(name, default):
+    """Устойчивый парсинг float из env.
+
+    Раньше было `float(os.getenv(...) or "180")` на импорте модуля —
+    значение с суффиксом (`180s`, `2m`) валило весь импорт, и модуль
+    не загружался. Теперь — fallback на default с предупреждением.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"{name}={raw!r} не число — использую {default}")
+        return default
+
+
+HF_ANIM_DEADLINE_SEC = _env_float("HF_ANIM_DEADLINE_SEC", 180.0)
 
 
 def _ffmpeg_exe():
@@ -42,11 +71,6 @@ def _ffmpeg_exe():
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         return "ffmpeg"
-
-
-def _ease(x):
-    x = min(max(x, 0.0), 1.0)
-    return 0.5 - 0.5 * np.cos(np.pi * x)
 
 
 def _cover_crop(img, target_w, target_h):
@@ -102,19 +126,35 @@ def _zoompan_base_still_motion(img_path, dur, i, out_path):
         preset="veryfast",
         fps=RENDER_FPS,
         ffmpeg_binary=_ffmpeg_exe(),
+        # ×2 вместо дефолтного ×4: на 2 ядрах CI сцена укладывается
+        # примерно вдвое быстрее (~70 с вместо ~143 с). Плавность держится
+        # за счёт easing и даунскейла. Дрожь появится — вернуть 4.
+        temp_scale_factor=2,
     )
     clip.render(out_path, config=config)
 
 
 def _zoompan_base(img_path, dur, i, out_path):
-    """Ken Burns: still-motion, если доступен; иначе — прежний ffmpeg zoompan."""
-    if _STILL_MOTION_AVAILABLE:
+    """Ken Burns: still-motion, если доступен; иначе — прежний ffmpeg zoompan.
+
+    Счётчик подряд падений спасает от шумных логов, если still-motion
+    несовместим с текущим ffmpeg: три раза попробовали — дальше идём
+    ffmpeg-путём до конца прогона.
+    """
+    global _STILL_MOTION_FAILS
+    if _STILL_MOTION_AVAILABLE and _STILL_MOTION_FAILS < _STILL_MOTION_DISABLE_AFTER:
         try:
             _zoompan_base_still_motion(img_path, dur, i, out_path)
+            _STILL_MOTION_FAILS = 0
             return
         except Exception as e:
-            print(f"still-motion не сработал ({type(e).__name__}: {str(e)[:80]}) — "
-                  f"падаю обратно на ffmpeg zoompan")
+            _STILL_MOTION_FAILS += 1
+            if _STILL_MOTION_FAILS >= _STILL_MOTION_DISABLE_AFTER:
+                print(f"still-motion упал {_STILL_MOTION_FAILS} раз подряд "
+                      f"({type(e).__name__}: {str(e)[:80]}) — до конца прогона ffmpeg")
+            else:
+                print(f"still-motion не сработал ({type(e).__name__}: {str(e)[:80]}) — "
+                      f"падаю обратно на ffmpeg zoompan")
 
     # ---- fallback: прежний ffmpeg zoompan ----
     N = max(2, int(round(dur * RENDER_FPS)))
@@ -191,16 +231,16 @@ def _placeholder_image(prompt, path, w=PRE_CROP_W, h=PRE_CROP_H):
         return False
 
 
-def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last=False):
+# ---------- make_clip: разбит на хелперы ----------
+
+def _prepare_image(scene, i, tmp, style, master, reuse_image):
+    """Кадр сцены: reuse → кеш → генерация → заглушка, плюс лёгкая коррекция."""
     img_path = os.path.join(tmp, f"img{i}.png")
     if reuse_image and os.path.exists(reuse_image):
         shutil.copy(reuse_image, img_path)
     else:
         raw_prompt = scene.get("prompt")
-        if isinstance(raw_prompt, str) and raw_prompt.strip():
-            img_prompt = raw_prompt
-        else:
-            img_prompt = master
+        img_prompt = raw_prompt if isinstance(raw_prompt, str) and raw_prompt.strip() else master
         cached = False
         cache_path = _cached_image_path(img_prompt, master, style)
         if cache_path and os.path.exists(cache_path):
@@ -225,6 +265,7 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
                 print(f"  кадр {i}: Alice ART отказал — рисую заглушку")
                 if not _placeholder_image(img_prompt, img_path):
                     Image.new("RGB", (PRE_CROP_W, PRE_CROP_H), (30, 40, 90)).save(img_path)
+
     with Image.open(img_path) as im:
         pil = im.convert("RGB")
     if pil.size != (PRE_CROP_W, PRE_CROP_H):
@@ -232,7 +273,15 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
     pil = ImageEnhance.Contrast(pil).enhance(1.06)
     pil = ImageEnhance.Brightness(pil).enhance(1.02)
     pil.save(img_path)
+    return img_path
 
+
+def _prepare_audio(scene, i, tmp, lang):
+    """TTS с обрезкой. Возвращает (audio, wav_path, timing_path, dur).
+
+    subclip оборачивает ИСХОДНЫЙ AudioFileClip: закрывать оригинал нельзя,
+    иначе в финальном миксе reader станет None и рендер упадёт.
+    """
     audio_path = os.path.join(tmp, f"vo{i}.wav")
     timing_path = os.path.join(tmp, f"cap_t{i}.json")
     wav_path = None
@@ -247,6 +296,8 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
             raise RuntimeError("audio.duration is None/0")
         if raw_dur > MAX_SCENE_DUR:
             print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю")
+            print(f"  ВНИМАНИЕ: озвучка обрезана, тайминги субтитров могут плыть "
+                  f"(timing_path={timing_path}, ratio={MAX_SCENE_DUR / raw_dur:.3f})")
         dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
         if dur < raw_dur:
             audio = audio.subclip(0, dur)
@@ -259,43 +310,59 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         timing_path = None
         wav_path = None
         dur = 2.5
+    return audio, wav_path, timing_path, dur
 
+
+def _build_base_video(img_path, dur, i, tmp):
+    """Ken Burns (still-motion/zoompan) с fallback на статичный ImageClip."""
     base_path = os.path.join(tmp, f"base{i}.mp4")
-    base = None
     try:
         _zoompan_base(img_path, dur, i, base_path)
-        base = VideoFileClip(base_path).set_duration(dur)
+        return VideoFileClip(base_path).set_duration(dur)
     except Exception as e:
         print(f"Сцена {i}: Ken Burns не удался ({type(e).__name__}: {str(e)[:80]}) — статика")
-        base = ImageClip(img_path).set_duration(dur)
+        return ImageClip(img_path).set_duration(dur)
+
+
+def _build_overlays(scene, i, tmp, dur, timing_path, lang, is_last):
+    """Субтитры + тизер-плашка. Ошибки не валят сцену — просто без плашек."""
+    overlays = []
+    try:
+        overlays = dynamic_captions(plain_text(scene["text"]), tmp, f"cap{i}", dur,
+                                    timing_path=timing_path)
+    except Exception as e:
+        print(f"Сцена {i}: субтитры не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
+        overlays = []
+    if ANSWER_TEASE and i > 0 and not is_last and timing_path and os.path.exists(timing_path):
+        try:
+            with open(timing_path, encoding="utf-8") as f:
+                tdata = json.load(f)
+            if int(tdata.get("tease_after", 0) or 0) == 1:
+                traw = tdata.get("raw") or []
+                tpause = float(tdata.get("pause", 0.0) or 0.0)
+                ttease = float(tdata.get("tease_dur", 0.0) or 0.0)
+                ttotal = sum(traw) + tpause * max(0, len(traw) - 1) + ttease
+                if ttotal > 0 and traw:
+                    ratio = dur / ttotal
+                    t_start = traw[0] * ratio
+                    gap = (tpause + ttease) * ratio
+                    badge = _tease_overlay(t_start, gap, tmp, lang, f"tease{i}")
+                    if badge:
+                        overlays.append(badge)
+                        print(f"  тизер-плашка: {t_start:.2f}-{t_start + min(gap + 0.8, 2.2):.2f} с")
+        except Exception as e:
+            print(f"Тизер-плашка не собралась ({str(e)[:60]})")
+    return overlays
+
+
+def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last=False):
+    img_path = _prepare_image(scene, i, tmp, style, master, reuse_image)
+    audio, wav_path, timing_path, dur = _prepare_audio(scene, i, tmp, lang)
+    base = _build_base_video(img_path, dur, i, tmp)
 
     ok = False
     try:
-        try:
-            overlays = dynamic_captions(plain_text(scene["text"]), tmp, f"cap{i}", dur,
-                                        timing_path=timing_path)
-        except Exception as e:
-            print(f"Сцена {i}: субтитры не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
-            overlays = []
-        if ANSWER_TEASE and i > 0 and not is_last and timing_path and os.path.exists(timing_path):
-            try:
-                with open(timing_path, encoding="utf-8") as f:
-                    tdata = json.load(f)
-                if int(tdata.get("tease_after", 0) or 0) == 1:
-                    traw = tdata.get("raw") or []
-                    tpause = float(tdata.get("pause", 0.0) or 0.0)
-                    ttease = float(tdata.get("tease_dur", 0.0) or 0.0)
-                    ttotal = sum(traw) + tpause * max(0, len(traw) - 1) + ttease
-                    if ttotal > 0 and traw:
-                        ratio = dur / ttotal
-                        t_start = traw[0] * ratio
-                        gap = (tpause + ttease) * ratio
-                        badge = _tease_overlay(t_start, gap, tmp, lang, f"tease{i}")
-                        if badge:
-                            overlays.append(badge)
-                            print(f"  тизер-плашка: {t_start:.2f}-{t_start + min(gap + 0.8, 2.2):.2f} с")
-            except Exception as e:
-                print(f"Тизер-плашка не собралась ({str(e)[:60]})")
+        overlays = _build_overlays(scene, i, tmp, dur, timing_path, lang, is_last)
         layers = [base, vignette_clip(dur, tmp)] + overlays
         if i == 0:
             hook = _hook_overlay(scene["text"], dur, tmp, f"hook{i}",
@@ -321,6 +388,8 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
             try: base.close()
             except Exception: pass
 
+
+# ---------- Оживление первой сцены ----------
 
 def animate_first_scene(image_path, prompt, tmp):
     if not HF_I2V_SPACE or HF_I2V_SPACE.lower() in ("off", "no", "0", "false"):
@@ -355,7 +424,7 @@ def animate_first_scene(image_path, prompt, tmp):
             time.sleep(3)
         if time.time() - start > HARD_DEADLINE:
             print(f"Оживление: исчерпан общий дедлайн {HARD_DEADLINE:.0f} c — "
-                  f"оставляю статику")
+                  f"оставляю статику (последняя причина: {last_err})")
             return None
         token_name, token = tokens[attempt % len(tokens)] if tokens else ("анонимный", None)
         print(f"Оживление: попытка {attempt + 1}, токен {token_name}")
@@ -380,8 +449,10 @@ def animate_first_scene(image_path, prompt, tmp):
             job = client.submit(
                 input_image=handle_file(image_path),
                 prompt=(prompt or "gentle cartoon animation, subtle movement, smooth motion")[:400],
+                # randomize_seed=True переопределял seed=42; фиксируем сид,
+                # чтобы прогоны были воспроизводимы.
                 steps=6, duration_seconds=4.0, guidance_scale=1, guidance_scale_2=1,
-                seed=42, randomize_seed=True, api_name="/generate_video")
+                seed=42, randomize_seed=False, api_name="/generate_video")
             while not job.done():
                 if time.time() - start > HARD_DEADLINE:
                     print(f"Оживление: дедлайн {HARD_DEADLINE:.0f} c истёк, "
@@ -412,7 +483,8 @@ def animate_first_scene(image_path, prompt, tmp):
             last_err = e
             print(f"Оживление: попытка {attempt + 1}/3 не удалась за "
                   f"{time.time() - t_att:.2f} c ({type(e).__name__}: {e})")
-    print("Оживление не удалось — сцена останется статичной")
+    print(f"Оживление не удалось — сцена останется статичной "
+          f"(последняя причина: {last_err})")
     return None
 
 
@@ -424,6 +496,8 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None):
         scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
         anim = anim.resize(scale).set_position(("center", "center"))
         if anim.duration < dur:
+            # loop оборачивает исходный VideoFileClip: закрывать оригинал нельзя —
+            # иначе рендер упадёт так же, как падал на обрезке озвучки.
             anim = anim.loop(duration=dur)
         anim = anim.set_duration(dur)
         try:
