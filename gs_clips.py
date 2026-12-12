@@ -281,6 +281,10 @@ def _prepare_audio(scene, i, tmp, lang):
 
     subclip оборачивает ИСХОДНЫЙ AudioFileClip: закрывать оригинал нельзя,
     иначе в финальном миксе reader станет None и рендер упадёт.
+
+    Обрезка по MAX_SCENE_DUR безопасна для субтитров: gs_captions.load_segments
+    делает ratio = dur / total и пропорционально сжимает тайминги под новую
+    длительность. Предупреждение «субтитры поплывут» здесь было ложным.
     """
     audio_path = os.path.join(tmp, f"vo{i}.wav")
     timing_path = os.path.join(tmp, f"cap_t{i}.json")
@@ -295,9 +299,8 @@ def _prepare_audio(scene, i, tmp, lang):
         if raw_dur <= 0:
             raise RuntimeError("audio.duration is None/0")
         if raw_dur > MAX_SCENE_DUR:
-            print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю")
-            print(f"  ВНИМАНИЕ: озвучка обрезана, тайминги субтитров могут плыть "
-                  f"(timing_path={timing_path}, ratio={MAX_SCENE_DUR / raw_dur:.3f})")
+            print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю "
+                  f"(ratio={MAX_SCENE_DUR / raw_dur:.3f}, тайминги субтитров масштабируются)")
         dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
         if dur < raw_dur:
             audio = audio.subclip(0, dur)
