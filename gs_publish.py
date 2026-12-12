@@ -13,6 +13,17 @@ from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MAD
 VK_MODE = (os.environ.get("VK_MODE") or "wall").strip().lower()
 
 
+def _env_int(name, default):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"{name}={raw!r} не int — использую {default}")
+        return default
+
+
 class VkApiError(RuntimeError):
     def __init__(self, method, code, msg):
         self.method = method
@@ -70,13 +81,16 @@ def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
         total += add
     tags = truncated
     lang_code = "en" if is_en else "ru"
+    # num_retries=0 на videos.insert: это неидемпотентный POST. Если клиент
+    # повторит после потерянного 200, YouTube создаст ДУБЛЬ видео. Один явный
+    # фейл лучше тихого дубля — следующий прогон опубликует снова.
     resp = yt.videos().insert(part="snippet,status",
         body={"snippet": {"title": title[:95], "description": desc[:4900], "tags": tags,
                           "categoryId": "27", "defaultLanguage": lang_code,
                           "defaultAudioLanguage": lang_code},
               "status": {"privacyStatus": "public",
                           "selfDeclaredMadeForKids": YT_MADE_FOR_KIDS}},
-        media_body=MediaFileUpload(path, chunksize=8 * 1024 * 1024, resumable=True)).execute(num_retries=5)
+        media_body=MediaFileUpload(path, chunksize=8 * 1024 * 1024, resumable=True)).execute(num_retries=0)
     vid = (resp or {}).get("id")
     if not vid:
         raise RuntimeError("YouTube: в ответе нет id видео")
@@ -98,10 +112,13 @@ def vk_api(method, token, **p):
     if not p.get("v"):
         p["v"] = V or "5.199"
     r = requests.post(f"https://api.vk.com/method/{method}", data=p, timeout=60)
-    r.raise_for_status()
+    # Сначала парсим JSON: VK отвечает 200 на API-ошибки с телом
+    # {"error": {...}}. raise_for_status до парсинга маскировал бы
+    # error_code на 5xx, где тело часто содержит реальную причину.
     try:
         j = r.json()
     except ValueError:
+        r.raise_for_status()
         raise RuntimeError(f"VK {method}: ответ не JSON: {r.text[:200]}") from None
     if "error" in j:
         err = j["error"]
@@ -109,6 +126,9 @@ def vk_api(method, token, **p):
             raise VkApiError(method, err.get("error_code", "?"),
                              str(err.get("error_msg", ""))[:200])
         raise RuntimeError(f"VK {method}: {str(err)[:200]}")
+    if r.status_code >= 500:
+        # 5xx без VK-ошибки — это LB/прокси, не наш метод
+        r.raise_for_status()
     return j["response"]
 
 
@@ -121,6 +141,13 @@ def vk_refresh_user_token():
     2) новый refresh записывается в файл VK_NEW_REFRESH_FILE — отдельный
        шаг workflow обновляет секрет VK_USER_REFRESH через GitHub API.
     Печатать refresh в лог нельзя: лог публичного репозитория открыт.
+
+    client_id: VK_CLIENT_ID (по умолчанию 54959094 — исторический ID
+    приложения; если заведёте новое, задайте через env, код трогать
+    не придётся).
+
+    Файл пишется с правами 0600: refresh одноразовый, утечка = захват
+    VK ID-сессии, а на локальной/shared-машине umask по умолчанию даёт 0644.
     """
     if _access_cache["token"]:
         return _access_cache["token"]
@@ -128,10 +155,11 @@ def vk_refresh_user_token():
     if not rt:
         print("VK: VK_USER_REFRESH не задан — используем VK_USER_TOKEN как есть")
         return None
+    client_id = (os.environ.get("VK_CLIENT_ID") or "54959094").strip()
     try:
         r = requests.post("https://id.vk.com/oauth2/auth", data={
             "grant_type": "refresh_token",
-            "client_id": "54959094",
+            "client_id": client_id,
             "refresh_token": rt,
         }, timeout=30)
         r.raise_for_status()
@@ -153,8 +181,13 @@ def vk_refresh_user_token():
         _refresh_cache["token"] = new_rt
         out = os.environ.get("VK_NEW_REFRESH_FILE") or "vk_new_refresh.txt"
         try:
-            with open(out, "w", encoding="utf-8") as f:
-                f.write(new_rt)
+            # 0600: файл содержит одноразовый refresh, права должны быть
+            # такими же строгими, как у ssh-ключа.
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, new_rt.encode("utf-8"))
+            finally:
+                os.close(fd)
             print("!!! ВНИМАНИЕ: VK выдал НОВЫЙ refresh_token — старый больше НЕ работает. "
                   f"Новый записан в файл {out}: шаг 'Rotate VK refresh token' обновит "
                   "секрет VK_USER_REFRESH. Если этот шаг не сработает — следующий "
@@ -181,10 +214,14 @@ def publish_vk(path, title, desc):
         return isinstance(e, VkApiError) and str(e.code) == "15"
 
     def _pick_token(test_method, **test_p):
-        """Определяет токен, который VK реально принимает для метода:
-        сначала ключ сообщества, при error 5 (токен не принят) —
-        пользовательский токен VK ID. Другие ошибки (сеть, права)
-        не считаем проблемой токена."""
+        """Определяет токен, который VK реально принимает для метода.
+
+        - error 5 (токен не принят) — пробуем другой токен;
+        - error 15 (нет прав) — тоже пробуем другой: ключ сообщества
+          может не иметь video, а пользовательский токен — иметь;
+        - прочие ошибки (сеть, права на объект) — оставляем COMMUNITY_TOKEN
+          и не дёргаем второй токен.
+        """
         for tok in (COMMUNITY_TOKEN, user_token):
             if not tok:
                 continue
@@ -192,7 +229,7 @@ def publish_vk(path, title, desc):
                 vk_api(test_method, tok, **test_p)
                 return tok
             except VkApiError as e:
-                if str(e.code) == "5":
+                if str(e.code) in ("5", "15"):
                     continue
                 break
             except requests.RequestException:
@@ -249,10 +286,19 @@ def publish_vk(path, title, desc):
         print(f"VK: видео загружено (video_id={video_id})")
         return video_id
 
-    def _wait_processed(vid, max_polls=24, interval=10, verbose=False):
+    def _wait_processed(vid, max_polls=None, interval=None):
         """Ждёт окончания обработки видео. Свежезагруженное видео не готово
         к публикации: wall.post по такому вложению падает error 10
-        'Internal server error'. До 24 * 10 = 240 секунд."""
+        'Internal server error'.
+
+        max_polls и interval можно переопределить через env
+        VK_PROCESSING_POLLS / VK_POLL_INTERVAL_SEC — на случай,
+        если VK начнёт тормозить сильнее обычного.
+        """
+        if max_polls is None:
+            max_polls = _env_int("VK_PROCESSING_POLLS", 24)
+        if interval is None:
+            interval = _env_int("VK_POLL_INTERVAL_SEC", 10)
         for poll in range(max_polls):
             try:
                 v = vk_api("video.get", video_token, owner_id=f"-{GROUP}",
@@ -285,9 +331,34 @@ def publish_vk(path, title, desc):
     try:
         save = _save(True)
         _upload(save)
-        if save.get("post_id"):
-            print(f"VK: пост на стене создан (post_id={save['post_id']})")
+        pid = save.get("post_id")
+        if pid:
+            print(f"VK: пост на стене создан (post_id={pid})")
+            # VK иногда возвращает post_id из wallpost=1, но пост не доходит
+            # до стены (перегрузка, обработка видео, несовпадение owner_id).
+            # Дешёвая проверка wall.getById ловит «OK, а поста нет» —
+            # без неё main считал бы публикацию успешной при пустой стене.
+            # В manual-режиме этой проверки нет by design: там пост публикует
+            # человек, и проверять нечего.
+            time.sleep(5)
+            try:
+                check = vk_api("wall.getById", wall_token, posts=f"-{GROUP}_{pid}")
+                items = check.get("items") if isinstance(check, dict) else (check or [])
+                if not items:
+                    raise VkAmbiguous(
+                        f"VK: post_id={pid} есть в ответе video.save, "
+                        f"но wall.getById его не нашёл")
+                print("VK: пост подтверждён через wall.getById")
+            except VkApiError as e:
+                print(f"VK: wall.getById — error {e.code}: {e.msg[:80]} — считаем успех")
+            except requests.RequestException as e:
+                print(f"VK: wall.getById — сеть {str(e)[:80]} — считаем успех")
+            return
         else:
+            # post_id не вернулся — VK создаст пост асинхронно после обработки
+            # видео. Проверить сразу нечем (нет якоря), поэтому доверяем
+            # поведению wallpost=1. Если пост не появится — увидим по
+            # пустой стене и по отсутствию публикаций в следующих прогонах.
             print("VK: wallpost=1 принят — пост VK создаст автоматически")
         return
     except VkAmbiguous:
@@ -319,7 +390,7 @@ def publish_vk(path, title, desc):
     _wait_processed(video_id)
     # После окончания обработки VK нужно немного времени, чтобы видео стало
     # доступно для вложений — иначе wall.post может вернуть error 10.
-    time.sleep(15)
+    time.sleep(_env_int("VK_PROCESSING_GRACE_SEC", 15))
 
     attachment = f"video-{GROUP}_{video_id}"
 
@@ -353,8 +424,8 @@ def publish_vk(path, title, desc):
         if attempt:
             if isinstance(last_err, VkApiError) and str(last_err.code) == "10":
                 # видео могло «дозревать» — перепроверяем обработку и ждём
-                time.sleep(30)
-                _wait_processed(video_id, max_polls=6, interval=10, verbose=True)
+                time.sleep(_env_int("VK_RETRY_ON_ERROR10_SEC", 30))
+                _wait_processed(video_id, max_polls=6, interval=10)
             else:
                 time.sleep(3)
         try:
@@ -558,6 +629,14 @@ def send_tg(path, caption):
                     wait = 5
                 print(f"Telegram: 429, ждём {min(wait, 30)} с...")
                 time.sleep(min(wait, 30))
+                continue
+            if r.status_code >= 500:
+                # 5xx — перегрузка TG, ретраим с паузой. Один и тот же
+                # файл повторно не проблема: TG отвечает 5xx до приёма.
+                if attempt == 3:
+                    break
+                print(f"Telegram: HTTP {r.status_code} ({attempt + 1}/4), ждём 5 с...")
+                time.sleep(5)
                 continue
             break
         except requests.RequestException as e:
