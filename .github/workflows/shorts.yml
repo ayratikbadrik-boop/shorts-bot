@@ -49,7 +49,7 @@ jobs:
       - name: Check critical deps
         run: |
           python - <<'PY'
-          import importlib
+          import importlib.util
           missing = [m for m in ("kaggle", "moviepy", "still_motion") if not importlib.util.find_spec(m)]
           if missing:
               print("НЕ УСТАНОВЛЕНО:", ", ".join(missing))
