@@ -174,18 +174,27 @@ def flux(prompt, master="", style=""):
 
 
 def _flux_safe(prompt, master="", style="", label=""):
-    """Три стратегии на один кадр. Master сохраняем во ВСЕХ попытках."""
+    """Три стратегии на один кадр.
+
+    Первые две попытки сохраняют master и style. Третья — полностью
+    автономная: без master и без style. Иначе фильтр, споткнувшийся
+    о master (космос и т.п.), валит и «безопасный» fallback, потому что
+    master всё равно дописывается к промту через _compose_prompt.
+    Ошибка печатается до 300 символов: тело JSON содержит "type" с
+    кодом причины — обрезка на 120 символах его прятала.
+    """
     scene = (prompt or "").strip()
     attempts = [
         (scene, master),
         (scene[:120], master),
-        ("яркая мультяшная сцена для детского видео", master),
+        ("яркая мультяшная сцена в классе: мягкий свет, тёплые цвета, "
+         "добрые персонажи, простые формы", ""),
     ]
     for idx, (p, m) in enumerate(attempts, 1):
         try:
-            return flux(p, m, style)
+            return flux(p, m, "" if idx == 3 else style)
         except Exception as e:
             err = str(e)
-            print(f"  {label or 'кадр'}: попытка {idx}/3 ({p[:60]}…) — {err[:120]}")
+            print(f"  {label or 'кадр'}: попытка {idx}/3 ({p[:60]}…) — {err[:300]}")
             continue
     return None
