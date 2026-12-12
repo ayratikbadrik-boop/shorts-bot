@@ -6,7 +6,7 @@
 # Что делает: за ОДИН запуск ядра оживляет все переданные кадры
 # (LTX-Video img2img-video) и, если включено, интерполирует 30→60 fps
 # через RIFE. Модель грузится в ядре один раз, поэтому батч из 6 кадров
-# занимает ~28–30 мин против ~17 мин на каждую сцену отдельными запусками.
+# занимает ~30–35 мин против ~17 мин на каждую сцену отдельными запусками.
 #
 # Механика пуша: кадры сжимаются в JPEG и вшиваются в код ядра как base64
 # (Kaggle ограничивает размер исходника ядра — есть каскад качества:
@@ -14,8 +14,14 @@
 # Ядро кладёт clip{i}.mp4 + batch_result.json в /kaggle/working,
 # раннер скачивает output и раскладывает файлы по out_dir.
 #
+# Против дрифта персонажа (LTX уходит от исходного кадра):
+#   - кадры 97 вместо 121 — дрифт копится во времени, клип лупится в сборке;
+#   - к промту добавляется якорь согласованности (_MOTION_SUFFIX);
+#   - в negative-prompt добавлены исчезновение/метаморфозы;
+#   - decode_timestep=0.05 / decode_noise_scale=0.025 (рекомендация LTX).
+#
 # Переменные окружения (читает РАННЕР, значения вшиваются в payload):
-#   KAGGLE_I2V_STEPS   — шаги диффузии (дефолт 40, у нас 24 в workflow)
+#   KAGGLE_I2V_STEPS   — шаги диффузии (дефолт 40)
 #   KAGGLE_RIFE        — 1/0: интерполяция до 60 fps (дефолт 1)
 #   KAGGLE_GUIDANCE    — guidance_scale LTX (дефолт 3.0)
 #   KAGGLE_MAX_WAIT_MIN— окно ожидания ядра (дефолт 45)
@@ -34,7 +40,10 @@ from PIL import Image
 
 KERNEL_MODEL = "Lightricks/LTX-Video-0.9.7-distilled"   # distilled: быстрее на равных шагах
 KERNEL_W, KERNEL_H = 480, 832          # портрет 9:16-ish, кратно 32
-KERNEL_NUM_FRAMES = 121                # 8k+1 для LTX; ~4 с на 30 fps
+# 97 = 8k+1 (~3.2 с на 30 fps). Дрифт LTX копится во времени: последние
+# полторы секунды 121-кадрового клипа самые «плывущие». Клип всё равно
+# лупится в build_anim_clip до длительности сцены — визуально не теряем.
+KERNEL_NUM_FRAMES = 97
 KERNEL_FPS_OUT = 30
 KERNEL_FPS_RIFE = 60
 KERNEL_SEED = 42
@@ -45,6 +54,14 @@ CODE_HARD_LIMIT = 950_000
 
 # Каскад сжатия кадров: (качество JPEG, большая сторона)
 _FRAME_QUALITY_TIERS = [(85, 896), (75, 768), (65, 640), (60, 560)]
+
+# Якорь согласованности: LTX слушает промт сильнее, чем исходный кадр.
+# Художественный промт сцены («из тарелки звучат ноты») провоцирует модель
+# додумывать объекты — персонаж при этом расплывается и исчезает. Якорь
+# удерживает сцену целостной и не мешает естественному движению.
+_MOTION_SUFFIX = (", the scene stays consistent, the character remains in "
+                  "the frame, subtle natural movement, smooth slow camera "
+                  "motion, no new objects appear")
 
 # Дефолтный англоязычный промт: используется, если перевод не удался или
 # вернулся на русском. Движение без семантики лучше, чем <unk>-шум в T5.
@@ -153,15 +170,16 @@ def _payload_base():
 def _translate_all(items):
     """Переводит промты с кэшем по усечённой строке. Возвращает список EN-промтов.
 
-    Кэш по `prompt.strip()[:500]` безопасен: ровно эта строка уходит в LTX
-    (там промт тоже режется до 500 симв.).
+    Кэш по `prompt.strip()[:500]` безопасен: ровно эта строка уходит в LTX.
+    К каждому переводу добавляется якорь согласованности (_MOTION_SUFFIX) —
+    против дрифта/исчезновения персонажа.
     """
     cache = {}
     translated = []
     for _, prompt in items:
         p = (prompt or "").strip()[:500]
         if p not in cache:
-            cache[p] = _translate_en(p)
+            cache[p] = (_translate_en(p) + _MOTION_SUFFIX)[:600]
         translated.append(cache[p])
     return translated
 
@@ -197,12 +215,12 @@ def _force_payload(items):
 _KERNEL_TEMPLATE = """# -*- coding: utf-8 -*-
 # Автогенерируемый runner: батч-оживление кадров LTX-Video (+ RIFE 30→60 fps).
 # Пушится из CI, кадры вшиты в PAYLOAD как base64-JPEG.
-import base64, glob, io, json, os, subprocess, sys, time
+import base64, io, json, os, subprocess, sys, time
 import numpy as np
 import torch
 from PIL import Image
 
-PAYLOAD = json.loads(r'''__PAYLOAD__''')
+PAYLOAD = json.loads(base64.b64decode(r'''__PAYLOAD__''').decode("utf-8"))
 
 def log(*a):
     print(*a, flush=True)
@@ -224,8 +242,12 @@ except ImportError:
     PIPE_NAME = "LTXConditionPipeline"
 log("pipeline:", PIPE_NAME)
 
+# Усилен против исчезновения персонажа: LTX без таких запретов склонен
+# «растворять» героя и придумывать новые объекты посреди клипа.
 NEG = ("blurry, low quality, watermark, text, jpeg artifacts, ugly, "
-       "deformed, distorted, worst quality")
+       "deformed, distorted, worst quality, "
+       "character disappears, empty scene, fade to black, "
+       "morphing, changing identity, new objects appearing")
 
 def encode(frames, fps, path):
     import imageio.v2 as imageio
@@ -343,13 +365,21 @@ for idx, item in enumerate(PAYLOAD["frames"]):
         img = Image.open(io.BytesIO(base64.b64decode(item["img_b64"]))).convert("RGB")
         img = cover_crop(img, PAYLOAD["width"], PAYLOAD["height"])
         gen = torch.Generator(device="cuda").manual_seed(PAYLOAD["seed"] + idx)
-        video = pipe(image=img, prompt=item["prompt"], negative_prompt=NEG,
-                     width=PAYLOAD["width"], height=PAYLOAD["height"],
-                     num_frames=PAYLOAD["num_frames"],
-                     num_inference_steps=PAYLOAD["steps"],
-                     guidance_scale=PAYLOAD["guidance"],
-                     generator=gen,
-                     callback_on_step_end=_step_cb).frames[0]
+        call = dict(image=img, prompt=item["prompt"], negative_prompt=NEG,
+                    width=PAYLOAD["width"], height=PAYLOAD["height"],
+                    num_frames=PAYLOAD["num_frames"],
+                    num_inference_steps=PAYLOAD["steps"],
+                    guidance_scale=PAYLOAD["guidance"],
+                    generator=gen,
+                    callback_on_step_end=_step_cb)
+        # decode_timestep/noise — штатная рекомендация LTX против «шумных»
+        # переходов и деградации ближе к концу клипа. В старых diffusers
+        # аргумента нет — падаем на вызов без него.
+        try:
+            video = pipe(decode_timestep=0.05, decode_noise_scale=0.025,
+                         **call).frames[0]
+        except TypeError:
+            video = pipe(**call).frames[0]
         fps = PAYLOAD["fps_out"]
         if PAYLOAD["rife"]:
             try:
@@ -380,8 +410,9 @@ log("Готово:", sum(1 for r in results if r["ok"]), "из", len(results))
 
 
 def _kernel_code(payload):
-    return _KERNEL_TEMPLATE.replace("__PAYLOAD__",
-                                    json.dumps(payload, ensure_ascii=False))
+    data = json.dumps(payload, ensure_ascii=False)
+    token = base64.b64encode(data.encode("utf-8")).decode("ascii")
+    return _KERNEL_TEMPLATE.replace("__PAYLOAD__", token)
 
 
 # ---------- Push / poll / pull ----------
@@ -485,9 +516,9 @@ def animate_scenes_batch(items, out_dir):
     items — список кортежей (image_path, prompt).
     Возвращает список путей к mp4 (или None для неоживлённых сцен).
 
-    Тайминги при 6 кадрах и steps=24: модель ~4 мин + генерация ~3 мин/кадр
-    + RIFE ~1 мин/кадр ≈ 28–30 мин на всё. Против ~17 мин на каждый
-    отдельный запуск ядра (6 × 17 = 102 мин) — выигрыш ~3.5x.
+    Тайминги при 6 кадрах и steps=32: модель ~4 мин + генерация ~4 мин/кадр
+    + RIFE ~1 мин/кадр ≈ 32–35 мин на всё. Против ~17 мин на каждый
+    отдельный запуск ядра (6 × 17 = 102 мин) — выигрыш ~3x.
     """
     if not items:
         return []
