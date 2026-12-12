@@ -1,0 +1,77 @@
+name: Upload LTX-Video to Kaggle Dataset
+
+on:
+  workflow_dispatch:
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install huggingface_hub kaggle
+
+      - name: Download model from HuggingFace
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+
+          out_dir = "ltx-video-097"
+          os.makedirs(out_dir, exist_ok=True)
+
+          snapshot_download(
+              repo_id="Lightricks/LTX-Video-0.9.7-distilled",
+              local_dir=out_dir,
+              local_dir_use_symlinks=False,
+              token=os.environ.get("HF_TOKEN") or None,
+          )
+          print("Модель скачана в", out_dir)
+          PY
+          du -sh ltx-video-097
+
+      - name: Create dataset-metadata.json
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+        run: |
+          python - <<'PY'
+          import json, os
+          username = os.environ["KAGGLE_USERNAME"]
+          slug = "ltx-video-097-distilled"
+          meta = {
+              "title": "LTX-Video 0.9.7 distilled",
+              "id": f"{username}/{slug}",
+              "licenses": [{"name": "apache-2.0"}],
+              "isPrivate": True,
+              "subtitle": "LTX-Video 0.9.7 distilled weights for Kaggle kernels"
+          }
+          with open("ltx-video-097/dataset-metadata.json", "w") as f:
+              json.dump(meta, f, indent=2)
+          print("Metadata создана для", meta["id"])
+          PY
+
+      - name: Upload to Kaggle
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          kaggle datasets create -p ltx-video-097 --dir-mode zip \
+            || kaggle datasets version -p ltx-video-097 -m "Automated upload from GitHub Actions" --dir-mode zip
+
+      - name: Show dataset URL
+        run: |
+          echo "Готово. Датасет доступен:"
+          echo "https://www.kaggle.com/datasets/${{ secrets.KAGGLE_USERNAME }}/ltx-video-097-distilled"
