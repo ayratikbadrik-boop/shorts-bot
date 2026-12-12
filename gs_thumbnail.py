@@ -9,6 +9,18 @@ from gs_clips import _cover_crop
 from gs_config import THUMB_H, THUMB_MAX_BYTES, THUMB_ON, THUMB_TEXT, THUMB_W
 
 
+def _log_if_oversize(path, tag):
+    # FIX: если даже на q=55 файл > лимита — TG/YouTube его отклонят.
+    # Раньше это проходило молча и выяснялось только по факту отказа.
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size > THUMB_MAX_BYTES:
+        print(f"{tag}: {size // 1024} КБ > лимита {THUMB_MAX_BYTES // 1024} КБ — "
+              f"TG/YouTube могут отклонить")
+
+
 def _thumb_from_scene(img0_path, tmp, bias=0.20):
     try:
         with Image.open(img0_path) as im:
@@ -30,6 +42,7 @@ def _thumb_from_scene(img0_path, tmp, bias=0.20):
         while os.path.getsize(path) > THUMB_MAX_BYTES and q > 55:
             q -= 8
             rgb.save(path, "JPEG", quality=q, optimize=True)
+        _log_if_oversize(path, "Обложка из img0")
         print(f"Обложка из первого кадра: {path}")
         return path
     except Exception as e:
@@ -64,6 +77,7 @@ def make_thumbnail(topic, char, master, style, tmp, fallback_image=None):
             while os.path.getsize(path) > THUMB_MAX_BYTES and q > 55:
                 q -= 8
                 rgb.save(path, "JPEG", quality=q, optimize=True)
+            _log_if_oversize(path, "Обложка (Alice)")
             print(f"Обложка: {path}")
             return path
         except Exception as e:
@@ -129,6 +143,7 @@ def _add_thumb_caption(src_jpg, dst_dir, caption_text, tag="ru"):
         while os.path.getsize(out) > THUMB_MAX_BYTES and q > 55:
             q -= 8
             rgb.save(out, "JPEG", quality=q, optimize=True)
+        _log_if_oversize(out, f"Обложка с подписью ({tag})")
         print(f"Обложка с подписью: {out}")
         return out
     except Exception as e:
