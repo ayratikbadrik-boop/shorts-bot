@@ -8,17 +8,9 @@
 # через RIFE. Модель грузится в ядре один раз, поэтому батч из 6 кадров
 # занимает ~30–35 мин против ~17 мин на каждую сцену отдельными запусками.
 #
-# Механика пуша: кадры сжимаются в JPEG и вшиваются в код ядра как base64
-# (Kaggle ограничивает размер исходника ядра — есть каскад качества:
-# 85/896 → 75/768 → 65/640, пока payload не уложится в бюджет).
-# Ядро кладёт clip{i}.mp4 + batch_result.json в /kaggle/working,
-# раннер скачивает output и раскладывает файлы по out_dir.
-#
-# Против дрифта персонажа (LTX уходит от исходного кадра):
-#   - кадры 97 вместо 121 — дрифт копится во времени, клип лупится в сборке;
-#   - к промту добавляется якорь согласованности (_MOTION_SUFFIX);
-#   - в negative-prompt добавлены исчезновение/метаморфозы;
-#   - decode_timestep=0.05 / decode_noise_scale=0.025 (рекомендация LTX).
+# Механика пуша: кадры сжимаются в JPEG и вшиваются в код ядра как base64.
+# Каскад качества подбирается по фактическому размеру кода ядра, а не по
+# эмпирическому бюджету base64 (см. _build_payload).
 #
 # Переменные окружения (читает РАННЕР, значения вшиваются в payload):
 #   KAGGLE_I2V_STEPS   — шаги диффузии (дефолт 40)
@@ -26,50 +18,35 @@
 #   KAGGLE_GUIDANCE    — guidance_scale LTX (дефолт 3.0)
 #   KAGGLE_MAX_WAIT_MIN— окно ожидания ядра (дефолт 45)
 #   KAGGLE_KERNEL_SLUG — слаг ядра (дефолт shorts-i2v-runner)
+#   KAGGLE_MODEL_DATASET — (опц.) user/slug датасета с весами LTX
+#                          (экономит ~5–10 мин на загрузке модели)
 #   KAGGLE_USERNAME / KAGGLE_KEY — доступ (KaggleSkipped, если пусто)
-#
-# Промты переводятся на английский (YandexGPT) ДО вшивания: кириллица в
-# LTX даёт <unk>-артефакты в видео. Перевод кэшируется по хэшу промта.
-# Если перевод вернул кириллицу (LLM иногда эхоит вход), откатываемся на
-# англоязычный дефолт — иначе весь смысл перевода теряется.
 
 import base64, io, json, os, re, shutil, sys, tempfile, time
 from PIL import Image
 
 # ---------- Конфиг ядра ----------
 
-KERNEL_MODEL = "Lightricks/LTX-Video-0.9.7-distilled"   # distilled: быстрее на равных шагах
-KERNEL_W, KERNEL_H = 480, 832          # портрет 9:16-ish, кратно 32
-# 97 = 8k+1 (~3.2 с на 30 fps). Дрифт LTX копится во времени: последние
-# полторы секунды 121-кадрового клипа самые «плывущие». Клип всё равно
-# лупится в build_anim_clip до длительности сцены — визуально не теряем.
+KERNEL_MODEL = "Lightricks/LTX-Video-0.9.7-distilled"
+KERNEL_W, KERNEL_H = 480, 832
 KERNEL_NUM_FRAMES = 97
 KERNEL_FPS_OUT = 30
 KERNEL_FPS_RIFE = 60
 KERNEL_SEED = 42
-PAYLOAD_BUDGET = 700_000               # бюджет payload в байтах до вшивания
 
 # Лимит исходника ядра у Kaggle ~1 МБ; держим запас до ~950 КБ.
 CODE_HARD_LIMIT = 950_000
 
-# Каскад сжатия кадров: (качество JPEG, большая сторона)
+# Каскад сжатия кадров: (качество JPEG, большая сторона).
 _FRAME_QUALITY_TIERS = [(85, 896), (75, 768), (65, 640), (60, 560)]
 
-# Якорь согласованности: LTX слушает промт сильнее, чем исходный кадр.
-# Художественный промт сцены («из тарелки звучат ноты») провоцирует модель
-# додумывать объекты — персонаж при этом расплывается и исчезает. Якорь
-# удерживает сцену целостной и не мешает естественному движению.
 _MOTION_SUFFIX = (", the scene stays consistent, the character remains in "
                   "the frame, subtle natural movement, smooth slow camera "
                   "motion, no new objects appear")
 
-# Дефолтный англоязычный промт: используется, если перевод не удался или
-# вернулся на русском. Движение без семантики лучше, чем <unk>-шум в T5.
 _DEFAULT_ANIM_PROMPT = ("gentle cartoon animation, subtle character movement, "
                         "smooth motion, cinematic, high quality")
 
-# Детектор кириллицы в ответе перевода. Старый баг: LLM отвечал эхом на
-# входе, проверка длины пропускала, в T5-энкодер уезжали <unk>-токены.
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
 
@@ -78,18 +55,24 @@ class KaggleSkipped(Exception):
 
 
 def _env_int(name, default):
-    raw = (os.getenv(name) or "").strip()
+    # FIX: срезаем кавычки/пробелы как в gs_publish._env_int. Раньше
+    # KAGGLE_I2V_STEPS='"40"' уезжал в дефолт с ложным WARN.
+    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
+    if not raw:
+        return default
     try:
-        return int(raw) if raw else default
+        return int(raw)
     except ValueError:
         print(f"{name}={raw!r} не число — использую {default}")
         return default
 
 
 def _env_float(name, default):
-    raw = (os.getenv(name) or "").strip()
+    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
+    if not raw:
+        return default
     try:
-        return float(raw) if raw else default
+        return float(raw)
     except ValueError:
         print(f"{name}={raw!r} не число — использую {default}")
         return default
@@ -98,13 +81,6 @@ def _env_float(name, default):
 # ---------- Перевод промта RU→EN ----------
 
 def _translate_en(text):
-    """RU-промт → EN через YandexGPT. Латиница/пустышка проходит как есть.
-
-    Перевод нужен, потому что кириллица в текстовом энкодере LTX даёт
-    <unk> в видеоряду. Если перевод не удался ИЛИ вернул кириллицу
-    (LLM иногда эхоит вход), подставляем англоязычный дефолт — иначе
-    весь смысл перевода теряется.
-    """
     if not text or all(ord(c) < 128 for c in text):
         return text
     api_key = (os.getenv("YANDEX_API_KEY") or "").strip()
@@ -140,7 +116,6 @@ def _translate_en(text):
 # ---------- Сжатие кадров для payload ----------
 
 def _frame_b64(path, max_side, quality):
-    """Кадр → JPEG → base64. Ресайз только вниз, пропорции сохраняются."""
     with Image.open(path) as im:
         img = im.convert("RGB")
         w, h = img.size
@@ -152,12 +127,26 @@ def _frame_b64(path, max_side, quality):
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _payload_base():
-    """Общие поля payload. Один источник для _build_payload и _force_payload,
-    чтобы guidance/rife/steps не разъезжались между каскадом и аварийным путём.
+def _model_local_dir():
+    """OPT: путь к весам модели, если они залиты как Kaggle Dataset.
+    Позволяет не качать ~5 ГБ с HF при каждом запуске ядра.
+
+    Конвенция: датасет <user>/<slug>, файлы модели лежат в корне
+    датасета → /kaggle/input/<slug>/. Если у вас другая раскладка —
+    задайте KAGGLE_MODEL_DIR с точным путём внутри /kaggle/input/.
     """
+    override = (os.getenv("KAGGLE_MODEL_DIR") or "").strip()
+    if override:
+        return override
+    ds = (os.getenv("KAGGLE_MODEL_DATASET") or "").strip()
+    if not ds:
+        return None
+    return f"/kaggle/input/{ds.split('/')[-1]}"
+
+
+def _payload_base():
     rife = (os.getenv("KAGGLE_RIFE") or "1").lower() not in ("0", "off", "no", "false")
-    return {
+    payload = {
         "model": KERNEL_MODEL, "width": KERNEL_W, "height": KERNEL_H,
         "num_frames": KERNEL_NUM_FRAMES,
         "steps": _env_int("KAGGLE_I2V_STEPS", 40),
@@ -165,20 +154,13 @@ def _payload_base():
         "seed": KERNEL_SEED,
         "fps_out": KERNEL_FPS_OUT, "fps_rife": KERNEL_FPS_RIFE, "rife": rife,
     }
+    local_dir = _model_local_dir()
+    if local_dir:
+        payload["local_model_dir"] = local_dir
+    return payload
 
 
 def _translate_all(items):
-    """Переводит промты с кэшем по усечённой строке. Возвращает список EN-промтов.
-
-    Кэш по `prompt.strip()[:500]` безопасен: ровно эта строка уходит в LTX.
-    К каждому переводу добавляется якорь согласованности (_MOTION_SUFFIX) —
-    против дрифта/исчезновения персонажа.
-
-    FIX: суффикс добавляется ПОСЛЕ обрезки перевода, а не вместе с ним.
-    Раньше `(_translate_en(p) + _MOTION_SUFFIX)[:600]` на длинном переводе
-    (450+ символов) отрезал хвост якоря, и anti-drift ослаблялся. Теперь
-    перевод режется до 460, суффикс (~140 симв.) идёт целиком.
-    """
     cache = {}
     translated = []
     for _, prompt in items:
@@ -190,25 +172,37 @@ def _translate_all(items):
 
 
 def _build_payload(items):
-    """Каскад качества до бюджета. Возвращает payload с переводами промтов."""
+    """Каскад качества по фактическому размеру кода ядра.
+
+    FIX: раньше сравнивали PAYLOAD_BUDGET=700 КБ с суммой base64-строк
+    кадров. После json.dumps + base64.encode всего payload (ещё +33%
+    к base64) реальный размер кода ядра ~953 КБ — уже выше CODE_HARD_LIMIT
+    (950 КБ). То есть каскад никогда не выигрывал, всегда срабатывал
+    _force_payload с минимальным качеством. Теперь кодируем код ядра
+    целиком на каждом tier и сравниваем с лимитом напрямую.
+
+    Возвращает (payload, code) — code уже собран, чтобы не кодировать
+    base64 дважды.
+    """
     translated = _translate_all(items)
     base = _payload_base()
     payload = None
+    code = None
     for q, side in _FRAME_QUALITY_TIERS:
         frames = [{"img_b64": _frame_b64(p, side, q), "prompt": tp}
                   for (p, _), tp in zip(items, translated)]
-        total = sum(len(f["img_b64"]) for f in frames)
         payload = dict(base, frames=frames)
-        if total <= PAYLOAD_BUDGET:
-            print(f"Kaggle: payload {total // 1024} КБ (JPEG q{q}, сторона {side})")
-            return payload
-        print(f"Kaggle: payload {total // 1024} КБ не влез в бюджет — жму сильнее")
-    print("Kaggle: даже минимальное качество не уложилось — беру последний tier как есть")
-    return payload
+        code = _kernel_code(payload)
+        size = len(code)
+        if size <= CODE_HARD_LIMIT:
+            print(f"Kaggle: код ядра {size // 1024} КБ (JPEG q{q}, сторона {side})")
+            return payload, code
+        print(f"Kaggle: код ядра {size // 1024} КБ > {CODE_HARD_LIMIT // 1024} КБ — жму сильнее")
+    print("Kaggle: минимальный tier не влез — беру последний как есть")
+    return payload, code
 
 
 def _force_payload(items):
-    """Аварийный payload: минимальный уровень качества, без каскада."""
     translated = _translate_all(items)
     frames = [{"img_b64": _frame_b64(p, 560, 60), "prompt": tp}
               for (p, _), tp in zip(items, translated)]
@@ -219,7 +213,6 @@ def _force_payload(items):
 
 _KERNEL_TEMPLATE = """# -*- coding: utf-8 -*-
 # Автогенерируемый runner: батч-оживление кадров LTX-Video (+ RIFE 30→60 fps).
-# Пушится из CI, кадры вшиты в PAYLOAD как base64-JPEG.
 import base64, io, json, os, subprocess, sys, time
 import numpy as np
 import torch
@@ -234,10 +227,30 @@ log("GPU:", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "Н�
 log(f"конфиг: steps={PAYLOAD['steps']} frames={PAYLOAD['num_frames']} "
     f"{PAYLOAD['width']}x{PAYLOAD['height']} RIFE={'вкл' if PAYLOAD['rife'] else 'выкл'}")
 
-subprocess.run([sys.executable, "-m", "pip", "install", "-q",
-                "diffusers", "transformers", "accelerate",
-                "imageio", "imageio-ffmpeg", "sentencepiece"],
-               check=False)
+# FIX: ставим только отсутствующие пакеты. Раньше pip install без пина
+# мог перетереть предустановленные в образе Kaggle версии diffusers,
+# и сигнатура decode_timestep или имя LTXImageToVideoPipeline расходились
+# с кодом. Теперь — минимум изменений.
+def _has(name):
+    try:
+        __import__(name)
+        return True
+    except ImportError:
+        return False
+
+_need = [pkg for pkg, mod in [
+    ("diffusers", "diffusers"),
+    ("transformers", "transformers"),
+    ("accelerate", "accelerate"),
+    ("imageio", "imageio"),
+    ("imageio-ffmpeg", "imageio_ffmpeg"),
+    ("sentencepiece", "sentencepiece"),
+] if not _has(mod)]
+if _need:
+    log("устанавливаю:", _need)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *_need], check=False)
+else:
+    log("все пакеты уже в образе Kaggle")
 
 try:
     from diffusers import LTXImageToVideoPipeline as PipeCls
@@ -247,8 +260,6 @@ except ImportError:
     PIPE_NAME = "LTXConditionPipeline"
 log("pipeline:", PIPE_NAME)
 
-# Усилен против исчезновения персонажа: LTX без таких запретов склонен
-# «растворять» героя и придумывать новые объекты посреди клипа.
 NEG = ("blurry, low quality, watermark, text, jpeg artifacts, ugly, "
        "deformed, distorted, worst quality, "
        "character disappears, empty scene, fade to black, "
@@ -264,11 +275,6 @@ def encode(frames, fps, path):
     return path
 
 def cover_crop(img, tw, th):
-    \"\"\"Ресайз с сохранением пропорций + центральный кроп до (tw, th).
-
-    Без этого img.resize((tw, th)) растягивает картинку: 9:16 (0.5625)
-    и 480:832 (0.5769) не совпадают — горизонтальная растяжка на ~2.5%.
-    \"\"\"
     scale = max(tw / img.width, th / img.height)
     nw = max(tw, int(round(img.width * scale)))
     nh = max(th, int(round(img.height * scale)))
@@ -318,7 +324,6 @@ def _to_t(img):
     return torch.from_numpy(arr).permute(2, 0, 1)[None].cuda()
 
 def rife_2x(frames):
-    \"\"\"Между каждой парой соседних кадров генерируем средний: 30 -> 60 fps.\"\"\"
     m = _get_rife()
     out = [frames[0]]
     for a, b in zip(frames[:-1], frames[1:]):
@@ -332,13 +337,17 @@ def rife_2x(frames):
 # ---------------- Основной цикл ----------------
 
 t0 = time.time()
-log("загружаю модель", PAYLOAD["model"], "...")
-pipe = PipeCls.from_pretrained(PAYLOAD["model"], torch_dtype=torch.float16)
 
-# Пытаемся держать модель целиком на GPU (быстрее). Если не помещается
-# (T4 = 14.5 ГиБ, полный пайплайн в fp16 бывает ~15 ГиБ) — падаем обратно
-# на enable_model_cpu_offload: компоненты держатся в RAM и переезжают на
-# GPU только на время шага. Медленнее, но гарантированно работает.
+# OPT: если веса LTX залиты как Kaggle Dataset, грузим локально —
+# экономит ~5–10 минут на загрузке с HF при каждом запуске.
+model_path = PAYLOAD.get("local_model_dir") or PAYLOAD["model"]
+if PAYLOAD.get("local_model_dir") and not os.path.isdir(PAYLOAD["local_model_dir"]):
+    log(f"local_model_dir {PAYLOAD['local_model_dir']} не найден — "
+        f"fallback на {PAYLOAD['model']}")
+    model_path = PAYLOAD["model"]
+log("загружаю модель", model_path, "...")
+pipe = PipeCls.from_pretrained(model_path, torch_dtype=torch.float16)
+
 try:
     pipe.to("cuda")
     log(f"модель полностью на GPU за {time.time() - t0:.0f} c")
@@ -348,7 +357,7 @@ except Exception as e:
             f"перезагружаю с model_cpu_offload")
         del pipe
         torch.cuda.empty_cache()
-        pipe = PipeCls.from_pretrained(PAYLOAD["model"], torch_dtype=torch.float16)
+        pipe = PipeCls.from_pretrained(model_path, torch_dtype=torch.float16)
         pipe.enable_model_cpu_offload()
         log(f"модель с CPU-offload за {time.time() - t0:.0f} c")
     else:
@@ -377,9 +386,6 @@ for idx, item in enumerate(PAYLOAD["frames"]):
                     guidance_scale=PAYLOAD["guidance"],
                     generator=gen,
                     callback_on_step_end=_step_cb)
-        # decode_timestep/noise — штатная рекомендация LTX против «шумных»
-        # переходов и деградации ближе к концу клипа. В старых diffusers
-        # аргумента нет — падаем на вызов без него.
         try:
             video = pipe(decode_timestep=0.05, decode_noise_scale=0.025,
                          **call).frames[0]
@@ -440,6 +446,12 @@ def _api():
 
 def _push_kernel(api, user, slug, code):
     with tempfile.TemporaryDirectory() as kd:
+        # OPT: если задан KAGGLE_MODEL_DATASET — подключаем его как источник.
+        # Ядро увидит веса в /kaggle/input/<slug>/ без загрузки с HF.
+        dataset_sources = []
+        ds = (os.getenv("KAGGLE_MODEL_DATASET") or "").strip()
+        if ds:
+            dataset_sources.append(ds)
         meta = {
             "id": f"{user}/{slug}",
             "licenses": [{"name": "apache-2.0"}],
@@ -450,7 +462,7 @@ def _push_kernel(api, user, slug, code):
             "code_file": "runner.py",
             "kernel_type": "script",
             "competition_sources": [],
-            "dataset_sources": [],
+            "dataset_sources": dataset_sources,
             "model_sources": [],
             "kernel_sources": [],
         }
@@ -475,14 +487,6 @@ def _push_kernel(api, user, slug, code):
 
 
 def _extract_status(st):
-    """Достаёт строку статуса из любого формата ответа kernels_status().
-
-    Разные версии пакета kaggle возвращают: dict с полем 'status',
-    объект с атрибутом .status, или enum. Все варианты сводим к строке
-    в нижнем регистре — раньше код вызывал .lower() прямо на объекте
-    KernelWorkerStatus и падал с AttributeError, вылетая из цикла
-    ожидания (ядро при этом продолжало работать впустую).
-    """
     if st is None:
         return ""
     if isinstance(st, dict):
@@ -491,22 +495,22 @@ def _extract_status(st):
         st = getattr(st, "status", st)
     if st is None:
         return ""
-    if hasattr(st, "value"):          # enum → его строковое значение
+    if hasattr(st, "value"):
         st = st.value
     return str(st).strip().lower()
 
 
 def _dump_kernel_log(api, user, slug, tail_chars=3000):
-    """FIX: при статусе error вытягиваем хвост лога ядра для диагностики.
-
-    kernels_output кладёт в dst все файлы из /kaggle/working, включая
-    runner.log (Kaggle обычно отдаёт stdout как runner.log). Если файла
-    нет или API упал — просто печатаем, что не удалось. Это диагностика,
-    не влияет на основной поток (мы всё равно уходим в RuntimeError).
+    """FIX: при error/таймауте тянем хвост лога + batch_result.json.
+    batch_result содержит per-clip ошибки — раньше они были видны
+    только если ядро дошло до записи файла, а на error-статусе мы
+    сюда попадали без этого контекста.
     """
     try:
         with tempfile.TemporaryDirectory() as td:
             api.kernels_output(user, slug, path=td)
+            # хвост лога
+            log_found = False
             for name in ("runner.log", "log.txt", "output.log"):
                 p = os.path.join(td, name)
                 if os.path.exists(p):
@@ -514,9 +518,24 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
                         tail = f.read()[-tail_chars:]
                     print(f"Kaggle: хвост лога ядра ({name}, последние "
                           f"{tail_chars} симв.):\n{tail}")
-                    return
-            print(f"Kaggle: лог ядра не найден среди output (файлы: "
-                  f"{os.listdir(td)[:20]})")
+                    log_found = True
+                    break
+            if not log_found:
+                print(f"Kaggle: лог ядра не найден среди output (файлы: "
+                      f"{os.listdir(td)[:20]})")
+            # per-clip ошибки
+            br = os.path.join(td, "batch_result.json")
+            if os.path.exists(br):
+                try:
+                    with open(br, encoding="utf-8") as f:
+                        data = json.load(f)
+                    fails = [r for r in data.get("results", []) if not r.get("ok")]
+                    if fails:
+                        print("Kaggle: ошибки клипов из batch_result.json:")
+                        for r in fails:
+                            print(f"  clip{r.get('i')}: {r.get('err')}")
+                except Exception as e:
+                    print(f"Kaggle: batch_result.json не прочитался ({e})")
     except Exception as e:
         print(f"Kaggle: лог ядра вытянуть не удалось "
               f"({type(e).__name__}: {str(e)[:120]})")
@@ -525,25 +544,18 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
 def _wait_kernel(api, user, slug, deadline_min):
     """Пулинг статуса ядра. Возвращает 'complete' / 'error' / 'timeout'.
 
-    Разные версии kaggle: kernels_status('user/slug') или
-    kernels_status(user, slug) — пробуем оба формата.
-    409 при статус-запросе — сервер занят предыдущей версией ядра,
-    ждём дальше. Любая ошибка статуса не прерывает ожидание: ядро
-    может нормально дойти до complete, даже если API флапает.
-
-    Статусы 'cancel_acknowledged'/'cancel_requested' ловим подстрокой
-    'cancel' — после .lower() там подчёркивания, которых нет в точном
-    сравнении.
+    FIX: порядок проверок — сначала error/cancel, потом complete.
+    Иначе гипотетический статус 'complete_with_errors' уйдёт в success.
     """
     t0 = time.time()
-    budget = deadline_min * 60
+    budget = max(60, deadline_min * 60)
     last_status = ""
     while time.time() - t0 < budget:
         try:
             try:
-                st = api.kernels_status(f"{user}/{slug}")   # новые версии kaggle
+                st = api.kernels_status(f"{user}/{slug}")
             except TypeError:
-                st = api.kernels_status(user, slug)          # старые версии kaggle
+                st = api.kernels_status(user, slug)
             status = _extract_status(st)
         except Exception as e:
             msg = str(e)
@@ -556,13 +568,13 @@ def _wait_kernel(api, user, slug, deadline_min):
         if status and status != last_status:
             print(f"Kaggle: статус ядра — {status}")
             last_status = status
-        if "complete" in status:
-            return "complete"
+        # FIX: сначала ошибки/отмены — иначе 'complete_*' с ошибкой
+        # может пройти как успех.
         if "error" in status or "cancel" in status:
-            # FIX: на ошибке вытягиваем лог ядра — иначе в run.log
-            # остаётся только «ядро завершилось со статусом error».
             _dump_kernel_log(api, user, slug)
             return "error"
+        if "complete" in status:
+            return "complete"
         time.sleep(20)
     return "timeout"
 
@@ -575,22 +587,12 @@ def _pull_output(api, user, slug, dst):
 # ---------- Публичный API ----------
 
 def animate_scenes_batch(items, out_dir):
-    """Батч-оживление: ОДИН запуск ядра обрабатывает все кадры.
-
-    items — список кортежей (image_path, prompt).
-    Возвращает список путей к mp4 (или None для неоживлённых сцен).
-
-    Тайминги при 6 кадрах и steps=24: модель ~4 мин + генерация ~3 мин/кадр
-    + RIFE ~1 мин/кадр ≈ 25–30 мин на всё. Против ~17 мин на каждый
-    отдельный запуск ядра (6 × 17 = 102 мин) — выигрыш ~3–4x.
-    """
     if not items:
         return []
     api, user = _api()
     slug = (os.getenv("KAGGLE_KERNEL_SLUG") or "shorts-i2v-runner").strip()
 
-    payload = _build_payload(items)
-    code = _kernel_code(payload)
+    payload, code = _build_payload(items)
     if len(code) > CODE_HARD_LIMIT:
         print(f"Kaggle: исходник ядра {len(code) // 1024} КБ > "
               f"{CODE_HARD_LIMIT // 1024} КБ — сжимаю кадры до минимума (q60/560)")
@@ -602,7 +604,9 @@ def animate_scenes_batch(items, out_dir):
                 f"{CODE_HARD_LIMIT // 1024} КБ — слишком много или больших кадров в батче")
     _push_kernel(api, user, slug, code)
 
-    deadline_min = _env_int("KAGGLE_MAX_WAIT_MIN", 45)
+    # FIX: max(1, ...) — при KAGGLE_MAX_WAIT_MIN=0 раньше был мгновенный
+    # timeout (бюджет 0, цикл не выполняется ни разу).
+    deadline_min = max(1, _env_int("KAGGLE_MAX_WAIT_MIN", 45))
     status = _wait_kernel(api, user, slug, deadline_min)
     if status != "complete":
         raise RuntimeError(f"ядро завершилось со статусом {status} "
@@ -639,11 +643,6 @@ def animate_scenes_batch(items, out_dir):
 
 
 def animate_kaggle(image_path, prompt, out):
-    """Оживление одной сцены — обёртка над батчем (совместимость со старым кодом).
-
-    Вызывающий код в gs_clips.py продолжает вызывать animate_kaggle без правок.
-    Для оживления ВСЕХ сцен одним ядром используйте animate_scenes_batch.
-    """
     out_dir = os.path.dirname(out) or "."
     res = animate_scenes_batch([(image_path, prompt)], out_dir)
     if res and res[0]:
