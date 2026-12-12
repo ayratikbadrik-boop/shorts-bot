@@ -138,10 +138,21 @@ def _render_scene(clip, path):
     # crf 14, а финальную сборку потом всё равно делает RENDER_PRESET.
     # Менять здесь пресет вслед за env не нужно — это замедлит все сцены
     # без выигрыша в качестве (финальная сборка всё равно пережмёт).
+    #
+    # audio=False — принципиально. Звук промежуточных scene_i.mp4 НИКТО не
+    # использует: в _build_video аудио приходит только из микса (mix_wav),
+    # а голос собирается в _build_audio_mix_sidechain из _wav_path клипов.
+    # Зато запись аудио moviepy была источником краша с анимированной сценой:
+    # когда длительность composite-клипа (задаётся видео с Kaggle, 121 кадр /
+    # 30 fps = 4.033 с) хоть на волосок больше длительности голосового wav,
+    # ffmpeg-ридер аудио доходит до конца файла, закрывает процесс, а следующий
+    # chunk-чтение падает с AttributeError: 'NoneType' object has no attribute
+    # 'stdout'. Отключение звука убирает весь этот путь — и заодно ускоряет
+    # рендер сцен.
     try:
         clip.write_videofile(
-            path, fps=RENDER_FPS, codec="libx264", audio_codec="aac",
-            audio_bitrate="192k", preset="veryfast", threads=os.cpu_count(),
+            path, fps=RENDER_FPS, codec="libx264",
+            audio=False, preset="veryfast", threads=os.cpu_count(),
             ffmpeg_params=["-crf", "14", "-pix_fmt", "yuv420p"],
             logger=None)
     finally:
@@ -334,7 +345,7 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
     head = "".join(labels)
     # amix без normalize делит громкость на число входов; dropout_transition
     # =100000 отключает перенормировку посреди ролика, volume=n_in возвращает
-    # полный уровень. Тот же результат, что у normalize=0, на любой версии.
+    # полный уровень. Тот же результат, что и у normalize=0, на любой версии.
     expr = (f"{prefix}{head}"
             f"amix=inputs={n_in}:duration=longest:dropout_transition=100000[mix];"
             f"[mix]volume={n_in},{tail_f}")
