@@ -1,25 +1,15 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# Ken Burns теперь делает still-motion (субпиксельный зум/пан с easing),
-# а не «сырой» ffmpeg zoompan. Это убирает остаточную дрожь на медленных
-# движениях. Поверх базы по-прежнему накладываются субтитры/плашки/водяной знак.
-#
-# По таймингам первого прогона: 143 с на сцену — слишком долго для 2 ядер
-# CI. Причина — дефолтный temp_scale_factor=4 (картинка растягивается
-# в 4 раза перед zoompan). Выставлен 2: примерно вдвое быстрее, плавность
-# сохраняют easing и финальный даунскейл. Если появится дрожь — вернуть 4.
-#
 # Правки этого прохода:
 # 1. _sanitize_prompt: добавлен .strip() в конце — после удаления годов
 #    оставались ведущие/хвостовые пробелы (re.sub(r"\s{2,}") их не ловит).
-# 2. Добавлен reset_still_motion_fails() — для тестов и длительных процессов,
-#    где счётчик _STILL_MOTION_FAILS не должен накапливаться между прогонами.
-# 3. _prepare_audio: в except вычищаются осиротевшие vo*.wav/mp3, если
-#    trim/AudioFileClip упали после успешного tts().
-# 4. Комментарий у импорта USE_KAGGLE: должен быть в gs_config.py как
-#    USE_KAGGLE = _flag("USE_KAGGLE", "on"), иначе модуль не импортируется.
-# 5. Комментарий про monkey-patch close() и moviepy 1.x/2.x.
+# 2. Добавлен reset_still_motion_fails() — для тестов и длительных процессов.
+# 3. _prepare_audio: в except вычищаются осиротевшие vo*.wav/mp3.
+# 4. _try_kaggle_anim / _try_space_anim вынесены из animate_first_scene.
+# 5. _tease_from_timing вынесена из _build_overlays и build_anim_clip.
+# 6. _zoompan_base_ffmpeg вынесена из _zoompan_base.
+# 7. USE_KAGGLE импортируется из gs_config (там теперь объявлен).
 
 import hashlib, json, os, re, shutil, subprocess, time
 import numpy as np
@@ -37,9 +27,8 @@ except ImportError:
 from gs_api import _flux_safe
 from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
-# ВАЖНО: USE_KAGGLE должен быть объявлен в gs_config.py:
+# ВАЖНО: USE_KAGGLE объявлен в gs_config.py:
 #   USE_KAGGLE = _flag("USE_KAGGLE", "on")
-# Если его там нет — ImportError на старте, весь пайплайн не запустится.
 from gs_config import (ANSWER_TEASE, HF_I2V_SPACE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
                        PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN,
                        RENDER_FPS, USE_KAGGLE, VIEW_H, VIEW_W, ZOOM_AMOUNT)
@@ -47,8 +36,6 @@ from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
 
 MIN_SCENE_DUR = 0.3
-# Доли пана считаем от фактического разрешения вывода, а не от магических
-# 720×1280 — иначе при смене VIEW_W/VIEW_H смещение поедет.
 PAN_DX_FRACTION = 35 / VIEW_W
 PAN_DY_FRACTION = 50 / VIEW_H
 
@@ -72,12 +59,7 @@ def reset_still_motion_fails():
 
 
 def _env_float(name, default):
-    """Устойчивый парсинг float из env.
-
-    Раньше было `float(os.getenv(...) or "180")` на импорте модуля —
-    значение с суффиксом (`180s`, `2m`) валило весь импорт, и модуль
-    не загружался. Теперь — fallback на default с предупреждением.
-    """
+    """Устойчивый парсинг float из env."""
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -92,10 +74,6 @@ HF_ANIM_DEADLINE_SEC = _env_float("HF_ANIM_DEADLINE_SEC", 180.0)
 
 # ---------- ART-санитизация промтов ----------
 
-# Имя реального человека: два и более слова с заглавной буквы подряд,
-# кириллицей или латиницей («Андрей Макаревич», «Макаревич, Андрей»).
-# Пары слов типа «Новый Год» под паттерн тоже попадают — для ART это
-# безопасно и на картинки не влияет.
 _CAP_SEQ = re.compile(
     r"(?:[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)?|[A-Z][a-z]+)"
     r"(?:\s+(?:[А-ЯЁ][а-яё]+(?:-[А-ЯЁ][а-яё]+)?|[A-Z][a-z]+))+"
@@ -105,11 +83,6 @@ _YEARS_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 def _sanitize_prompt(text):
     """Обезличиваем имена реальных людей и даты перед отправкой в ART.
-
-    Yandex ART отклоняет промты с реальными персоналиями (HTTP 400
-    «Я не могу сгенерировать…»), а Википедия их регулярно подкидывает,
-    и имена просачиваются в промты кадров. Замена на «известный человек»
-    убирает этот класс отказов; грамматика для генератора не критична.
 
     После удаления годов остаются ведущие/хвостовые пробелы, которые
     re.sub(r"\\s{2,}") не ловит (он про 2+ подряд), поэтому в конце .strip().
@@ -135,26 +108,6 @@ def _ffmpeg_exe():
 def safe_videoclip(path, fallback_image=None, label="video"):
     """Открывает VideoFileClip с валидацией и идемпотентным close().
 
-    Закрывает класс проблем, который в пайплайне регулярно всплывал:
-
-    - файл может отсутствовать (ffmpeg ещё не создал / путь собран неверно);
-    - файл может быть пустым (ffmpeg упал на середине и оставил 0 байт,
-      а `subprocess.run` при этом вернул returncode != 0, который уже
-      обработан выше — но защищаемся и здесь, на случай обрезанного файла
-      без исключения в вызывающем коде);
-    - файл может быть ещё не дописан (гонка с ffmpeg → невнятное
-      «moov atom not found» на открытии);
-    - у открытого клипа duration/размер могут быть нулевыми или None —
-      тогда `.set_duration(dur)` у вызывающего ведёт себя непредсказуемо;
-    - close() может вызываться повторно из finally-веток (в make_clip
-      и build_anim_clip есть `finally: base.close()`), и второй вызов
-      в исходном moviepy валит рендер (`reader=None`).
-
-    При наличии fallback_image ошибка открытия не валит сцену: возвращаем
-    ImageClip(fallback_image) — вызывающий код сам выставит duration.
-    Без fallback бросаем RuntimeError с понятным текстом, чтобы ошибка
-    не тонула в «moov atom not found» из недр moviepy.
-
     Про monkey-patch close() и moviepy 2.x: _safe_close навешивается на
     исходный VideoFileClip. Если clip оборачивают (.resize/.loop/.set_duration),
     в finally закрывается ПОСЛЕДНИЙ клип в цепочке. В moviepy 1.x composite
@@ -179,7 +132,6 @@ def safe_videoclip(path, fallback_image=None, label="video"):
 
     clip = None
     last_err = None
-    # Пара попыток: файл может быть ещё не дописан (moov atom not found).
     for attempt in range(2):
         try:
             clip = VideoFileClip(path)
@@ -202,10 +154,6 @@ def safe_videoclip(path, fallback_image=None, label="video"):
         return _fallback_or_raise(
             f"битый клип (duration={dur}, size={clip.w}x{clip.h})")
 
-    # Идемпотентный close(): повторный вызов — no-op, первый — реальная работа.
-    # В пайплайне close() дёргается из finally-веток путей ошибок, а также
-    # финальной склейкой CompositeVideoClip — двойной close в moviepy валит
-    # рендер (reader=None), поэтому оборачиваем, а не полагаемся на удачу.
     _orig_close = clip.close
     _closed = [False]
 
@@ -234,27 +182,22 @@ def _cover_crop(img, target_w, target_h):
 
 
 def _zoompan_base_still_motion(img_path, dur, i, out_path):
-    """Ken Burns через still-motion: субпиксельный зум/пан с easing.
-
-    still-motion сам делает временный апскейл перед zoompan и даунскейл после,
-    поэтому движение остаётся плавным на финальном разрешении.
-    """
     z = max(0.0, float(ZOOM_AMOUNT))
     mode = i % 4
 
-    if mode == 0:      # классический зум-ин
+    if mode == 0:
         zoom_start, zoom_end = 1.0, 1.0 + z
         focus = (0.5, 0.5)
         focus_end = (0.5 + PAN_DX_FRACTION, 0.5 - PAN_DY_FRACTION)
-    elif mode == 1:    # зум-аут
+    elif mode == 1:
         zoom_start, zoom_end = 1.0 + z, 1.0
         focus = (0.5 - PAN_DX_FRACTION, 0.5 + PAN_DY_FRACTION)
         focus_end = (0.5, 0.5)
-    elif mode == 2:    # старт с пол-зума, мягкий догон
+    elif mode == 2:
         zoom_start, zoom_end = 1.0 + z * 0.6, 1.0 + z
         focus = (0.5 + PAN_DX_FRACTION, 0.5 - PAN_DY_FRACTION)
         focus_end = (0.5 - PAN_DX_FRACTION, 0.5 + PAN_DY_FRACTION)
-    else:              # туда-обратно «дыхание»
+    else:
         zoom_start, zoom_end = 1.0 + z * 0.5, 1.0 + z
         focus = (0.5, 0.5)
         focus_end = (0.5 + PAN_DX_FRACTION, 0.5 + PAN_DY_FRACTION)
@@ -275,9 +218,6 @@ def _zoompan_base_still_motion(img_path, dur, i, out_path):
         preset="veryfast",
         fps=RENDER_FPS,
         ffmpeg_binary=_ffmpeg_exe(),
-        # ×2 вместо дефолтного ×4: на 2 ядрах CI сцена укладывается
-        # примерно вдвое быстрее (~70 с вместо ~143 с). Плавность держится
-        # за счёт easing и даунскейла. Дрожь появится — вернуть 4.
         temp_scale_factor=2,
     )
     clip.render(out_path, config=config)
@@ -317,13 +257,7 @@ def _zoompan_base_ffmpeg(img_path, dur, i, out_path):
 
 
 def _zoompan_base(img_path, dur, i, out_path):
-    """Ken Burns: still-motion, если доступен; иначе — ffmpeg zoompan.
-
-    Счётчик подряд падений спасает от шумных логов, если still-motion
-    несовместим с текущим ffmpeg: три раза попробовали — дальше идём
-    ffmpeg-путём до конца прогона. reset_still_motion_fails() сбрасывает
-    счётчик вручную (для тестов и длительных процессов).
-    """
+    """Ken Burns: still-motion, если доступен; иначе — ffmpeg zoompan."""
     global _STILL_MOTION_FAILS
     if _STILL_MOTION_AVAILABLE and _STILL_MOTION_FAILS < _STILL_MOTION_DISABLE_AFTER:
         try:
@@ -385,42 +319,26 @@ def _placeholder_image(prompt, path, w=PRE_CROP_W, h=PRE_CROP_H):
         return False
 
 
-# ---------- make_clip: разбит на хелперы ----------
-
 def _prepare_image(scene, i, tmp, style, master, reuse_image):
     """Кадр сцены: reuse → кеш → генерация → заглушка, плюс лёгкая коррекция.
 
-    Промт и мастер-описание перед ART проходят санитизацию: имена реальных
-    людей и годы заменяются на обезличенные формулировки — иначе фильтр
-    ART отклоняет кадр (см. _sanitize_prompt). Санитизация стоит ДО
-    подсчёта ключа кеша, чтобы кешировался обезличенный вариант.
-
-    Санитизация каждого источника выполняется ровно один раз: если
-    img_prompt наследуется из master (у сцены нет своего prompt), повторно
-    master уже не обрабатываем — иначе в логе дублируется сообщение.
+    Промт и мастер-описание перед ART проходят санитизацию. Санитизация
+    стоит ДО подсчёта ключа кеша, чтобы кешировался обезличенный вариант.
 
     Идемпотентна по пути: если img{i}.png уже существует и нужного размера
-    (например, кадр подготовлен в отдельном шаге батч-оживления), функция
-    возвращает его как есть — без повторной генерации, без повторного
-    усиления контраста/яркости и без shutil.copy(src == dst), который
-    падает с SameFileError. Это важно для generate_short.py: prepared-сцены
-    проходят через make_clip без reuse_image, полагаясь на существующий файл.
+    (кадр подготовлен в отдельном шаге батч-оживления), функция возвращает
+    его как есть — без повторной генерации и без shutil.copy(src == dst),
+    который падает с SameFileError.
     """
     img_path = os.path.join(tmp, f"img{i}.png")
-    # Ранний выход: файл уже подготовлен в этом tmp (шагом предварительной
-    # генерации кадров перед Kaggle-батчем). Проверяем размер, чтобы
-    # перегенерировать случай недописанного/чужого файла.
     if os.path.exists(img_path):
         try:
             with Image.open(img_path) as im:
                 if im.size == (PRE_CROP_W, PRE_CROP_H):
                     return img_path
         except Exception:
-            pass  # битый файл — пойдём обычным путём и перезапишем
+            pass
     if reuse_image and os.path.exists(reuse_image):
-        # SameFileError, если src==dst: CTA-сцена переиспользует кадр
-        # предыдущей, но при повторном вызове (prepared-сцены) img_path
-        # может совпасть с reuse_image. Skip copy в этом случае.
         if os.path.abspath(reuse_image) != os.path.abspath(img_path):
             shutil.copy(reuse_image, img_path)
     else:
@@ -429,8 +347,6 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
             img_prompt = _sanitize_prompt(raw_prompt)
             master = _sanitize_prompt(master)
         else:
-            # img_prompt унаследован от master — санитизируем один раз
-            # и присваиваем результат обоим, чтобы не дублировать работу.
             img_prompt = _sanitize_prompt(master)
             master = img_prompt
         cached = False
@@ -471,12 +387,8 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
 def _prepare_audio(scene, i, tmp, lang):
     """TTS с обрезкой. Возвращает (audio, wav_path, timing_path, dur).
 
-    subclip оборачивает ИСХОДНЫЙ AudioFileClip: закрывать оригинал нельзя,
-    иначе в финальном миксе reader станет None и рендер упадёт.
-
-    Обрезка по MAX_SCENE_DUR безопасна для субтитров: gs_captions.load_segments
-    делает ratio = dur / total и пропорционально сжимает тайминги под новую
-    длительность. Предупреждение «субтитры поплывут» здесь было ложным.
+    В except удаляются осиротевшие vo*.wav/mp3, если tts() успел создать
+    файл, а trim/AudioFileClip упали следом.
     """
     audio_path = os.path.join(tmp, f"vo{i}.wav")
     timing_path = os.path.join(tmp, f"cap_t{i}.json")
@@ -501,9 +413,6 @@ def _prepare_audio(scene, i, tmp, lang):
         if audio is not None:
             try: audio.close()
             except Exception: pass
-        # Чистим осиротевшие файлы: tts() мог успеть создать mp3/wav,
-        # а trim/AudioFileClip упасть следом. При KEEP_TMP=on они бы
-        # остались в tmp «мусором».
         for p in (audio_path, wav_path):
             if p:
                 try: os.remove(p)
@@ -516,13 +425,6 @@ def _prepare_audio(scene, i, tmp, lang):
 
 
 def _build_base_video(img_path, dur, i, tmp):
-    """Ken Burns (still-motion/zoompan) с fallback на статичный ImageClip.
-
-    try/except вокруг `_zoompan_base` ловит падения ffmpeg-сабпроцесса
-    (returncode != 0, timeout, отсутствие бинаря). Открытие самого файла
-    и проверка его целостности — уже забота safe_videoclip, у него же
-    fallback на ImageClip, если base{i}.mp4 пуст/битый/недописан.
-    """
     base_path = os.path.join(tmp, f"base{i}.mp4")
     try:
         _zoompan_base(img_path, dur, i, base_path)
@@ -534,11 +436,7 @@ def _build_base_video(img_path, dur, i, tmp):
 
 
 def _tease_from_timing(timing_path, dur, tmp, lang, prefix):
-    """Собирает tease-плашку из timing-json. None, если нечего показывать.
-
-    Логика общая для make_clip и build_anim_clip — вынесена сюда, чтобы
-    не дублировать разбор traw/tpause/ttease и расчёт ratio.
-    """
+    """Собирает tease-плашку из timing-json. None, если нечего показывать."""
     if not (ANSWER_TEASE and timing_path and os.path.exists(timing_path)):
         return None
     try:
@@ -617,14 +515,8 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
 # ---------- Оживление первой сцены ----------
 
 def _log_raw_response(e, context):
-    """Достаём тело ответа из исключения gradio_client, если оно есть.
-
-    JSONDecodeError значит «ответ не JSON» — обычно это HTML-страница
-    с 4xx/5xx. Без тела невозможно понять, signature это, auth или 500.
-    """
     resp = getattr(getattr(e, "response", None), "text", None)
     if not resp:
-        # gradio_client кладёт ответ в .response или .body в разных версиях
         resp = getattr(e, "body", None)
     if resp:
         if isinstance(resp, bytes):
@@ -634,12 +526,7 @@ def _log_raw_response(e, context):
 
 
 def _try_kaggle_anim(image_path, prompt, tmp):
-    """Один заход в Kaggle. Возвращает путь к mp4 или None.
-
-    None означает «Kaggle не дал результата» — вызывающий идёт в Space.
-    Исключения не пробрасываются: любая проблема Kaggle для сцены
-    эквивалентна «Kaggle не сработал».
-    """
+    """Один заход в Kaggle. Возвращает путь к mp4 или None."""
     try:
         from gs_kaggle import animate_kaggle, KaggleSkipped
     except ImportError as e:
@@ -658,10 +545,7 @@ def _try_kaggle_anim(image_path, prompt, tmp):
 
 
 def _try_space_anim(image_path, prompt, tmp, deadline_ts):
-    """Fallback через HF Space. Возвращает путь к mp4 или None.
-
-    deadline_ts — абсолютный unix-тайм, после которого попытки прекращаются.
-    """
+    """Fallback через HF Space. Возвращает путь к mp4 или None."""
     try:
         from gradio_client import Client
     except Exception as e:
@@ -712,16 +596,10 @@ def _try_space_anim(image_path, prompt, tmp, deadline_ts):
             if client is None:
                 raise RuntimeError(f"Client() не удался: {c_err}")
 
-            # submit и result обёрнуты отдельно: JSONDecodeError на submit
-            # значит signature mismatch (Space вернул HTML с 400), а на
-            # result — уже ошибка выполнения. Без разделения в логе было
-            # просто "JSONDecodeError", по которому ничего не диагностировать.
             try:
                 job = client.submit(
                     input_image=handle_file(image_path),
                     prompt=prompt[:400],
-                    # randomize_seed=True переопределял seed=42; фиксируем сид,
-                    # чтобы прогоны были воспроизводимы.
                     steps=6, duration_seconds=4.0, guidance_scale=1, guidance_scale_2=1,
                     seed=42, randomize_seed=False, api_name="/generate_video")
             except json.JSONDecodeError as e:
@@ -760,9 +638,6 @@ def _try_space_anim(image_path, prompt, tmp, deadline_ts):
             elapsed = time.time() - t_att
             print(f"Оживление: попытка {attempt + 1}/3 не удалась за "
                   f"{elapsed:.2f} c ({type(e).__name__}: {e})")
-            # Быстрый отказ (<2 с) — это не временный сбой Space, а
-            # signature mismatch или 401/403 по токену. Ретраить
-            # бессмысленно: 3 попытки по 0.5 с только шумят в логах.
             if elapsed < 2.0:
                 print("Оживление: быстрый отказ — вероятно signature/auth, "
                       "retry не поможет")
@@ -773,12 +648,6 @@ def _try_space_anim(image_path, prompt, tmp, deadline_ts):
 
 def animate_first_scene(image_path, prompt, tmp):
     """Оживление первой сцены. Основной путь — Kaggle GPU, фолбэк — HF Space.
-
-    Порядок обратный прежнему: Space (ZeroGPU ~5 мин GPU в день) стала
-    ненадёжной, а Kaggle (~30 ч в неделю) — стабильной, поэтому Kaggle
-    идёт первым. Если Kaggle-секреты не заданы (KaggleSkipped) или ядро
-    упало — включается старый путь через Space. Если и Space выключена
-    (HF_I2V_SPACE пуст/off) — сцена остаётся статичной.
 
     USE_KAGGLE=off полностью выключает Kaggle-путь: без обращений к API,
     без 403 в логах, сцена сразу идёт в Space (или остаётся статичной,
@@ -792,7 +661,6 @@ def animate_first_scene(image_path, prompt, tmp):
     prompt = (prompt or "").strip() or \
         "gentle cartoon animation, subtle movement, smooth motion"
 
-    # ---------- Основной путь: Kaggle ----------
     if not USE_KAGGLE:
         print("Kaggle отключен (USE_KAGGLE=off) — сразу пробую Space")
     else:
@@ -801,7 +669,6 @@ def animate_first_scene(image_path, prompt, tmp):
             print(f"Сцена 1 оживлена через Kaggle ({time.time() - start:.0f} c)")
             return kaggle_path
 
-    # ---------- Фолбэк: HF Space ----------
     if not HF_I2V_SPACE or HF_I2V_SPACE.lower() in ("off", "no", "0", "false"):
         print("Space отключена (HF_I2V_SPACE пуст или off) — сцена останется статичной")
         return None
@@ -815,15 +682,7 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
 
     cap_index — уникальный префикс для файлов субтитров, хук-плашки и
     timing-json. Без него батч-оживление нескольких сцен в одном tmp_ru
-    писало бы в одни и те же файлы cap0a_*.png / hook0a_*.png / cap_t0.json
-    и затирало друг друга: субтитры сцены N перекрывали бы субтитры сцены
-    N+1, а hook-плашка первой сцены повисла бы на всех. generate_short.py
-    передаёт cap_index=i (индекс сцены).
-
-    anim_path открывается через safe_videoclip без fallback: анимация уже
-    прошла animate_* и путь сюда попадает только при валидном файле —
-    если он битый, лучше бросить понятную ошибку, чем молча подменить
-    «оживление» статикой.
+    писало бы в одни и те же файлы и затирало друг друга.
 
     is_last пробрасывается из generate_short.py, чтобы на оживлённой
     последней сцене не терять CTA-плашку (паритет с make_clip).
@@ -835,15 +694,12 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
         scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
         anim = anim.resize(scale).set_position(("center", "center"))
         if anim.duration < dur:
-            # loop оборачивает исходный VideoFileClip: закрывать оригинал нельзя —
-            # иначе рендер упадёт так же, как падал на обрезке озвучки.
             anim = anim.loop(duration=dur)
         anim = anim.set_duration(dur)
         try:
             anim = anim.fx(vfx.lum_contrast, lum=2, contrast=0.04)
         except Exception:
             pass
-        # Уникальные префиксы на сцену — иначе файлы разных сцен затираются.
         cap_prefix = f"cap{cap_index}a"
         hook_prefix = f"hook{cap_index}a"
         anim_timing = os.path.join(tmp, f"cap_t{cap_index}.json")
@@ -853,7 +709,6 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
         except Exception as e:
             print(f"Субтитры анимации не собрались ({type(e).__name__}: {str(e)[:80]}) — без плашек")
             overlays = []
-        # Паритет с make_clip: тизер-плашка на не-последней оживлённой сцене.
         if ANSWER_TEASE and cap_index > 0 and not is_last:
             tease = _tease_from_timing(anim_timing, dur, tmp, lang,
                                        f"tease{cap_index}a")
@@ -864,8 +719,6 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
                     print(f"  тизер-плашка (анимация): "
                           f"{t_start:.2f}-{t_start + min(gap + 0.8, 2.2):.2f} с")
         layers = [anim, vignette_clip(dur, tmp)] + overlays
-        # Паритет с make_clip: хук — только у первой сцены, CTA — только
-        # у последней.
         if cap_index == 0:
             hook = _hook_overlay(text, dur, tmp, hook_prefix, hook_text=hook_text)
             if hook:
