@@ -7,6 +7,10 @@
 # Через headless Python API (init + run_manifest) — ОДНА загрузка модели
 # на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 30 мин + загрузка.
 #
+# FIX (2026-12-13, v4): свежие сборки WanGP вызывают sys.stdout.reconfigure(),
+# а в скриптовых ядрах Kaggle stdout — OutStream из jupyter_client, у которого
+# такого метода нет. В runner добавлен no-op-патч стримов ДО импорта WanGP.
+#
 # FIX (2026-12-13, v3): в kaggle 1.8.4 file_pattern трактуется как REGEX,
 # а не glob — '*.mp4' падает с ValueError «nothing to repeat». Паттерны
 # теперь валидные regex ('.*\.mp4$'), а при ЛЮБОЙ ошибке шаблонного pull
@@ -178,6 +182,22 @@ PAYLOAD = json.loads(base64.b64decode(r'''__PAYLOAD__''').decode("utf-8"))
 
 def log(*a):
     print(*a, flush=True)
+
+# FIX (2026-12-13, v4): свежие сборки WanGP вызывают sys.stdout.reconfigure(),
+# а в скриптовых ядрах Kaggle stdout — OutStream из jupyter_client,
+# у которого метода reconfigure нет. Подкладываем заглушку ДО импорта WanGP.
+def _patch_stream(stream):
+    if not hasattr(stream, "reconfigure"):
+        def _noop(**kwargs):
+            return None
+        try:
+            stream.reconfigure = _noop
+        except AttributeError:
+            pass  # read-only объект — редкость, но на всякий случай
+    return stream
+
+sys.stdout = _patch_stream(sys.stdout)
+sys.stderr = _patch_stream(sys.stderr)
 
 WAN_DIR = "/kaggle/working/WanGP"
 OUT_DIR = "/kaggle/working/outputs"
