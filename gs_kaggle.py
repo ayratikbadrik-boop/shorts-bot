@@ -5,20 +5,16 @@
 #
 # ДВИЖОК: Wan2GP v21.21 (deepbeepmeep/WanGP) + LTX 2.3 22B distilled INT8.
 # Через headless Python API (init + run_manifest) — ОДНА загрузка модели
-# на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 21 мин + загрузка.
+# на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 30 мин + загрузка.
 #
-# FIX (2026-12-13): kernels_output кладёт клипы в подпапку (output/ или
-# <slug>/), а не в корень od. Раньше искали os.path.join(od, f"clip{i}.mp4")
-# и не находили → «ни одного клипа в output». Теперь glob по **/*.mp4
+# FIX (2026-12-13, v2): _pull_output качает с file_pattern="*.mp4" и
+# force=True. kaggle 1.8.4 без явного file_pattern молча пропускает
+# бинарники — kernels_output возвращает пустой каталог, хотя в Output
+# ядра clip0.mp4..clip5.mp4 есть (видно в логе ядра: clipN.mp4: XXXX КБ).
+#
+# FIX (2026-12-13, v1): kernels_output кладёт клипы в подпапку (output/
+# или <slug>/), а не в корень od. Ищем рекурсивно через glob **/*.mp4
 # с индексацией по имени clip{i}.mp4 + fallback по seed{42+i}.
-#
-# Переменные окружения (читает РАННЕР):
-#   KAGGLE_USERNAME / KAGGLE_KEY — доступ (KaggleSkipped, если пусто)
-#   KAGGLE_KERNEL_SLUG          — слаг ядра (дефолт shorts-i2v-runner)
-#   KAGGLE_MAX_WAIT_MIN         — окно ожидания ядра (дефолт 40)
-#   WAN2GP_NUM_FRAMES           — кадров на сцену (дефолт 241 = 10 сек @ 24 fps)
-#   WAN2GP_STEPS                — шагов диффузии (дефолт 8, distilled)
-#   WAN2GP_SEED                 — базовый seed (дефолт 42, +i для сцены i)
 
 import base64, glob, io, json, os, re, shutil, sys, tempfile, time
 from PIL import Image
@@ -32,10 +28,8 @@ WAN_RESOLUTION = "480x832"
 WAN_FPS = 24
 WAN_SEED = 42
 
-# Лимит исходника ядра у Kaggle ~1 МБ; держим запас.
 CODE_HARD_LIMIT = 950_000
 
-# Каскад сжатия картинок: (качество JPEG, ширина, высота).
 _FRAME_QUALITY_TIERS = [(85, 480, 832), (75, 448, 768),
                         (65, 416, 720), (55, 384, 672)]
 
@@ -185,7 +179,6 @@ WAN_DIR = "/kaggle/working/WanGP"
 OUT_DIR = "/kaggle/working/outputs"
 TMP_DIR = "/kaggle/temp"
 
-# 1. Clone WanGP
 if not os.path.isdir(WAN_DIR):
     log("Клонирую WanGP...")
     r = subprocess.run(
@@ -200,7 +193,6 @@ if not os.path.isdir(WAN_DIR):
 else:
     log("WanGP уже склонирован")
 
-# 2. Install dependencies
 log("Устанавливаю зависимости...")
 r = subprocess.run(
     [sys.executable, "-m", "pip", "install", "-q", "-r",
@@ -212,7 +204,6 @@ if r.returncode != 0:
     sys.exit(1)
 log("Зависимости установлены")
 
-# 3. Symlink ckpts -> /kaggle/temp/wan_ckpts (обходит лимит 20 ГБ)
 wan_ckpts = os.path.join(WAN_DIR, "ckpts")
 tmp_ckpts = os.path.join(TMP_DIR, "wan_ckpts")
 os.makedirs(tmp_ckpts, exist_ok=True)
@@ -223,14 +214,12 @@ elif os.path.isdir(wan_ckpts):
 os.symlink(tmp_ckpts, wan_ckpts)
 log(f"ckpts -> {tmp_ckpts}")
 
-# 4. Decode images
 for i, b64 in enumerate(PAYLOAD["images"]):
     img_path = f"{TMP_DIR}/wan_img{i}.jpg"
     with open(img_path, "wb") as f:
         f.write(base64.b64decode(b64))
     log(f"img{i}: {os.path.getsize(img_path)} байт")
 
-# 5. Build settings_list
 num_frames = PAYLOAD.get("num_frames", 241)
 model_type = PAYLOAD.get("model_type", "ltx2_22B_distilled")
 steps = PAYLOAD.get("steps", 8)
@@ -252,7 +241,6 @@ for i, prompt in enumerate(PAYLOAD["prompts"]):
     })
 log(f"Задач: {len(settings_list)}")
 
-# 6. init + run_manifest
 os.chdir(WAN_DIR)
 sys.path.insert(0, WAN_DIR)
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -297,7 +285,6 @@ except Exception as e:
     results_arr.append({"i": -1, "ok": False,
                         "err": f"{type(e).__name__}: {str(e)[:300]}"})
 
-# 7. batch_result.json
 with open("/kaggle/working/batch_result.json", "w") as f:
     json.dump({
         "results": results_arr,
@@ -342,8 +329,6 @@ def _push_kernel(api, user, slug, code):
             "licenses": [{"name": "apache-2.0"}],
             "language": "python",
             "enable_gpu": True,
-            # FIX: явно указываем T4. Без этого Kaggle ставит ядро в общую
-            # очередь «любой доступный T4» — а её можно ждать часами.
             "accelerator": "nvidiaTeslaT4",
             "enable_internet": True,
             "is_private": True,
@@ -476,8 +461,43 @@ def _wait_kernel(api, user, slug, deadline_min):
 
 
 def _pull_output(api, user, slug, dst):
+    """Скачивает output ядра.
+
+    FIX (2026-12-13): kaggle 1.8.4 без явного file_pattern молча
+    пропускает бинарники (.mp4). Проверено на реальном прогоне: в логе
+    ядра «clip0.mp4: 4919 КБ», но kernels_output возвращает пустой
+    каталог. Теперь качаем с file_pattern="*.mp4" и force=True —
+    по одному шаблону за раз, чтобы не упасть на несовместимой версии
+    kaggle. Плюс fallback на старый API (без параметров), если
+    TypeError — на случай kaggle <1.6, где file_pattern нет.
+    """
     os.makedirs(dst, exist_ok=True)
-    api.kernels_output(f"{user}/{slug}", path=dst)
+
+    def _try_pull(pattern):
+        try:
+            api.kernels_output(f"{user}/{slug}", path=dst,
+                               file_pattern=pattern, force=True)
+            return True
+        except TypeError:
+            # старый kaggle без file_pattern/force
+            return None
+        except Exception as e:
+            print(f"Kaggle: pull {pattern} не удался "
+                  f"({type(e).__name__}: {str(e)[:120]})")
+            return False
+
+    # Сначала пробуем современный API с шаблонами
+    r1 = _try_pull("*.mp4")
+    if r1 is None:
+        # TypeError — старый kaggle, качаем без шаблона
+        try:
+            api.kernels_output(f"{user}/{slug}", path=dst)
+        except Exception as e:
+            print(f"Kaggle: pull (fallback) не удался "
+                  f"({type(e).__name__}: {str(e)[:120]})")
+        return
+    _try_pull("batch_result.json")
+    _try_pull("*.log")
 
 
 # ---------- Публичный API ----------
@@ -510,13 +530,19 @@ def animate_scenes_batch(items, out_dir):
     with tempfile.TemporaryDirectory() as od:
         _pull_output(api, user, slug, od)
 
-        # FIX: kernels_output кладёт файлы в подпапку (output/ или <slug>/),
-        # а не в корень od. Ищем рекурсивно через glob.
+        # DEBUG: что реально скачалось
+        contents = os.listdir(od) if os.path.isdir(od) else []
+        print(f"Kaggle: содержимое output (корень): {contents[:20]}")
+        for sub in contents:
+            subpath = os.path.join(od, sub)
+            if os.path.isdir(subpath):
+                print(f"Kaggle: содержимое {sub}/: "
+                      f"{os.listdir(subpath)[:20]}")
+
         all_mp4 = glob.glob(os.path.join(od, "**", "*.mp4"), recursive=True)
         rel = [os.path.relpath(p, od) for p in all_mp4]
         print(f"Kaggle: найдено mp4 в output ({len(all_mp4)}): {rel[:20]}")
 
-        # Индексируем по имени: clip0.mp4, clip1.mp4 ... (как пишет runner.py)
         by_name = {os.path.basename(p): p for p in all_mp4}
 
         os.makedirs(out_dir, exist_ok=True)
@@ -524,7 +550,6 @@ def animate_scenes_batch(items, out_dir):
         for i in range(len(items)):
             src = by_name.get(f"clip{i}.mp4")
             if src is None:
-                # fallback: может быть seed{42+i}_*.mp4 из outputs/
                 candidates = [p for p in all_mp4
                               if f"seed{42 + i}" in os.path.basename(p)]
                 if candidates:
@@ -538,7 +563,6 @@ def animate_scenes_batch(items, out_dir):
                 out_paths.append(None)
                 print(f"Kaggle: clip{i} НЕ найден в output")
 
-        # Также попробуем прочитать batch_result.json рекурсивно
         res = {}
         br_candidates = glob.glob(os.path.join(od, "**", "batch_result.json"), recursive=True)
         if br_candidates:
