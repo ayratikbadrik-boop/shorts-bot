@@ -14,7 +14,7 @@
 # Разрешение: 480x832 (вертикальное, как шортсы).
 #
 # Механика пуша: картинки сцен сжимаются в JPEG (cover_crop 480x832),
-# вшиваются в runner.py как base64. Размер кода ~650 КБ < 950 КБ лимита.
+# вшиваются в runner.py как base64. Размер кода ~743 КБ < 950 КБ лимита.
 #
 # Переменные окружения (читает РАННЕР):
 #   KAGGLE_USERNAME / KAGGLE_KEY — доступ (KaggleSkipped, если пусто)
@@ -23,6 +23,11 @@
 #   WAN2GP_NUM_FRAMES           — кадров на сцену (дефолт 241 = 10 сек @ 24 fps)
 #   WAN2GP_STEPS                — шагов диффузии (дефолт 8, distilled)
 #   WAN2GP_SEED                 — базовый seed (дефолт 42, +i для сцены i)
+#
+# FIX (2026-12-13): в kernel-metadata добавлен "accelerator": "nvidiaTeslaT4".
+# Без него Kaggle ставит ядро в общую очередь «любой T4», и batch-ядра
+# могут висеть в queued часами. Явное указание T4 увеличивает шанс
+# получить GPU быстро.
 
 import base64, io, json, os, re, shutil, sys, tempfile, time
 from PIL import Image
@@ -111,11 +116,7 @@ def _translate_en(text):
 # ---------- Сжатие кадров для payload ----------
 
 def _frame_b64(path, target_w, target_h, quality):
-    """cover_crop до (target_w, target_h) + JPEG + base64.
-
-    Wan2GP сам делает cover_crop, но если дать вход уже нужного размера,
-    меньше потерь при ресайзе внутри модели.
-    """
+    """cover_crop до (target_w, target_h) + JPEG + base64."""
     with Image.open(path) as im:
         img = im.convert("RGB")
         scale = max(target_w / img.width, target_h / img.height)
@@ -353,6 +354,11 @@ def _push_kernel(api, user, slug, code):
             "licenses": [{"name": "apache-2.0"}],
             "language": "python",
             "enable_gpu": True,
+            # FIX: явно указываем T4. Без этого Kaggle ставит ядро в общую
+            # очередь «любой доступный T4» — а её можно ждать часами,
+            # особенно для batch-ядер через API. Явное указание ускоряет
+            # получение GPU.
+            "accelerator": "nvidiaTeslaT4",
             "enable_internet": True,
             "is_private": True,
             "code_file": "runner.py",
