@@ -5,16 +5,12 @@
 #
 # ДВИЖОК: Wan2GP v21.21 (deepbeepmeep/WanGP) + LTX 2.3 22B distilled INT8.
 # Через headless Python API (init + run_manifest) — ОДНА загрузка модели
-# на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 14–18 мин + загрузка.
+# на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 21 мин + загрузка.
 #
-# Модель: ltx-2.3-22b-distilled_diffusion_model_quanto_int8.safetensors (~19.4 GB).
-# Memory profile: 4 (LowRAM_LowVRAM, MMGP v5.1.0) — влезает в 13 GB RAM T4.
-# Attention: sdpa (sage2 не поддерживается на Turing/T4).
-# Кадров: 241 = 10 сек @ 24 fps (ffprobe подтвердил 24 fps).
-# Разрешение: 480x832 (вертикальное, как шортсы).
-#
-# Механика пуша: картинки сцен сжимаются в JPEG (cover_crop 480x832),
-# вшиваются в runner.py как base64. Размер кода ~743 КБ < 950 КБ лимита.
+# FIX (2026-12-13): kernels_output кладёт клипы в подпапку (output/ или
+# <slug>/), а не в корень od. Раньше искали os.path.join(od, f"clip{i}.mp4")
+# и не находили → «ни одного клипа в output». Теперь glob по **/*.mp4
+# с индексацией по имени clip{i}.mp4 + fallback по seed{42+i}.
 #
 # Переменные окружения (читает РАННЕР):
 #   KAGGLE_USERNAME / KAGGLE_KEY — доступ (KaggleSkipped, если пусто)
@@ -23,13 +19,8 @@
 #   WAN2GP_NUM_FRAMES           — кадров на сцену (дефолт 241 = 10 сек @ 24 fps)
 #   WAN2GP_STEPS                — шагов диффузии (дефолт 8, distilled)
 #   WAN2GP_SEED                 — базовый seed (дефолт 42, +i для сцены i)
-#
-# FIX (2026-12-13): в kernel-metadata добавлен "accelerator": "nvidiaTeslaT4".
-# Без него Kaggle ставит ядро в общую очередь «любой T4», и batch-ядра
-# могут висеть в queued часами. Явное указание T4 увеличивает шанс
-# получить GPU быстро.
 
-import base64, io, json, os, re, shutil, sys, tempfile, time
+import base64, glob, io, json, os, re, shutil, sys, tempfile, time
 from PIL import Image
 
 # ---------- Конфиг ядра ----------
@@ -45,12 +36,9 @@ WAN_SEED = 42
 CODE_HARD_LIMIT = 950_000
 
 # Каскад сжатия картинок: (качество JPEG, ширина, высота).
-# Wan2GP сам делает cover_crop до 480x832 — но если дать вход уже этого
-# размера, качество выше. Cascade: от лучшего к худшему.
 _FRAME_QUALITY_TIERS = [(85, 480, 832), (75, 448, 768),
                         (65, 416, 720), (55, 384, 672)]
 
-# Аварийный tier на случай, если даже минимальный штатный не влез.
 _FORCE_QUALITY, _FORCE_W, _FORCE_H = 50, 352, 608
 
 _MOTION_SUFFIX = (", the scene stays consistent, the character remains in "
@@ -355,9 +343,7 @@ def _push_kernel(api, user, slug, code):
             "language": "python",
             "enable_gpu": True,
             # FIX: явно указываем T4. Без этого Kaggle ставит ядро в общую
-            # очередь «любой доступный T4» — а её можно ждать часами,
-            # особенно для batch-ядер через API. Явное указание ускоряет
-            # получение GPU.
+            # очередь «любой доступный T4» — а её можно ждать часами.
             "accelerator": "nvidiaTeslaT4",
             "enable_internet": True,
             "is_private": True,
@@ -440,10 +426,10 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
             else:
                 print(f"Kaggle: лог ядра не найден среди output (файлы: {files[:20]})")
 
-            br = os.path.join(td, "batch_result.json")
-            if os.path.exists(br):
+            br_candidates = glob.glob(os.path.join(td, "**", "batch_result.json"), recursive=True)
+            if br_candidates:
                 try:
-                    with open(br, encoding="utf-8") as f:
+                    with open(br_candidates[0], encoding="utf-8") as f:
                         data = json.load(f)
                     fails = [r for r in data.get("results", []) if not r.get("ok")]
                     if fails:
@@ -523,27 +509,48 @@ def animate_scenes_batch(items, out_dir):
 
     with tempfile.TemporaryDirectory() as od:
         _pull_output(api, user, slug, od)
+
+        # FIX: kernels_output кладёт файлы в подпапку (output/ или <slug>/),
+        # а не в корень od. Ищем рекурсивно через glob.
+        all_mp4 = glob.glob(os.path.join(od, "**", "*.mp4"), recursive=True)
+        rel = [os.path.relpath(p, od) for p in all_mp4]
+        print(f"Kaggle: найдено mp4 в output ({len(all_mp4)}): {rel[:20]}")
+
+        # Индексируем по имени: clip0.mp4, clip1.mp4 ... (как пишет runner.py)
+        by_name = {os.path.basename(p): p for p in all_mp4}
+
+        os.makedirs(out_dir, exist_ok=True)
+        out_paths = []
+        for i in range(len(items)):
+            src = by_name.get(f"clip{i}.mp4")
+            if src is None:
+                # fallback: может быть seed{42+i}_*.mp4 из outputs/
+                candidates = [p for p in all_mp4
+                              if f"seed{42 + i}" in os.path.basename(p)]
+                if candidates:
+                    src = candidates[0]
+            if src:
+                dst = os.path.join(out_dir, f"scene{i}_anim.mp4")
+                shutil.copy(src, dst)
+                out_paths.append(dst)
+                print(f"Kaggle: clip{i} → {os.path.relpath(src, od)}")
+            else:
+                out_paths.append(None)
+                print(f"Kaggle: clip{i} НЕ найден в output")
+
+        # Также попробуем прочитать batch_result.json рекурсивно
         res = {}
-        res_path = os.path.join(od, "batch_result.json")
-        if os.path.exists(res_path):
+        br_candidates = glob.glob(os.path.join(od, "**", "batch_result.json"), recursive=True)
+        if br_candidates:
             try:
-                res = json.load(open(res_path, encoding="utf-8"))
+                with open(br_candidates[0], encoding="utf-8") as f:
+                    res = json.load(f)
             except Exception as e:
                 print(f"Kaggle: batch_result.json не прочитался ({e})")
         for r in res.get("results", []):
             if not r.get("ok"):
                 print(f"Kaggle: клип {r.get('i')} не удался в ядре: {r.get('err')}")
 
-        os.makedirs(out_dir, exist_ok=True)
-        out_paths = []
-        for i in range(len(items)):
-            src = os.path.join(od, f"clip{i}.mp4")
-            if os.path.exists(src):
-                dst = os.path.join(out_dir, f"scene{i}_anim.mp4")
-                shutil.copy(src, dst)
-                out_paths.append(dst)
-            else:
-                out_paths.append(None)
         ok = sum(1 for p in out_paths if p)
         if ok == 0:
             raise RuntimeError("Kaggle: ни одного клипа в output — ядро отработало пусто")
