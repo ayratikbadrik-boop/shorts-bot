@@ -3,14 +3,17 @@
 #
 # Оживление: батч-режим Kaggle — все кадры одним запуском ядра.
 # Wan2GP v21.21 + LTX 2.3 22B distilled INT8 через headless Python API
-# (init + run_manifest) — ОДНА загрузка модели на все сцены. Проверено
-# на Kaggle T4 x2: 6 сцен ≈ 21 мин.
+# (init + run_manifest) — ОДНА загрузка модели на все сцены.
+#
+# FIX (2026-12-13, v3): _setup_logging() глушит шумные библиотеки
+# (moviepy, still_motion, imageio_ffmpeg, py.warnings) и технический
+# print из сторонних пакетов (SpeechKit, [Kernels], [WanGP], [MMGP],
+# Hooked to, Async loading, Reserved RAM). В логе остаются только
+# этапы gs_progress + важные события пайплайна — читается глазами.
 #
 # FIX (2026-12-13, v2): _animate_batch возвращает time.time() (текущее
-# время), а не t_k (время старта Kaggle), при ошибке или пропуске.
-# Раньше возвращали t_k — и бюджет видел (сейчас − старт Kaggle) = 40 мин,
-# что > 30 мин лимита → пайплайн падал на этапе 6. Теперь при ошибке
-# Kaggle бюджет сбрасывается, и пайплайн собирает статику без падения.
+# время) при ошибке/пропуске Kaggle, а не t_k. Бюджет сбрасывается,
+# пайплайн собирает статику без падения на этапе 6.
 
 import argparse
 import hashlib
@@ -72,6 +75,40 @@ log = logging.getLogger(__name__)
 
 
 def _setup_logging():
+    """Тихий лог: только этапы + важные события.
+
+    Шумные библиотеки (moviepy, still_motion, imageio_ffmpeg, urllib3,
+    requests, PIL) — WARNING и выше. Технический print из них
+    (SpeechKit:, [Kernels], [WanGP], [MMGP], Hooked to, Async loading,
+    Reserved RAM, py.warnings) — отфильтрован. В файл run.log всё
+    пишется как есть (на случай разбора).
+    """
+    for noisy in (
+        "moviepy", "PIL", "urllib3", "requests", "still_motion",
+        "proglog", "imageio", "matplotlib", "httpx", "gradio_client",
+        "imageio_ffmpeg", "py.warnings",
+    ):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    import builtins
+    _orig_print = builtins.print
+    _NOISE_PREFIXES = (
+        "SpeechKit:", "moviepy", "py.warnings",
+        "[Kernels]", "[WanGP]", "[MMGP]", "[RAM]", "[VRAM]",
+        "Hooked to", "Async loading", "Staging ring",
+        "Reserved RAM", "Switching to FP16",
+    )
+
+    def _clean_print(*args, **kwargs):
+        if not args:
+            return _orig_print(*args, **kwargs)
+        msg = str(args[0])
+        if any(msg.startswith(p) for p in _NOISE_PREFIXES):
+            return
+        _orig_print(*args, **kwargs)
+
+    builtins.print = _clean_print
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -101,8 +138,6 @@ def _cleanup_output_videos(keep):
 def _animate_batch(items, tmp, t_pipeline):
     if not items:
         return None, t_pipeline
-    # USE_KAGGLE берётся из gs_config, где _flag("USE_KAGGLE", "on")
-    # читает GitHub Variables (проброшенную через env в workflow).
     if not USE_KAGGLE:
         print("Kaggle отключён (USE_KAGGLE=off) — все сцены останутся статичными")
         return None, t_pipeline
@@ -112,16 +147,14 @@ def _animate_batch(items, tmp, t_pipeline):
         anim_paths = animate_scenes_batch(items, tmp)
     except KaggleSkipped as e:
         print(f"Kaggle: пропущен ({e}) — все сцены останутся статичными")
-        # FIX: time.time() — сбрасываем бюджет на «сейчас». Иначе
-        # (сейчас − t_k) = 40 мин > 30 мин лимита → падение на этапе 6.
+        # FIX: time.time() — сброс бюджета. Время ожидания Kaggle
+        # не считается потраченным на пайплайн.
         return None, time.time()
     except Exception as e:
         print(
             f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]}) — "
             f"все сцены останутся статичными"
         )
-        # FIX: то же самое — бюджет сбрасывается, время ожидания Kaggle
-        # не считается потраченным на пайплайн.
         return None, time.time()
     elapsed = time.time() - t_k
     t_pipeline += elapsed
