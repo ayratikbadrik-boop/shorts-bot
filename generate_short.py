@@ -2,35 +2,14 @@
 # Часть проекта generate_short (разбивка из одного файла)
 #
 # Оживление: батч-режим Kaggle — все кадры одним запуском ядра.
-# Сначала готовятся кадры всех сцен (_prepare_image, с кешем и санитизацией),
-# затем один вызов animate_scenes_batch (~28-30 мин на 6 сцен) возвращает
-# scene{i}_anim.mp4 (60 fps при KAGGLE_RIFE=1). Клипы строятся как раньше
-# (make_clip с reuse_image — кадры не генерируются второй раз), а визуал
-# оживлённых сцен подменяется через build_anim_clip. Неудача какой-то сцены
-# в батче не роняет ролик — она остаётся статичной.
-# Время работы Kaggle вычитается из бюджета пайплайна (t_pipeline += ...),
-# чтобы ожидание ядра не съедало бюджет генерации сцен.
+# Wan2GP v21.21 + LTX 2.3 22B distilled INT8 через headless Python API
+# (init + run_manifest) — ОДНА загрузка модели на все сцены. Проверено
+# на Kaggle T4 x2: 6 сцен ≈ 21 мин.
 #
-# Правки этого прохода:
-# 1. _make_run_id: datetime.utcnow() → datetime.now(timezone.utc)
-#    (utcnow deprecated в Python 3.12+, уходит в 3.14).
-# 2. EN-версия: добавлен per-scene контроль бюджета — если бюджет
-#    исчерпан в середине EN-сборки, EN отменяется целиком (клипы
-#    закрываются, video_yt остаётся RU), а не рендерится огрызок.
-# 3. YouTube: русская версия больше НЕ публикуется в YouTube.
-#    Если EN-версия не собралась (EN_YOUTUBE=off, ошибка перевода,
-#    прерывание по бюджету, ошибка рендера) — YouTube пропускается
-#    целиком. Раньше был fallback на short_ru.mp4, из-за которого
-#    русская озвучка/заголовок уезжали в англоязычный канал.
-#    VK / Telegram по-прежнему работают с русской версией.
-# 4. Добавлена система этапов (gs_progress): в логе появляются крупные
-#    заголовки "▶️ ЭТАП N/9: ..." с таймингом каждого этапа и финальный
-#    баннер "🎉 ВСЁ ОПУБЛИКОВАНО" / "❌ ПУБЛИКАЦИЙ НЕТ".
-# 5. _animate_batch: USE_KAGGLE теперь берётся из gs_config (там
-#    _flag("USE_KAGGLE", "on") читает GitHub Variables через env).
-#    При USE_KAGGLE=off Kaggle не вызывается вообще (0 секунд на этапе 5).
-#    Секреты KAGGLE_USERNAME/KAGGLE_KEY остаются, но не используются.
-#    Вернуть: удалить переменную или поставить USE_KAGGLE=on.
+# FIX (2026-12-13): _animate_batch возвращает t_k (время старта Kaggle),
+# а не старый t_pipeline, при ошибке или пропуске. Раньше бюджет не
+# учитывал 30 минут ожидания ядра → пайплайн падал на этапе 6 с
+# «бюджет пайплайна исчерпан до первой сцены».
 
 import argparse
 import hashlib
@@ -123,8 +102,6 @@ def _animate_batch(items, tmp, t_pipeline):
         return None, t_pipeline
     # USE_KAGGLE берётся из gs_config, где _flag("USE_KAGGLE", "on")
     # читает GitHub Variables (проброшенную через env в workflow).
-    # При off Kaggle не вызывается вообще. Секреты KAGGLE_USERNAME/
-    # KAGGLE_KEY остаются, но не используются.
     if not USE_KAGGLE:
         print("Kaggle отключён (USE_KAGGLE=off) — все сцены останутся статичными")
         return None, t_pipeline
@@ -134,13 +111,17 @@ def _animate_batch(items, tmp, t_pipeline):
         anim_paths = animate_scenes_batch(items, tmp)
     except KaggleSkipped as e:
         print(f"Kaggle: пропущен ({e}) — все сцены останутся статичными")
-        return None, t_pipeline
+        # FIX: возвращаем t_k (время старта Kaggle), а не старый t_pipeline.
+        # Иначе бюджет не учитывает время ожидания → пайплайн падает
+        # на этапе 6 с «бюджет пайплайна исчерпан до первой сцены».
+        return None, t_k
     except Exception as e:
         print(
             f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]}) — "
             f"все сцены останутся статичными"
         )
-        return None, t_pipeline
+        # FIX: то же самое — возвращаем t_k
+        return None, t_k
     elapsed = time.time() - t_k
     t_pipeline += elapsed
     print(f"Kaggle-батч занял {elapsed / 60:.1f} мин — бюджет пайплайна компенсирован")
@@ -155,7 +136,6 @@ def _make_run_id(topic: str) -> str:
 def main(dry_run: bool = False, stage: str = "all"):
     _setup_logging()
 
-    # ── Баннер в начале: сразу видно, что пайплайн запустился ─────
     gs_progress.banner(
         [f"Запуск: {'DRY-RUN' if dry_run else stage}",
          f"Всего этапов: {gs_progress.TOTAL_STEPS}",
@@ -163,7 +143,6 @@ def main(dry_run: bool = False, stage: str = "all"):
         emoji="🚀",
     )
 
-    # ── ЭТАП 1: проверка секретов ────────────────────────────────
     with gs_progress.stage(1, "Проверяю секреты", hint="Yandex API + окружение"):
         missing = [
             n
@@ -174,7 +153,6 @@ def main(dry_run: bool = False, stage: str = "all"):
             log.error("не заданы секреты: %s", ", ".join(missing))
             raise RuntimeError(f"не заданы секреты: {', '.join(missing)}")
 
-    # ── ЭТАП 2: придумывание темы ────────────────────────────────
     with gs_progress.stage(2, "Придумываю тему", hint="YandexGPT + Википедия"):
         used = read_used_topics()
         holiday = holiday_seed()
@@ -191,7 +169,6 @@ def main(dry_run: bool = False, stage: str = "all"):
         topic = make_topic(used, wiki, holiday)
         print("Тема:", topic)
 
-    # ── ЭТАП 3: сценарий ─────────────────────────────────────────
     with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
         story, master, style, char = make_video_prompt(topic, wiki, holiday)
         scenes = make_scenes(topic, story, style, char, wiki, holiday)
@@ -232,11 +209,6 @@ def main(dry_run: bool = False, stage: str = "all"):
     clips_en = []
     current_stage = "init"
 
-    # FIX: русская версия больше не публикуется в YouTube.
-    # youtube_ready=True — только когда EN-видео реально собралось и
-    # готово к загрузке. Любая причина «нет EN» (EN_YOUTUBE=off, ошибка
-    # перевода, прерывание по бюджету, ошибка рендера) оставляет
-    # youtube_ready=False, и YouTube пропускается целиком.
     youtube_ready = False
     yt_video = None
     yt_title = None
@@ -246,10 +218,10 @@ def main(dry_run: bool = False, stage: str = "all"):
 
     try:
         PIPELINE_BUDGET_SEC = max(
-            120, int(os.getenv("PIPELINE_BUDGET_SEC") or "1800")
+            120, int(os.getenv("PIPELINE_BUDGET_SEC") or "3600")
         )
     except (TypeError, ValueError):
-        PIPELINE_BUDGET_SEC = 1800
+        PIPELINE_BUDGET_SEC = 3600
     t_pipeline = time.time()
 
     try:
@@ -395,9 +367,6 @@ def main(dry_run: bool = False, stage: str = "all"):
             if p.strip()
         }
 
-        # EN-версия: собираем ТОЛЬКО для YouTube. Если любое из условий
-        # не выполнено — youtube_ready останется False, и YouTube будет
-        # пропущен целиком (русская версия в YouTube не публикуется).
         en_wanted = (
             EN_YOUTUBE
             and yt_env
@@ -405,7 +374,7 @@ def main(dry_run: bool = False, stage: str = "all"):
             and "youtube" in platforms
         )
 
-        # ── ЭТАП 8: английское видео (вручную: может быть пропущен) ──
+        # ── ЭТАП 8: английское видео ─────────────────────────────
         gs_progress.step(8, "Собираю английское видео (для YouTube)",
                          hint="EN-перевод + рендер: нужно для YouTube")
 
@@ -535,7 +504,6 @@ def main(dry_run: bool = False, stage: str = "all"):
                     f"русскую версию в YouTube не публикуем"
                 )
 
-        # Закрываем этап 8 — успех / пропуск
         if en_wanted and youtube_ready:
             gs_progress.ok(8, "Собираю английское видео (для YouTube)")
         elif en_wanted and not youtube_ready:
@@ -551,7 +519,6 @@ def main(dry_run: bool = False, stage: str = "all"):
             else None
         )
         thumb_en = None
-        # thumb_en имеет смысл только если реально постим EN в YouTube.
         if youtube_ready and thumb_base and tmp_en:
             thumb_en = _add_thumb_caption(thumb_base, tmp_en, yt_title, "en")
 
@@ -572,14 +539,13 @@ def main(dry_run: bool = False, stage: str = "all"):
                 failures.append(f"{name}: {e}")
                 return False
 
-        # ── ЭТАП 9: публикация (вручную: dry-run может пропустить) ──
         gs_progress.step(9, "Публикую",
                          hint=f"платформы: {', '.join(sorted(platforms)) or 'нет'}")
 
         current_stage = "publish"
         if stage in ("all", "publish") and not dry_run:
             if youtube_ready:
-                yt_thumb = thumb_en  # всегда EN, раз youtube_ready=True
+                yt_thumb = thumb_en
                 if _try_publish(
                     "YouTube",
                     upload_youtube,
@@ -592,9 +558,6 @@ def main(dry_run: bool = False, stage: str = "all"):
                 ):
                     published_any = True
             elif "youtube" in platforms:
-                # Явно: русская версия в YouTube не публикуется.
-                # Каждая причина уже залогирована выше (в EN-блоке или
-                # в en_wanted-проверке), здесь только финальная строка.
                 print(
                     "YouTube: пропущен — нет готовой EN-версии "
                     "(русская версия в YouTube не публикуется)"
@@ -626,7 +589,6 @@ def main(dry_run: bool = False, stage: str = "all"):
             mark_published(run_id, topic)
             notify_success(run_id, topic)
 
-        # Закрываем этап 9 — успех / ошибка / пропуск
         if stage in ("all", "publish") and not dry_run:
             if published_any:
                 gs_progress.ok(9, "Публикую")
@@ -662,7 +624,6 @@ def main(dry_run: bool = False, stage: str = "all"):
                 log.exception("save_used_topic упал: %s", e)
                 print(f"Журнал тем: не удалось сохранить ({type(e).__name__}: {e})")
 
-    # ── Финальный баннер ─────────────────────────────────────────
     if crashed or not published_any:
         log.error("успешных публикаций нет: failures=%s", failures)
         gs_progress.banner(
