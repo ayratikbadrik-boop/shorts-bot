@@ -7,10 +7,14 @@
 # Через headless Python API (init + run_manifest) — ОДНА загрузка модели
 # на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 30 мин + загрузка.
 #
-# FIX (2026-12-13, v2): _pull_output качает с file_pattern="*.mp4" и
-# force=True. kaggle 1.8.4 без явного file_pattern молча пропускает
-# бинарники — kernels_output возвращает пустой каталог, хотя в Output
-# ядра clip0.mp4..clip5.mp4 есть (видно в логе ядра: clipN.mp4: XXXX КБ).
+# FIX (2026-12-13, v3): в kaggle 1.8.4 file_pattern трактуется как REGEX,
+# а не glob — '*.mp4' падает с ValueError «nothing to repeat». Паттерны
+# теперь валидные regex ('.*\.mp4$'), а при ЛЮБОЙ ошибке шаблонного pull
+# делаем полный pull без file_pattern — он скачивает всё, что есть в
+# output (включая .mp4 и batch_result.json).
+#
+# FIX (2026-12-13, v2): _pull_output качает с file_pattern и force=True.
+# kaggle 1.8.4 без явного file_pattern молча пропускает бинарники.
 #
 # FIX (2026-12-13, v1): kernels_output кладёт клипы в подпапку (output/
 # или <slug>/), а не в корень od. Ищем рекурсивно через glob **/*.mp4
@@ -463,41 +467,50 @@ def _wait_kernel(api, user, slug, deadline_min):
 def _pull_output(api, user, slug, dst):
     """Скачивает output ядра.
 
-    FIX (2026-12-13): kaggle 1.8.4 без явного file_pattern молча
-    пропускает бинарники (.mp4). Проверено на реальном прогоне: в логе
-    ядра «clip0.mp4: 4919 КБ», но kernels_output возвращает пустой
-    каталог. Теперь качаем с file_pattern="*.mp4" и force=True —
-    по одному шаблону за раз, чтобы не упасть на несовместимой версии
-    kaggle. Плюс fallback на старый API (без параметров), если
-    TypeError — на случай kaggle <1.6, где file_pattern нет.
+    FIX (2026-12-13, v3): в kaggle 1.8.4 file_pattern трактуется как
+    REGEX, а не glob — '*.mp4' падает с ValueError «nothing to repeat».
+    Паттерны теперь валидные regex ('.*\\.mp4$'), а при ЛЮБОЙ ошибке
+    шаблонного pull делаем полный pull без file_pattern — он скачивает
+    всё, что есть в output (включая .mp4 и batch_result.json).
+
+    История: в kaggle 1.8.4 без file_pattern молча пропускаются
+    бинарники (v2), а kernels_output кладёт файлы в подпапку, а не в
+    корень (v1) — поэтому дальше по коду поиск mp4 рекурсивный.
     """
     os.makedirs(dst, exist_ok=True)
 
-    def _try_pull(pattern):
+    def _full_pull():
         try:
-            api.kernels_output(f"{user}/{slug}", path=dst,
-                               file_pattern=pattern, force=True)
+            api.kernels_output(f"{user}/{slug}", path=dst, force=True)
             return True
         except TypeError:
-            # старый kaggle без file_pattern/force
-            return None
+            # совсем старый kaggle без force — качаем как есть
+            try:
+                api.kernels_output(f"{user}/{slug}", path=dst)
+                return True
+            except Exception as e:
+                print(f"Kaggle: pull (fallback) не удался "
+                      f"({type(e).__name__}: {str(e)[:120]})")
+                return False
         except Exception as e:
-            print(f"Kaggle: pull {pattern} не удался "
+            print(f"Kaggle: полный pull не удался "
                   f"({type(e).__name__}: {str(e)[:120]})")
             return False
 
-    # Сначала пробуем современный API с шаблонами
-    r1 = _try_pull("*.mp4")
-    if r1 is None:
-        # TypeError — старый kaggle, качаем без шаблона
+    for pattern in (r".*\.mp4$", r"batch_result\.json", r".*\.log$"):
         try:
-            api.kernels_output(f"{user}/{slug}", path=dst)
+            api.kernels_output(f"{user}/{slug}", path=dst,
+                               file_pattern=pattern, force=True)
+        except TypeError:
+            # старый kaggle без file_pattern — сразу полный pull
+            _full_pull()
+            return
         except Exception as e:
-            print(f"Kaggle: pull (fallback) не удался "
-                  f"({type(e).__name__}: {str(e)[:120]})")
-        return
-    _try_pull("batch_result.json")
-    _try_pull("*.log")
+            print(f"Kaggle: pull {pattern!r} не удался "
+                  f"({type(e).__name__}: {str(e)[:120]}) — полный pull")
+            _full_pull()
+            return
+    _full_pull()  # страховка: докачиваем всё, что шаблоны могли пропустить
 
 
 # ---------- Публичный API ----------
@@ -577,6 +590,8 @@ def animate_scenes_batch(items, out_dir):
 
         ok = sum(1 for p in out_paths if p)
         if ok == 0:
+            print("Kaggle: ни одного клипа — тяну лог ядра для диагностики")
+            _dump_kernel_log(api, user, slug)
             raise RuntimeError("Kaggle: ни одного клипа в output — ядро отработало пусто")
         print(f"Kaggle: получено клипов {ok} из {len(items)}")
         return out_paths
