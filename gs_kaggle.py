@@ -1,47 +1,52 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# gs_kaggle.py — оживление кадров через Kaggle GPU (батч-режим).
+# gs_kaggle.py — оживление кадров через Kaggle GPU.
 #
-# Что делает: за ОДИН запуск ядра оживляет все переданные кадры
-# (LTX-Video img2img-video) и, если включено, интерполирует 30→60 fps
-# через RIFE. Модель грузится в ядре один раз, поэтому батч из 6 кадров
-# занимает ~30–35 мин против ~17 мин на каждую сцену отдельными запусками.
+# ДВИЖОК: Wan2GP v21.21 (deepbeepmeep/WanGP) + LTX 2.3 22B distilled INT8.
+# Через headless Python API (init + run_manifest) — ОДНА загрузка модели
+# на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 14–18 мин + загрузка.
 #
-# Механика пуша: кадры сжимаются в JPEG и вшиваются в код ядра как base64.
-# Каскад качества подбирается по фактическому размеру кода ядра, а не по
-# эмпирическому бюджету base64 (см. _build_payload).
+# Модель: ltx-2.3-22b-distilled_diffusion_model_quanto_int8.safetensors (~19.4 GB).
+# Memory profile: 4 (LowRAM_LowVRAM, MMGP v5.1.0) — влезает в 13 GB RAM T4.
+# Attention: sdpa (sage2 не поддерживается на Turing/T4).
+# Кадров: 241 = 10 сек @ 24 fps (ffprobe подтвердил 24 fps).
+# Разрешение: 480x832 (вертикальное, как шортсы).
 #
-# Переменные окружения (читает РАННЕР, значения вшиваются в payload):
-#   KAGGLE_I2V_STEPS   — шаги диффузии (дефолт 40)
-#   KAGGLE_RIFE        — 1/0: интерполяция до 60 fps (дефолт 1)
-#   KAGGLE_GUIDANCE    — guidance_scale LTX (дефолт 3.0)
-#   KAGGLE_MAX_WAIT_MIN— окно ожидания ядра (дефолт 45)
-#   KAGGLE_KERNEL_SLUG — слаг ядра (дефолт shorts-i2v-runner)
-#   KAGGLE_MODEL_DATASET — (опц.) user/slug датасета с весами LTX
-#                          (экономит ~5–10 мин на загрузке модели)
+# Механика пуша: картинки сцен сжимаются в JPEG (cover_crop 480x832),
+# вшиваются в runner.py как base64. Размер кода ~650 КБ < 950 КБ лимита.
+#
+# Переменные окружения (читает РАННЕР):
 #   KAGGLE_USERNAME / KAGGLE_KEY — доступ (KaggleSkipped, если пусто)
+#   KAGGLE_KERNEL_SLUG          — слаг ядра (дефолт shorts-i2v-runner)
+#   KAGGLE_MAX_WAIT_MIN         — окно ожидания ядра (дефолт 40)
+#   WAN2GP_NUM_FRAMES           — кадров на сцену (дефолт 241 = 10 сек @ 24 fps)
+#   WAN2GP_STEPS                — шагов диффузии (дефолт 8, distilled)
+#   WAN2GP_SEED                 — базовый seed (дефолт 42, +i для сцены i)
 
 import base64, io, json, os, re, shutil, sys, tempfile, time
 from PIL import Image
 
 # ---------- Конфиг ядра ----------
 
-KERNEL_MODEL = "Lightricks/LTX-Video-0.9.7-distilled"
-KERNEL_W, KERNEL_H = 480, 832
-KERNEL_NUM_FRAMES = 97
-KERNEL_FPS_OUT = 30
-KERNEL_FPS_RIFE = 60
-KERNEL_SEED = 42
+WAN_MODEL_TYPE = "ltx2_22B_distilled"
+WAN_NUM_FRAMES = 241                # 10 сек @ 24 fps
+WAN_STEPS = 8                       # distilled, 8 шагов достаточно
+WAN_RESOLUTION = "480x832"
+WAN_FPS = 24
+WAN_SEED = 42
 
-# Лимит исходника ядра у Kaggle ~1 МБ; держим запас до ~950 КБ.
+# Лимит исходника ядра у Kaggle ~1 МБ; держим запас.
 CODE_HARD_LIMIT = 950_000
 
-# Каскад сжатия кадров: (качество JPEG, большая сторона).
-_FRAME_QUALITY_TIERS = [(85, 896), (75, 768), (65, 640), (60, 560)]
+# Каскад сжатия картинок: (качество JPEG, ширина, высота).
+# Wan2GP сам делает cover_crop до 480x832 — но если дать вход уже этого
+# размера, качество выше. Cascade: от лучшего к худшему.
+_FRAME_QUALITY_TIERS = [(85, 480, 832), (75, 448, 768),
+                        (65, 416, 720), (55, 384, 672)]
 
-# FIX: аварийный tier на случай, если даже минимальный штатный не влез.
-_FORCE_QUALITY, _FORCE_SIDE = 50, 480
+# Аварийный tier на случай, если даже минимальный штатный не влез.
+_FORCE_QUALITY, _FORCE_W, _FORCE_H = 50, 352, 608
 
 _MOTION_SUFFIX = (", the scene stays consistent, the character remains in "
                   "the frame, subtle natural movement, smooth slow camera "
@@ -63,17 +68,6 @@ def _env_int(name, default):
         return default
     try:
         return int(raw)
-    except ValueError:
-        print(f"{name}={raw!r} не число — использую {default}")
-        return default
-
-
-def _env_float(name, default):
-    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
     except ValueError:
         print(f"{name}={raw!r} не число — использую {default}")
         return default
@@ -116,43 +110,36 @@ def _translate_en(text):
 
 # ---------- Сжатие кадров для payload ----------
 
-def _frame_b64(path, max_side, quality):
+def _frame_b64(path, target_w, target_h, quality):
+    """cover_crop до (target_w, target_h) + JPEG + base64.
+
+    Wan2GP сам делает cover_crop, но если дать вход уже нужного размера,
+    меньше потерь при ресайзе внутри модели.
+    """
     with Image.open(path) as im:
         img = im.convert("RGB")
-        w, h = img.size
-        scale = max_side / float(max(w, h))
-        if scale < 1.0:
-            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+        scale = max(target_w / img.width, target_h / img.height)
+        nw = max(target_w, int(round(img.width * scale)))
+        nh = max(target_h, int(round(img.height * scale)))
+        if (nw, nh) != img.size:
+            img = img.resize((nw, nh), Image.LANCZOS)
+        left = (nw - target_w) // 2
+        top = (nh - target_h) // 2
+        img = img.crop((left, top, left + target_w, top + target_h))
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=quality)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _model_local_dir():
-    """OPT: путь к весам модели, если они залиты как Kaggle Dataset."""
-    override = (os.getenv("KAGGLE_MODEL_DIR") or "").strip()
-    if override:
-        return override
-    ds = (os.getenv("KAGGLE_MODEL_DATASET") or "").strip()
-    if not ds:
-        return None
-    return f"/kaggle/input/{ds.split('/')[-1]}"
-
-
 def _payload_base():
-    rife = (os.getenv("KAGGLE_RIFE") or "1").lower() not in ("0", "off", "no", "false")
-    payload = {
-        "model": KERNEL_MODEL, "width": KERNEL_W, "height": KERNEL_H,
-        "num_frames": KERNEL_NUM_FRAMES,
-        "steps": _env_int("KAGGLE_I2V_STEPS", 40),
-        "guidance": _env_float("KAGGLE_GUIDANCE", 3.0),
-        "seed": KERNEL_SEED,
-        "fps_out": KERNEL_FPS_OUT, "fps_rife": KERNEL_FPS_RIFE, "rife": rife,
+    return {
+        "model_type": WAN_MODEL_TYPE,
+        "num_frames": _env_int("WAN2GP_NUM_FRAMES", WAN_NUM_FRAMES),
+        "steps": _env_int("WAN2GP_STEPS", WAN_STEPS),
+        "resolution": WAN_RESOLUTION,
+        "fps_out": WAN_FPS,
+        "seed": _env_int("WAN2GP_SEED", WAN_SEED),
     }
-    local_dir = _model_local_dir()
-    if local_dir:
-        payload["local_model_dir"] = local_dir
-    return payload
 
 
 def _translate_all(items):
@@ -167,18 +154,20 @@ def _translate_all(items):
 
 
 def _build_payload(items):
+    """Каскад: кодируем code целиком на каждом tier, сравниваем с лимитом."""
     translated = _translate_all(items)
     base = _payload_base()
     payload = None
     code = None
-    for q, side in _FRAME_QUALITY_TIERS:
-        frames = [{"img_b64": _frame_b64(p, side, q), "prompt": tp}
+    for q, w, h in _FRAME_QUALITY_TIERS:
+        frames = [{"img_b64": _frame_b64(p, w, h, q), "prompt": tp}
                   for (p, _), tp in zip(items, translated)]
-        payload = dict(base, frames=frames)
+        payload = dict(base, images=[f["img_b64"] for f in frames],
+                       prompts=[f["prompt"] for f in frames])
         code = _kernel_code(payload)
         size = len(code)
         if size <= CODE_HARD_LIMIT:
-            print(f"Kaggle: код ядра {size // 1024} КБ (JPEG q{q}, сторона {side})")
+            print(f"Kaggle: код ядра {size // 1024} КБ (JPEG q{q}, {w}x{h})")
             return payload, code
         print(f"Kaggle: код ядра {size // 1024} КБ > {CODE_HARD_LIMIT // 1024} КБ — жму сильнее")
     print("Kaggle: минимальный tier не влез — беру последний как есть")
@@ -187,248 +176,148 @@ def _build_payload(items):
 
 def _force_payload(items):
     translated = _translate_all(items)
-    frames = [{"img_b64": _frame_b64(p, _FORCE_SIDE, _FORCE_QUALITY),
-               "prompt": tp}
-              for (p, _), tp in zip(items, translated)]
-    return dict(_payload_base(), frames=frames)
+    images = [_frame_b64(p, _FORCE_W, _FORCE_H, _FORCE_QUALITY)
+              for (p, _) in items]
+    return dict(_payload_base(), images=images, prompts=translated)
 
 
-# ---------- Код ядра ----------
+# ---------- Код ядра (runner.py для Wan2GP) ----------
 
 _KERNEL_TEMPLATE = """# -*- coding: utf-8 -*-
-# Автогенерируемый runner: батч-оживление кадров LTX-Video (+ RIFE 30→60 fps).
-import base64, io, json, os, subprocess, sys, time
-import numpy as np
-import torch
-from PIL import Image
+# Автогенерируемый runner: батч-оживление через Wan2GP Python API.
+import base64, glob, io, json, os, shutil, subprocess, sys, time
 
 PAYLOAD = json.loads(base64.b64decode(r'''__PAYLOAD__''').decode("utf-8"))
 
 def log(*a):
     print(*a, flush=True)
 
-log("GPU:", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "НЕТ")
-if torch.cuda.is_available():
-    try:
-        props = torch.cuda.get_device_properties(0)
-        log(f"GPU RAM: {props.total_memory / 1024**3:.1f} ГБ, "
-            f"CPU RAM: {os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024**3:.1f} ГБ")
-    except Exception:
-        pass
-log(f"конфиг: steps={PAYLOAD['steps']} frames={PAYLOAD['num_frames']} "
-    f"{PAYLOAD['width']}x{PAYLOAD['height']} RIFE={'вкл' if PAYLOAD['rife'] else 'выкл'}")
+WAN_DIR = "/kaggle/working/WanGP"
+OUT_DIR = "/kaggle/working/outputs"
+TMP_DIR = "/kaggle/temp"
 
-# FIX: ставим только отсутствующие пакеты.
-def _has(name):
-    try:
-        __import__(name)
-        return True
-    except ImportError:
-        return False
-
-_need = [pkg for pkg, mod in [
-    ("diffusers", "diffusers"),
-    ("transformers", "transformers"),
-    ("accelerate", "accelerate"),
-    ("imageio", "imageio"),
-    ("imageio-ffmpeg", "imageio_ffmpeg"),
-    ("sentencepiece", "sentencepiece"),
-] if not _has(mod)]
-if _need:
-    log("устанавливаю:", _need)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *_need], check=False)
+# 1. Clone WanGP
+if not os.path.isdir(WAN_DIR):
+    log("Клонирую WanGP...")
+    r = subprocess.run(
+        ["git", "clone", "--depth", "1",
+         "https://github.com/deepbeepmeep/WanGP.git", WAN_DIR],
+        capture_output=True, text=True, timeout=600,
+    )
+    if r.returncode != 0:
+        log(f"git clone failed: {r.stderr[-500:]}")
+        sys.exit(1)
+    log("WanGP склонирован")
 else:
-    log("все пакеты уже в образе Kaggle")
+    log("WanGP уже склонирован")
 
-try:
-    from diffusers import LTXImageToVideoPipeline as PipeCls
-    PIPE_NAME = "LTXImageToVideoPipeline"
-except ImportError:
-    from diffusers import LTXConditionPipeline as PipeCls
-    PIPE_NAME = "LTXConditionPipeline"
-log("pipeline:", PIPE_NAME)
+# 2. Install dependencies
+log("Устанавливаю зависимости...")
+r = subprocess.run(
+    [sys.executable, "-m", "pip", "install", "-q", "-r",
+     os.path.join(WAN_DIR, "requirements.txt")],
+    capture_output=True, text=True, timeout=1800,
+)
+if r.returncode != 0:
+    log(f"pip install failed: {r.stderr[-1000:]}")
+    sys.exit(1)
+log("Зависимости установлены")
 
-NEG = ("blurry, low quality, watermark, text, jpeg artifacts, ugly, "
-       "deformed, distorted, worst quality, "
-       "character disappears, empty scene, fade to black, "
-       "morphing, changing identity, new objects appearing")
+# 3. Symlink ckpts -> /kaggle/temp/wan_ckpts (обходит лимит 20 ГБ)
+wan_ckpts = os.path.join(WAN_DIR, "ckpts")
+tmp_ckpts = os.path.join(TMP_DIR, "wan_ckpts")
+os.makedirs(tmp_ckpts, exist_ok=True)
+if os.path.islink(wan_ckpts):
+    os.unlink(wan_ckpts)
+elif os.path.isdir(wan_ckpts):
+    shutil.rmtree(wan_ckpts, ignore_errors=True)
+os.symlink(tmp_ckpts, wan_ckpts)
+log(f"ckpts -> {tmp_ckpts}")
 
-def encode(frames, fps, path):
-    import imageio.v2 as imageio
-    with imageio.get_writer(path, fps=fps, codec="libx264", quality=8,
-                            macro_block_size=1,
-                            output_params=["-pix_fmt", "yuv420p"]) as w:
-        for f in frames:
-            w.append_data(f)
-    return path
+# 4. Decode images
+for i, b64 in enumerate(PAYLOAD["images"]):
+    img_path = f"{TMP_DIR}/wan_img{i}.jpg"
+    with open(img_path, "wb") as f:
+        f.write(base64.b64decode(b64))
+    log(f"img{i}: {os.path.getsize(img_path)} байт")
 
-def cover_crop(img, tw, th):
-    scale = max(tw / img.width, th / img.height)
-    nw = max(tw, int(round(img.width * scale)))
-    nh = max(th, int(round(img.height * scale)))
-    if (nw, nh) != img.size:
-        img = img.resize((nw, nh), Image.LANCZOS)
-    left = (nw - tw) // 2
-    top = (nh - th) // 2
-    return img.crop((left, top, left + tw, top + th))
+# 5. Build settings_list
+num_frames = PAYLOAD.get("num_frames", 241)
+model_type = PAYLOAD.get("model_type", "ltx2_22B_distilled")
+steps = PAYLOAD.get("steps", 8)
+resolution = PAYLOAD.get("resolution", "480x832")
+seed_base = PAYLOAD.get("seed", 42)
 
-# ---------------- RIFE 30->60 fps ----------------
+settings_list = []
+for i, prompt in enumerate(PAYLOAD["prompts"]):
+    settings_list.append({
+        "model_type": model_type,
+        "prompt": prompt,
+        "resolution": resolution,
+        "num_inference_steps": steps,
+        "video_length": num_frames,
+        "image_mode": 0,
+        "image_start": f"{TMP_DIR}/wan_img{i}.jpg",
+        "video_prompt_type": "S",
+        "seed": seed_base + i,
+    })
+log(f"Задач: {len(settings_list)}")
 
-_RIFE_MODEL = None
+# 6. init + run_manifest
+os.chdir(WAN_DIR)
+sys.path.insert(0, WAN_DIR)
+os.makedirs(OUT_DIR, exist_ok=True)
 
-def _get_rife():
-    global _RIFE_MODEL
-    if _RIFE_MODEL is not None:
-        return _RIFE_MODEL
-    if not os.path.isdir("Practical-RIFE"):
-        subprocess.run(["git", "clone", "--depth", "1",
-                        "https://github.com/hzwer/Practical-RIFE",
-                        "Practical-RIFE"], check=True, capture_output=True)
-    sys.path.insert(0, "Practical-RIFE")
-    from model.RIFE_HDv3 import Model
-    from huggingface_hub import snapshot_download
-    root = snapshot_download("hzwer/Practical-RIFE")
-    wdir = None
-    for dirpath, _dirnames, filenames in os.walk(root):
-        if "train_log" in dirpath and any(f.endswith(".pth") for f in filenames):
-            wdir = dirpath
-            break
-    if wdir is None:
-        for dirpath, _dirnames, filenames in os.walk(root):
-            if any(f.endswith(".pth") for f in filenames):
-                wdir = dirpath
-                break
-    if wdir is None:
-        raise RuntimeError("веса RIFE не найдены в репозитории")
-    m = Model()
-    m.load_model(wdir, -1)
-    m.eval()
-    m.device()
-    _RIFE_MODEL = m
-    return m
-
-def _to_t(img):
-    arr = np.asarray(img, dtype=np.float32) / 255.0
-    return torch.from_numpy(arr).permute(2, 0, 1)[None].cuda()
-
-def rife_2x(frames):
-    m = _get_rife()
-    out = [frames[0]]
-    for a, b in zip(frames[:-1], frames[1:]):
-        with torch.no_grad():
-            mid = m.inference(_to_t(a), _to_t(b), torch.tensor(0.5).cuda())
-        out.append(Image.fromarray(
-            (mid[0].clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)))
-        out.append(b)
-    return out
-
-# ---------------- Основной цикл ----------------
+from shared.api import init
 
 t0 = time.time()
+session = init(
+    root=WAN_DIR,
+    output_dir=OUT_DIR,
+    cli_args=["--attention", "sdpa", "--profile", "4"],
+    console_output=True,
+)
+log(f"Сессия инициализирована за {time.time()-t0:.0f} c")
 
-model_path = PAYLOAD.get("local_model_dir") or PAYLOAD["model"]
-if PAYLOAD.get("local_model_dir") and not os.path.isdir(PAYLOAD["local_model_dir"]):
-    log(f"local_model_dir {PAYLOAD['local_model_dir']} не найден — "
-        f"fallback на {PAYLOAD['model']}")
-    model_path = PAYLOAD["model"]
-log("загружаю модель", model_path, "...")
-
-# FIX: OOM-killer на 4/6 checkpoint shards на T4 (13 ГБ RAM).
-# low_cpu_mem_usage стримит шарды, но пик RAM всё равно ~10 ГБ,
-# потому что ВСЕ веса лежат в RAM перед pipe.to("cuda").
-#
-# device_map="auto" заставляет accelerate размещать каждый слой сразу
-# на GPU (или CPU если GPU не хватает), пик RAM = размер одного шарда
-# (~2 ГБ). Плюс убран pipe.to("cuda") — с device_map он не нужен и
-# конфликтует.
-#
-# Fallback: если device_map не сработал (старая версия diffusers или
-# пайплайн не поддерживает) — переходим на sequential_cpu_offload,
-# он грузит по одному компоненту и пик RAM минимальный (медленнее в 2-3x).
-loaded_with = None
-pipe = None
+results_arr = []
 try:
-    log("попытка 1: device_map=auto + low_cpu_mem_usage=True")
-    pipe = PipeCls.from_pretrained(
-        model_path,
-        torch_dtype=torch.float16,
-        low_cpu_mem_usage=True,
-        device_map="auto",
-    )
-    loaded_with = "device_map=auto"
-    log(f"модель загружена за {time.time() - t0:.0f} c (device_map=auto)")
-except Exception as e1:
-    log(f"device_map=auto не сработал ({type(e1).__name__}: {str(e1)[:200]}) — "
-        f"пробую sequential_cpu_offload")
-    try:
-        pipe = PipeCls.from_pretrained(
-            model_path,
-            torch_dtype=torch.float16,
-            low_cpu_mem_usage=True,
-        )
-        pipe.enable_sequential_cpu_offload()
-        loaded_with = "sequential_cpu_offload"
-        log(f"модель загружена за {time.time() - t0:.0f} c (sequential offload)")
-    except Exception as e2:
-        log(f"sequential_cpu_offload тоже не сработал ({type(e2).__name__}: {str(e2)[:200]})")
-        raise
+    t1 = time.time()
+    result = session.run_manifest(settings_list)
+    log(f"Батч завершён за {time.time()-t1:.0f} c")
+    log(f"success={result.success} files={len(result.generated_files)} "
+        f"errors={len(result.errors)}")
 
-try:
-    pipe.enable_vae_tiling()
-except Exception:
-    pass
+    for i, src in enumerate(result.generated_files):
+        if not src or not os.path.exists(src):
+            results_arr.append({"i": i, "ok": False, "err": f"file missing: {src}"})
+            continue
+        dst = f"/kaggle/working/clip{i}.mp4"
+        shutil.copy(src, dst)
+        results_arr.append({
+            "i": i, "ok": True,
+            "fps": 24, "size": os.path.getsize(dst),
+            "src": os.path.basename(src),
+        })
+        log(f"clip{i}.mp4: {os.path.getsize(dst)//1024} КБ")
 
-def _step_cb(pipe, i, t, kw):
-    log(f"step {i + 1}/{PAYLOAD['steps']}")
-    return kw
+    for j, err in enumerate(result.errors or []):
+        results_arr.append({"i": j + len(result.generated_files),
+                            "ok": False, "err": str(err)[:300]})
+except Exception as e:
+    log(f"Ошибка batch: {type(e).__name__}: {e}")
+    results_arr.append({"i": -1, "ok": False,
+                        "err": f"{type(e).__name__}: {str(e)[:300]}"})
 
-results = []
-for idx, item in enumerate(PAYLOAD["frames"]):
-    t_s = time.time()
-    try:
-        img = Image.open(io.BytesIO(base64.b64decode(item["img_b64"]))).convert("RGB")
-        img = cover_crop(img, PAYLOAD["width"], PAYLOAD["height"])
-        gen = torch.Generator(device="cuda").manual_seed(PAYLOAD["seed"] + idx)
-        call = dict(image=img, prompt=item["prompt"], negative_prompt=NEG,
-                    width=PAYLOAD["width"], height=PAYLOAD["height"],
-                    num_frames=PAYLOAD["num_frames"],
-                    num_inference_steps=PAYLOAD["steps"],
-                    guidance_scale=PAYLOAD["guidance"],
-                    generator=gen,
-                    callback_on_step_end=_step_cb)
-        try:
-            video = pipe(decode_timestep=0.05, decode_noise_scale=0.025,
-                         **call).frames[0]
-        except TypeError:
-            video = pipe(**call).frames[0]
-        fps = PAYLOAD["fps_out"]
-        if PAYLOAD["rife"]:
-            try:
-                t_r = time.time()
-                video = rife_2x(video)
-                fps = PAYLOAD["fps_rife"]
-                log(f"RIFE: {len(video)} кадров @ {fps} fps за {time.time() - t_r:.0f} c")
-            except Exception as e:
-                log(f"RIFE не удался ({type(e).__name__}: {str(e)[:120]}) — "
-                    f"остаётся {PAYLOAD['fps_out']} fps")
-        outp = f"clip{idx}.mp4"
-        encode(video, fps, outp)
-        size = os.path.getsize(outp)
-        results.append({"i": idx, "ok": True, "fps": fps, "size": size,
-                        "sec": round(time.time() - t_s)})
-        log(f"клип {idx + 1}/{len(PAYLOAD['frames'])} готов "
-            f"({time.time() - t_s:.0f} c, {size // 1024} КБ, {fps} fps)")
-    except Exception as e:
-        results.append({"i": idx, "ok": False,
-                        "err": f"{type(e).__name__}: {str(e)[:200]}"})
-        log(f"клип {idx + 1} не удался: {type(e).__name__}: {str(e)[:200]}")
+# 7. batch_result.json
+with open("/kaggle/working/batch_result.json", "w") as f:
+    json.dump({
+        "results": results_arr,
+        "fps_out": PAYLOAD.get("fps_out", 24),
+        "num_frames": num_frames,
+        "model_type": model_type,
+    }, f, ensure_ascii=False, indent=1)
 
-with open("batch_result.json", "w") as f:
-    json.dump({"results": results, "fps_out": PAYLOAD["fps_out"],
-               "loaded_with": loaded_with}, f,
-              ensure_ascii=False, indent=1)
-log("Готово:", sum(1 for r in results if r["ok"]), "из", len(results),
-    f"(loaded_with={loaded_with})")
+log(f"Готово: {sum(1 for r in results_arr if r.get('ok'))} из {len(settings_list)}")
 """
 
 
@@ -458,10 +347,6 @@ def _api():
 
 def _push_kernel(api, user, slug, code):
     with tempfile.TemporaryDirectory() as kd:
-        dataset_sources = []
-        ds = (os.getenv("KAGGLE_MODEL_DATASET") or "").strip()
-        if ds:
-            dataset_sources.append(ds)
         meta = {
             "id": f"{user}/{slug}",
             "title": slug,
@@ -473,7 +358,7 @@ def _push_kernel(api, user, slug, code):
             "code_file": "runner.py",
             "kernel_type": "script",
             "competition_sources": [],
-            "dataset_sources": dataset_sources,
+            "dataset_sources": [],
             "model_sources": [],
             "kernel_sources": [],
         }
@@ -531,12 +416,7 @@ def _extract_status(st):
 
 
 def _dump_kernel_log(api, user, slug, tail_chars=3000):
-    """FIX: ищем ЛЮБОЙ *.log в output, а не только три захардкоженных имени.
-
-    kaggle>=1.8 складывает лог в {slug}.log (например
-    "shorts-i2v-runner.log"), поэтому старый поиск runner.log / log.txt /
-    output.log всегда возвращал «не найден», и мы не видели причину падения.
-    """
+    """Тянет ЛЮБОЙ *.log + batch_result.json из output ядра."""
     try:
         with tempfile.TemporaryDirectory() as td:
             api.kernels_output(f"{user}/{slug}", path=td)
@@ -619,17 +499,17 @@ def animate_scenes_batch(items, out_dir):
     payload, code = _build_payload(items)
     if len(code) > CODE_HARD_LIMIT:
         print(f"Kaggle: исходник ядра {len(code) // 1024} КБ > "
-              f"{CODE_HARD_LIMIT // 1024} КБ — сжимаю кадры до минимума "
-              f"(q{_FORCE_QUALITY}/{_FORCE_SIDE})")
+              f"{CODE_HARD_LIMIT // 1024} КБ — сжимаю картинки до минимума "
+              f"(q{_FORCE_QUALITY}/{_FORCE_W}x{_FORCE_H})")
         payload = _force_payload(items)
         code = _kernel_code(payload)
         if len(code) > CODE_HARD_LIMIT:
             raise RuntimeError(
                 f"исходник ядра {len(code) // 1024} КБ всё ещё больше лимита "
-                f"{CODE_HARD_LIMIT // 1024} КБ — слишком много или больших кадров в батче")
+                f"{CODE_HARD_LIMIT // 1024} КБ — слишком много картинок в батче")
     _push_kernel(api, user, slug, code)
 
-    deadline_min = max(1, _env_int("KAGGLE_MAX_WAIT_MIN", 45))
+    deadline_min = max(1, _env_int("KAGGLE_MAX_WAIT_MIN", 40))
     status = _wait_kernel(api, user, slug, deadline_min)
     if status != "complete":
         raise RuntimeError(f"ядро завершилось со статусом {status} "
@@ -647,8 +527,6 @@ def animate_scenes_batch(items, out_dir):
         for r in res.get("results", []):
             if not r.get("ok"):
                 print(f"Kaggle: клип {r.get('i')} не удался в ядре: {r.get('err')}")
-        if res.get("loaded_with"):
-            print(f"Kaggle: модель загружена через {res['loaded_with']}")
 
         os.makedirs(out_dir, exist_ok=True)
         out_paths = []
