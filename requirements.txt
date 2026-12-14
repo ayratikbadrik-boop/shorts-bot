@@ -57,12 +57,32 @@ google-auth-oauthlib==1.1.0
 # 5-10 секунд и засоряет лог. 2.30.3 — именно то, что pip выбирает сам.
 google-api-core==2.30.3
 
-# --- HuggingFace: оживление первого кадра через ZeroGPU Space ---
-# Пин <1.0 ради стабильности, но с обратной стороной: если HF поменяет
-# протокол Space API, оживление начнёт молча возвращать None — и это
-# первое место, куда смотреть при «пропавшей» анимации первых сцен.
-gradio_client>=0.7.3,<1.0
+# --- HuggingFace: оживление первого кадра через ZeroGPU Space (gs_hf_animate.py v9) ---
+# v9 работает с Gradio 5.x REST API напрямую через httpx, БЕЗ gradio_client.
+# Это устранило корень JSONDecodeError из v1–v6: старый gradio_client<1.0
+# стучался на /info (старый путь), а Gradio 5.x Space отвечает на
+# /gradio_api/info, и клиент падал на "Expecting value: line 1 column 1".
+#
+# httpx нужен для:
+#   - /gradio_api/upload (multipart-загрузка картинки → FileData);
+#   - POST /gradio_api/call/generate (запуск генерации, получаем event_id);
+#   - GET /gradio_api/call/generate/{event_id} (SSE-поток с результатом).
+# 0.27 — минимальная версия с httpx.Timeout(connect=, read=, write=, pool=),
+# на которой проверен v9 (per-phase таймауты для SSE-стрима).
+httpx>=0.27,<1.0
+
+# huggingface_hub остаётся: используется в gs_kaggle.py / других модулях
+# для работы с HF API (не для вызова Space). Пин <1.0 — как было.
 huggingface_hub>=0.20.3,<1.0
+
+# gradio_client — КАНДИДАТ НА УДАЛЕНИЕ после проверки:
+#   grep -rn "gradio_client" --include="*.py" .
+# Если других импортов кроме старого gs_hf_animate.py (v1–v6) нет — можно
+# убрать эту строку и шаг "Check critical deps" в workflow переписать с
+# проверки gradio_client на httpx. Пока оставлен для страховки на случай,
+# что какой-то вспомогательный модуль или старый закоммиченный скрипт его
+# ещё тянет.
+gradio_client>=0.7.3,<1.0
 
 # --- TTS: Silero через torch.hub ---
 # КРИТИЧНО: torch.hub.load НЕ ставит зависимости модели. silero_tts
