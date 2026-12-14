@@ -1,31 +1,43 @@
 # -*- coding: utf-8 -*-
 # gs_hf_animate.py — батч-оживление через Hugging Face ZeroGPU Space.
 #
-# Space: zerogpu-aoti/wan2-2-fp8da-aoti-faster (Wan 2.2 14B I2V, FP8).
+# Space по умолчанию: multimodalart/Hunyuan-Video-1-5 (HunyuanVideo 1.5 I2V).
 # Через gradio_client: submit() + polling + deadline, обработка HTTP URL,
 # валидация mp4 по magic-байтам, маскирование токена в логах.
-# Один HF_TOKEN (PRO: 40 мин GPU/день). 6 сцен ≈ 3–4 мин квоты,
-# 36 сцен ≈ 18–24 мин — Pro накрывает полный прогон.
+#
+# Один HF_TOKEN (PRO: 40 мин GPU/день). 6 сцен ≈ 12–18 мин квоты,
+# 36 сцен — впритык к дневной квоте, разбивайте на два прогона (resume
+# подхватит готовое).
 #
 # Контракт совпадает с gs_kaggle.animate_scenes_batch:
 #   hf_animate_scenes_batch(items, out_dir) -> list[str | None]
 #
 # HF_I2V_SPACE:
-#   * не задана        → _DEFAULT_SPACE;
+#   * не задана        → _DEFAULT_SPACE (HunyuanVideo 1.5);
 #   * off/no/0/false   → HFAnimSkipped (пайплайн уйдёт на Kaggle/статику);
-#   * пустая строка    → как «не задана», тоже _DEFAULT_SPACE.
+#   * пустая строка    → как «не задана», тоже _DEFAULT_SPACE;
+#   * owner/name       → используется как есть.
+#   Мусор без "/" (например, "in") → HFAnimSkipped с понятным сообщением
+#   вместо 404 от Hugging Face.
 #
-# v5 (2026-12-14):
-#   * _make_client НЕ уходит в аноним молча: если PRO-токен не принят
-#     ни одной формой kwarg — HFAnimSkipped, а не «сожжём чужую квоту»;
-#   * недоступный Space → break батч целиком (а не 6 одинаковых
-#     таймаутов на _make_client);
-#   * quota-ошибка ловится и в job.result() через str(result) — Space
-#     иногда возвращает {"error": "quota exceeded"} вместо исключения;
-#   * убран мёртвый finally: pass и недостижимая ветка quota_dead;
+# v6 (2026-12-14) — переход на HunyuanVideo 1.5 I2V:
+#   * api_name="/generate" (было "/generate_video" у Wan);
+#   * параметры Hunyuan: length (кадры), steps, shift, seed, guidance,
+#     do_rewrite (вместо duration_seconds / guidance_scale*);
+#   * result — кортеж (video, actual_prompt_used) → _extract_video
+#     рекурсивно достаёт video и понимает dict-обёртки gradio.File;
+#   * _make_client: сначала token=, потом hf_token= (новые gradio_client);
+#   * валидация формата owner/name в _resolve_space (защита от "in");
+#   * env HF_LENGTH / HF_STEPS / HF_SHIFT / HF_SEED / HF_GUIDANCE /
+#     HF_DO_REWRITE — все параметры Hunyuan настраиваются без правок кода.
+#
+# v5 (сохранено):
+#   * _make_client НЕ уходит в аноним молча — HFAnimSkipped;
+#   * недоступный Space → break батч целиком;
+#   * quota-ошибка ловится и в job.result() через str(result);
 #   * resume: готовые scene{i}_anim.mp4 не перегенерируются
 #     (HF_FORCE_REANIMATE=1 — принудительно заново);
-#   * в лог пишется время handshake клиента (видно, если Space просыпался).
+#   * клиент один на батч, close() в finally; handshake в дедлайне сцены 0.
 #
 # ВАЖНО: HF_TOKEN — токен PRO-аккаунта (квота считается по токену).
 
@@ -37,8 +49,8 @@ import urllib.request
 
 log = logging.getLogger(__name__)
 
-_DEFAULT_SPACE = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
-_DEFAULT_DEADLINE = 240.0
+_DEFAULT_SPACE = "multimodalart/Hunyuan-Video-1-5"
+_DEFAULT_DEADLINE = 300.0   # Hunyuan на ZeroGPU: 2–3 мин/сцену + запас
 _SUBMIT_RETRIES = 2
 _SUBMIT_RETRY_DELAY = 5.0
 
@@ -54,12 +66,15 @@ _MP4_MAGIC = b"ftyp"
 
 
 class HFAnimSkipped(Exception):
-    """HF_TOKEN не задан, HF_I2V_SPACE=off или PRO-токен не пробрасывается."""
+    """HF_TOKEN не задан, HF_I2V_SPACE=off, кривой формат Space
+    или PRO-токен не пробрасывается — оживление пропускается."""
 
 
 class HFQuotaExhausted(Exception):
     """Дневная квота ZeroGPU исчерпана — батч прерывается досрочно."""
 
+
+# ---------------------------------------------------------------- env
 
 def _env_float(name, default):
     raw = (os.getenv(name) or "").strip().strip('"').strip("'")
@@ -94,6 +109,8 @@ def _env_bool(name, default=False):
     log.warning("%s=%r не bool — использую %s", name, raw, default)
     return default
 
+
+# ------------------------------------------------------------- helpers
 
 def _mask(s, token):
     if token and token in s:
@@ -142,17 +159,29 @@ def _is_valid_mp4(path):
 
 
 def _extract_video(result):
+    """Достать видео из ответа Space.
+
+    HunyuanVideo 1.5 возвращает (video, actual_prompt_used) — кортеж из
+    двух элементов, video — filepath (str) или dict от gradio.File.
+    Wan возвращал list/tuple/str/dict. Рекурсивно разворачиваем.
+    """
     if isinstance(result, (list, tuple)):
-        return result[0] if result else None
+        if not result:
+            return None
+        return _extract_video(result[0])
     if isinstance(result, dict):
-        return result.get("video") or result.get("path") or result.get("url")
+        return (result.get("video")
+                or result.get("path")
+                or result.get("url"))
     return result
 
+
+# ---------------------------------------------------------------- client
 
 def _make_client(space, token):
     """Клиент один на батч.
 
-    Токен обязателен: если ни hf_token=, ни token= не приняты этой
+    Токен обязателен: если ни token=, ни hf_token= не приняты этой
     версией gradio_client — HFAnimSkipped, а не тихий аноним (иначе
     сожжём чужую IP-квоту вместо PRO).
     """
@@ -161,17 +190,15 @@ def _make_client(space, token):
     assert token, "token проверен в hf_animate_scenes_batch"
 
     last_err = None
-    for kw in ({"hf_token": token}, {"token": token}):
+    # gradio_client 2.x: token=; 1.x: hf_token=. Пробуем оба.
+    for kw in ({"token": token}, {"hf_token": token}):
         try:
             return Client(space, **kw)
         except TypeError as e:
             last_err = e
             continue
-    # Сюда попадаем, только если ОБЕ формы kwarg отвергнуты.
-    # Любое другое исключение (сеть, 5xx, Space не существует) уже
-    # вылетело из Client() наверх — вызывающий батч его поймает.
     log.error(
-        "HF: gradio_client не принял ни hf_token=, ни token= (%s) — "
+        "HF: gradio_client не принял ни token=, ни hf_token= (%s) — "
         "PRO-квота НЕ пробрасывается. Проверьте версию gradio_client",
         _mask(str(last_err)[:120], token) if last_err else "нет ошибки",
     )
@@ -200,6 +227,8 @@ def _submit_with_retry(client, kwargs, token, deadline_ts):
     return None
 
 
+# ------------------------------------------------------------- download
+
 def _download_video(url, dst, token, retries=2):
     """Скачать mp4 атомарно (через .part) + валидация magic-байтов."""
     tmp = dst + ".part"
@@ -225,12 +254,13 @@ def _download_video(url, dst, token, retries=2):
     return None
 
 
+# ---------------------------------------------------------- space call
+
 def _call_space(client, token, img_path, prompt, deadline_ts, out_filename):
-    """Один вызов Space: submit + poll + download.
+    """Один вызов HunyuanVideo 1.5: submit + poll + download.
 
     HFQuotaExhausted — если квота кончилась в submit, в result или в теле
-    результата (Space иногда кладёт {"error": "quota exceeded"}).
-    None — любая другая ошибка сцены.
+    результата. None — любая другая ошибка сцены.
     """
     if not os.path.exists(img_path):
         log.warning("HF: входного изображения нет: %s", img_path)
@@ -241,16 +271,20 @@ def _call_space(client, token, img_path, prompt, deadline_ts, out_filename):
         log.warning("HF: handle_file не найден в gradio_client — пропускаю")
         return None
 
+    # Параметры HunyuanVideo 1.5 (см. view_api):
+    #   input_image, prompt, length, steps, shift, seed, guidance,
+    #   do_rewrite → (result: Video, actual_prompt_used: str)
+    # length — КАДРЫ (61 кадр ≈ 3.8 с при 16 fps), не секунды.
     submit_kwargs = dict(
         input_image=handle_file(img_path),
         prompt=prompt or "gentle cartoon animation, subtle movement",
+        length=_env_float("HF_LENGTH", 61),
         steps=_env_int("HF_STEPS", 6),
-        duration_seconds=_env_float("HF_DURATION_SEC", 3.5),
-        guidance_scale=_env_float("HF_GUIDANCE", 1.0),
-        guidance_scale_2=_env_float("HF_GUIDANCE_2", 1.0),
-        seed=_env_int("HF_SEED", 42),
-        randomize_seed=False,
-        api_name="/generate_video",
+        shift=_env_float("HF_SHIFT", 5.0),
+        seed=_env_int("HF_SEED", -1),
+        guidance=_env_float("HF_GUIDANCE", 1.0),
+        do_rewrite=_env_bool("HF_DO_REWRITE", True),
+        api_name="/generate",
     )
 
     job = _submit_with_retry(client, submit_kwargs, token, deadline_ts)
@@ -301,6 +335,8 @@ def _call_space(client, token, img_path, prompt, deadline_ts, out_filename):
     return None
 
 
+# ------------------------------------------------------------- resolve
+
 def _resolve_space():
     raw = os.getenv("HF_I2V_SPACE")
     if raw is None:
@@ -310,28 +346,38 @@ def _resolve_space():
         raise HFAnimSkipped(f"HF_I2V_SPACE={raw!r} — HF отключён")
     if not space:
         return _DEFAULT_SPACE
+    # Space-имя: owner/name, оба непустые, без пробелов.
+    parts = space.split("/")
+    if (len(parts) != 2 or not parts[0] or not parts[1]
+            or any(" " in p for p in parts)):
+        raise HFAnimSkipped(
+            f"HF_I2V_SPACE={raw!r} — не похоже на owner/name "
+            f"(ожидается, например, 'multimodalart/Hunyuan-Video-1-5')"
+        )
     return space
 
 
+# ---------------------------------------------------------------- batch
+
 def hf_animate_scenes_batch(items, out_dir):
-    """Батч-оживление через HF Space.
+    """Батч-оживление через HF Space (по умолчанию HunyuanVideo 1.5).
 
     items: list[(image_path, prompt)]
     out_dir: куда сохранять scene{i}_anim.mp4
     Возвращает: list[str | None] длины len(items).
 
-    На каждую сцену свой дедлайн HF_ANIM_DEADLINE_SEC (по умолчанию 240 с),
-    включающий handshake клиента на сцене 0. Упавшая сцена → None, пайплайн
-    идёт дальше без падения.
+    На каждую сцену свой дедлайн HF_ANIM_DEADLINE_SEC (по умолчанию 300 с),
+    включающий handshake клиента на сцене 0. Упавшая сцена → None,
+    пайплайн идёт дальше без падения.
 
     Resume: если scene{i}_anim.mp4 уже существует и валиден — сцена
-    пропускается (квота не тратится). HF_FORCE_REANIMATE=1 — перегенерировать.
+    пропускается. HF_FORCE_REANIMATE=1 — перегенерировать.
 
     Исчерпание квоты ZeroGPU → оставшиеся сцены сразу None + лог:
     квота обновится через 24 ч после первого обращения к GPU.
 
-    HF_TOKEN не пробрасывается в gradio_client → HFAnimSkipped (пайплайн
-    уйдёт на Kaggle/статику, PRO-квота не тратится зря).
+    HF_TOKEN не пробрасывается в gradio_client или Space-имя кривое
+    → HFAnimSkipped (пайплайн уйдёт на Kaggle/статику).
     """
     if not items:
         return []
@@ -347,8 +393,6 @@ def hf_animate_scenes_batch(items, out_dir):
     force_reanimate = _env_bool("HF_FORCE_REANIMATE", False)
     out_paths = [None] * len(items)
 
-    # Клиент — один на батч. Если создать не удалось — падаем сразу,
-    # а не 6 одинаковых таймаутов на каждой сцене.
     client = None
     try:
         for i, (img_path, prompt) in enumerate(items):
@@ -366,7 +410,6 @@ def hf_animate_scenes_batch(items, out_dir):
             t0 = time.time()
 
             if client is None:
-                # Создание клиента входит в дедлайн сцены 0.
                 t_c = time.time()
                 try:
                     client = _make_client(space, token)
@@ -379,8 +422,7 @@ def hf_animate_scenes_batch(items, out_dir):
                         type(e).__name__, _mask(str(e)[:200], token),
                     )
                     break
-                log.info("HF: клиент создан за %.1f с",
-                         time.time() - t_c)
+                log.info("HF: клиент создан за %.1f с", time.time() - t_c)
 
             try:
                 result = _call_space(client, token, img_path, prompt,
