@@ -1,28 +1,35 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# Оживление: батч-режим Kaggle — все кадры одним запуском ядра.
-# Wan2GP v21.21 + LTX 2.3 22B distilled INT8 через headless Python API
-# (init + run_manifest) — ОДНА загрузка модели на все сцены.
+# Оживление: HF Space (основной) → Kaggle (fallback).
+# HF: ZeroGPU Space zerogpu-aoti/wan2-2-fp8da-aoti-faster через gradio_client.
+# Kaggle: Wan2GP v21.21 + LTX 2.3 22B distilled INT8 (батч-режим, как раньше).
+#
+# Переключатели (Settings → Variables):
+#   USE_HF_ANIM=on/off   — HF-оживление (по умолчанию on)
+#   USE_KAGGLE=on/off    — Kaggle-fallback (сейчас off)
+#
+# FIX (2026-12-14, v5):
+#   * HF-оживление добавлено как основной путь. Kaggle оставлен
+#     fallback-веткой и включается через USE_KAGGLE=on.
+#   * _animate_batch: сначала HF, при неудаче/пустом результате —
+#     Kaggle. Перед fallback бюджет сбрасывается (time.time()),
+#     чтобы время ожидания HF не съело окно Kaggle.
+#   * Импорт Kaggle-функции переименован в kaggle_animate_scenes_batch,
+#     чтобы не конфликтовать с hf_animate_scenes_batch.
 #
 # FIX (2026-12-14, v4):
 #   * PIPELINE_BUDGET_SEC: дефолт приведён к 1800 (как в workflow).
-#     Раньше код по умолчанию давал 3600 — локальный запуск без workflow
-#     неожиданно получал 60 мин бюджета вместо 30.
 #   * current_stage ставится ДО этапов 4/5/6 («images», «animate»,
 #     «clips»), а не только перед «render_ru»/«render_en»/«publish».
-#     Раньше падение на этапе 4 уходило в mark_failed(run_id, "init", ...)
-#     — баннер говорил «init», хотя упали картинки.
 #
 # FIX (2026-12-13, v3): _setup_logging() глушит шумные библиотеки
 # (moviepy, still_motion, imageio_ffmpeg, py.warnings) и технический
-# print из сторонних пакетов (SpeechKit, [Kernels], [WanGP], [MMGP],
-# Hooked to, Async loading, Reserved RAM). В логе остаются только
-# этапы gs_progress + важные события пайплайна — читается глазами.
+# print из сторонних пакетов. В логе остаются только этапы gs_progress
+# + важные события пайплайна.
 #
-# FIX (2026-12-13, v2): _animate_batch возвращает time.time() (текущее
-# время) при ошибке/пропуске Kaggle, а не t_k. Бюджет сбрасывается,
-# пайплайн собирает статику без падения на этапе 6.
+# FIX (2026-12-13, v2): _animate_batch возвращает time.time() при
+# ошибке/пропуске — бюджет сбрасывается, пайплайн собирает статику.
 
 import argparse
 import hashlib
@@ -55,7 +62,8 @@ from gs_config import (
     USE_KAGGLE,
     YA_API_KEY,
 )
-from gs_kaggle import KaggleSkipped, animate_scenes_batch
+from gs_hf_animate import HFAnimSkipped, hf_animate_scenes_batch
+from gs_kaggle import KaggleSkipped, animate_scenes_batch as kaggle_animate_scenes_batch
 from gs_notify import notify_failure, notify_success
 from gs_publish import (
     PublishSkipped,
@@ -147,28 +155,73 @@ def _cleanup_output_videos(keep):
 def _animate_batch(items, tmp, t_pipeline):
     if not items:
         return None, t_pipeline
-    if not USE_KAGGLE:
-        print("Kaggle отключён (USE_KAGGLE=off) — все сцены останутся статичными")
-        return None, t_pipeline
-    print(f"Оживление: Kaggle-батч на {len(items)} кадров — один запуск ядра")
-    t_k = time.time()
-    try:
-        anim_paths = animate_scenes_batch(items, tmp)
-    except KaggleSkipped as e:
-        print(f"Kaggle: пропущен ({e}) — все сцены останутся статичными")
-        # FIX (v2): time.time() — сброс бюджета. Время ожидания Kaggle
-        # не считается потраченным на пайплайн.
-        return None, time.time()
-    except Exception as e:
+
+    use_hf = (os.getenv("USE_HF_ANIM", "on") or "on").lower() == "on"
+    use_kaggle = bool(USE_KAGGLE)
+
+    if not use_hf and not use_kaggle:
         print(
-            f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]}) — "
-            f"все сцены останутся статичными"
+            "Оживление отключено (USE_HF_ANIM=off, USE_KAGGLE=off) — "
+            "все сцены останутся статичными"
         )
+        return None, t_pipeline
+
+    # ── Основной путь: Hugging Face ──────────────────────────
+    if use_hf:
+        print(f"Оживление: HF Space на {len(items)} кадров")
+        t_k = time.time()
+        try:
+            anim_paths = hf_animate_scenes_batch(items, tmp)
+            if anim_paths and any(anim_paths):
+                elapsed = time.time() - t_k
+                t_pipeline += elapsed
+                print(
+                    f"HF-оживление заняло {elapsed / 60:.1f} мин — "
+                    f"бюджет пайплайна компенсирован"
+                )
+                return anim_paths, t_pipeline
+            print("HF не дал анимаций — пробую Kaggle (fallback)")
+        except HFAnimSkipped as e:
+            print(f"HF: пропущен ({e}) — пробую Kaggle (fallback)")
+        except Exception as e:
+            print(
+                f"HF-оживление не удалось ({type(e).__name__}: {str(e)[:120]}) — "
+                f"пробую Kaggle (fallback)"
+            )
+        # HF не помог — сбрасываем бюджет, чтобы время ожидания HF
+        # не съело окно Kaggle.
+        t_pipeline = time.time()
+
+    # ── Fallback: Kaggle ─────────────────────────────────────
+    if use_kaggle:
+        print(
+            f"Оживление: Kaggle-батч (fallback) на {len(items)} кадров — "
+            f"один запуск ядра"
+        )
+        t_k = time.time()
+        try:
+            anim_paths = kaggle_animate_scenes_batch(items, tmp)
+            if anim_paths and any(anim_paths):
+                elapsed = time.time() - t_k
+                t_pipeline += elapsed
+                print(
+                    f"Kaggle-батч занял {elapsed / 60:.1f} мин — "
+                    f"бюджет пайплайна компенсирован"
+                )
+                return anim_paths, t_pipeline
+        except KaggleSkipped as e:
+            print(f"Kaggle: пропущен ({e})")
+        except Exception as e:
+            print(
+                f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]})"
+            )
         return None, time.time()
-    elapsed = time.time() - t_k
-    t_pipeline += elapsed
-    print(f"Kaggle-батч занял {elapsed / 60:.1f} мин — бюджет пайплайна компенсирован")
-    return anim_paths or None, t_pipeline
+
+    print(
+        "Оживление: ни HF, ни Kaggle не дали анимаций — "
+        "все сцены останутся статичными"
+    )
+    return None, t_pipeline
 
 
 def _make_run_id(topic: str) -> str:
@@ -182,7 +235,8 @@ def main(dry_run: bool = False, stage: str = "all"):
     gs_progress.banner(
         [f"Запуск: {'DRY-RUN' if dry_run else stage}",
          f"Всего этапов: {gs_progress.TOTAL_STEPS}",
-         f"USE_KAGGLE: {'on' if USE_KAGGLE else 'off'}"],
+         f"HF: {(os.getenv('USE_HF_ANIM', 'on') or 'on').lower()}, "
+         f"Kaggle: {'on' if USE_KAGGLE else 'off'}"],
         emoji="🚀",
     )
 
@@ -259,9 +313,6 @@ def main(dry_run: bool = False, stage: str = "all"):
     yt_tags = None
     yt_lang = "en"
 
-    # FIX (v4): дефолт приведён к 1800 (как в workflow). Раньше код по
-    # умолчанию давал 3600 — локальный запуск без workflow неожиданно
-    # получал 60 мин бюджета вместо 30.
     try:
         PIPELINE_BUDGET_SEC = max(
             120, int(os.getenv("PIPELINE_BUDGET_SEC") or "1800")
@@ -272,7 +323,6 @@ def main(dry_run: bool = False, stage: str = "all"):
 
     try:
         # ── ЭТАП 4: картинки ─────────────────────────────────────
-        # FIX (v4): current_stage → «images» до начала этапа.
         current_stage = "images"
         items_ru = []
         with gs_progress.stage(4, "Рисую картинки",
@@ -297,19 +347,20 @@ def main(dry_run: bool = False, stage: str = "all"):
                 prompt = f"{s.get('prompt') or master}, {master}, {style}"
                 items_ru.append((img, prompt))
 
-        # ── ЭТАП 5: оживление на Kaggle ──────────────────────────
-        # FIX (v4): current_stage → «animate».
+        # ── ЭТАП 5: оживление (HF → Kaggle fallback) ─────────────
         current_stage = "animate"
-        with gs_progress.stage(5, "Оживляю на Kaggle",
-                               hint="самый долгий этап: 20–35 минут, можно отдохнуть"):
+        with gs_progress.stage(5, "Оживляю (HF → Kaggle fallback)",
+                               hint="HF Space: ~30–40 сек/сцену; Kaggle: ~30 мин если HF не сработал"):
             anim_paths, t_pipeline = _animate_batch(items_ru, tmp_ru, t_pipeline)
             if anim_paths:
                 print(f"Анимация: {sum(1 for p in anim_paths if p)} клипов")
             else:
-                gs_progress.warn("Kaggle не дал анимаций — все сцены останутся статичными")
+                gs_progress.warn(
+                    "Ни HF, ни Kaggle не дали анимаций — "
+                    "все сцены останутся статичными"
+                )
 
         # ── ЭТАП 6: сборка клипов ────────────────────────────────
-        # FIX (v4): current_stage → «clips».
         current_stage = "clips"
         with gs_progress.stage(6, "Собираю клипы",
                                hint="Ken Burns + субтитры + тизеры + анимации"):
