@@ -1,6 +1,13 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
+# v14 (2026-12-14): FIX картинок — FLUX.1-schnell удалён отовсюду, где
+#   хостится hf-inference (HTTP 410 deprecated, провайдер убрал модель).
+#   _hf_image переведён на huggingface_hub InferenceClient с роутингом
+#   по провайдерам: auto → fal-ai → replicate → wavespeed. Ровно та же
+#   модель, но живые провайдеры. Кадры сцен и обложка ходят через один
+#   и тот же _hf_image — правка чинит обе точки.
+#
 # v13 (2026-12-14): DeepSeek-V4-Pro как текстовая модель HF по умолчанию.
 #   * HF_TEXT_MODEL: дефолт заменён openai/gpt-oss-120b → deepseek-ai/DeepSeek-V4-Pro.
 #     ВАЖНО: если в workflow env задан HF_TEXT_MODEL — значение там
@@ -47,7 +54,7 @@ HF_IMAGE_MODEL = (os.environ.get("HF_IMAGE_MODEL")
 
 
 def _env_int(name, default):
-    raw = (os.getenv(name) or "").strip().strip('"').strip("'")
+    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
     try:
         return int(raw) if raw else default
     except ValueError:
@@ -61,7 +68,11 @@ HF_IMG_W = _env_int("HF_IMG_W", 768)
 HF_IMG_H = _env_int("HF_IMG_H", 1344)
 
 HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
-HF_IMG_URL = f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}"
+
+# Провайдеры, у которых ещё живёт FLUX.1-schnell. Прямой POST на
+# hf-inference больше НЕ работает: модель удалена оттуда (HTTP 410,
+# июль 2026). "auto" — роутер HF сам выберет живого провайдера.
+HF_IMG_PROVIDERS = ("auto", "fal-ai", "replicate", "wavespeed")
 
 HARD_DEADLINE_SEC = 420
 MIN_PROMPT_LIMIT = 200
@@ -479,56 +490,45 @@ def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
 # ── HF: картинки ─────────────────────────────────────────────────
 
 def _hf_image(full_prompt: str) -> bytes:
-    """Картинка через HF Inference Providers (FLUX.1-schnell, кредиты Pro).
+    """Картинка через Inference Providers (FLUX.1-schnell, кредиты Pro).
 
-    Возвращает байты изображения. 503 = модель «холодная», ждём и ретраим.
+    v14: прямой POST на hf-inference больше не работает — модель удалена
+    оттуда (HTTP 410 deprecated). Ходим через huggingface_hub
+    InferenceClient с роутингом: auto → fal-ai → replicate → wavespeed.
     """
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN не задан")
-    headers = {
-        "Authorization": f"Bearer {HF_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "inputs": full_prompt,
-        "parameters": {
-            "width": HF_IMG_W,
-            "height": HF_IMG_H,
-            "num_inference_steps": 4,
-        },
-    }
-    r: Optional[requests.Response] = None
-    for attempt in range(1, 4):
+    try:
+        from huggingface_hub import InferenceClient
+    except ImportError as e:
+        raise RuntimeError("huggingface_hub не установлен — нужен для картинок") from e
+    last = None
+    for prov in HF_IMG_PROVIDERS:
+        t_att = time.time()
         try:
-            r = requests.post(HF_IMG_URL, headers=headers, json=payload, timeout=180)
-        except requests.RequestException as e:
-            print(f"  HF image: попытка {attempt}/3 — сеть ({type(e).__name__})")
-            if attempt == 3:
-                raise
-            time.sleep(10)
-            continue
-        if r.status_code == 200:
-            try:
-                img = Image.open(io.BytesIO(r.content))
-                img.load()
-            except Exception:
-                raise RuntimeError("HF image: ответ не изображение")
+            client = InferenceClient(api_key=HF_TOKEN, provider=prov, timeout=180)
+            img = client.text_to_image(
+                full_prompt,
+                model=HF_IMAGE_MODEL,
+                width=HF_IMG_W,
+                height=HF_IMG_H,
+                num_inference_steps=4,
+            )
+            if img is None:
+                raise RuntimeError("пустой ответ (None)")
             if img.size[0] < 50 or img.size[1] < 50:
-                raise RuntimeError(f"HF image: картинка меньше 50 px ({img.size})")
-            return r.content
-        if r.status_code == 503:
-            print(f"  HF image: 503 (модель прогревается), ждём 20 с... "
-                  f"(попытка {attempt}/3)")
-            time.sleep(20)
-            continue
-        if r.status_code >= 500:
-            print(f"  HF image: HTTP {r.status_code} (попытка {attempt}/3)")
-            if attempt == 3:
-                raise RuntimeError(f"HF image: HTTP {r.status_code}: {r.text[:200]}")
-            time.sleep(10)
-            continue
-        raise RuntimeError(f"HF image: HTTP {r.status_code}: {r.text[:300]}")
-    raise RuntimeError("HF image: попытки кончились (модель не прогрелась)")
+                raise RuntimeError(f"картинка меньше 50 px ({img.size})")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            print(f"  HF image: OK через {prov} ({img.size[0]}x{img.size[1]}) "
+                  f"за {time.time() - t_att:.1f} с")
+            return buf.getvalue()
+        except Exception as e:
+            last = e
+            print(f"  HF image: провайдер {prov} не сработал "
+                  f"({type(e).__name__}: {str(e)[:120]}) — пробую следующего")
+    raise RuntimeError(f"HF image: ни один провайдер не ответил "
+                       f"({type(last).__name__}: {str(last)[:200]})")
 
 
 def _yandex_flux(prompt: str, master: str = "", style: str = "") -> bytes:
@@ -579,7 +579,7 @@ def _flux_safe(
         try:
             full = _compose_prompt(scene_clean, master_clean, style_clean)
             data = _hf_image(full)
-            print(f"  {label or 'кадр'}: HF image OK ({HF_IMG_W}x{HF_IMG_H})")
+            print(f"  {label or 'кадр'}: HF image OK")
             return data
         except Exception as e:
             print(f"  {label or 'кадр'}: HF image не ответил "
