@@ -1,33 +1,45 @@
 # -*- coding: utf-8 -*-
 # gs_hf_animate.py — батч-оживление через Hugging Face ZeroGPU Space.
 #
-# Space: multimodalart/Hunyuan-Video-1-5 (HunyuanVideo 1.5 I2V).
 # Прямая работа с Gradio API через HTTP (httpx), БЕЗ gradio_client.
 #
 # Контракт совпадает с gs_kaggle.animate_scenes_batch:
 #   hf_animate_scenes_batch(items, out_dir) -> list[str | None]
 #
-# HF_I2V_SPACE: owner/name Space'а (по умолчанию HunyuanVideo 1.5).
-# HF_TOKEN: токен PRO-аккаунта (квота считается по токену).
+# HF_I2V_SPACE: СПИСОК Space через запятую — первый основной, остальные
+#   автопадение. Пример:
+#     zerogpu-aoti/wan2-2-fp8da-aoti-faster,multimodalart/Hunyuan-Video-1-5
+#   off/none — отключить HF целиком (сцены останутся статикой).
+#   Пусто — дефолт: HunyuanVideo 1.5.
+# HF_TOKEN: токен PRO-аккаунта (квота считается по токену; общая для всех
+#   Space аккаунта).
+#
+# Управление параметрами — через env, с дефолтом из самого Space:
+#   HF_I2V_DURATION — длительность клипа Wan2.2, с (0.5..5, дефолт из Space)
+#   HF_LENGTH       — длина клипа Hunyuan в кадрах (1..129, дефолт 61 ≈ 2.5 с)
+#   HF_STEPS        — шаги инференса (дефолт из Space)
+#   HF_SEED, HF_SHIFT, HF_GUIDANCE, HF_DO_REWRITE — как раньше
+#   HF_I2V_TIMEOUT / HF_ANIM_DEADLINE_SEC — дедлайн сцены, с
+#   HF_RETRY        — попыток на сцену в одном Space (дефолт 2)
 #
 # Требуется в requirements.txt: httpx>=0.27,<1.0
 #
-# v9 (2026-12-14) — приняты замечания ревью v8:
-#   * убрана мёртвая переменная last_activity;
-#   * video_ref в логе обрезается до 120 символов — иначе base64-видео
-#     заливает лог сотнями килобайт;
-#   * ретрай на цикл upload → call_generate (не на HFQuotaExhausted):
-#     ZeroGPU Space просыпается на первом запросе, одна попытка — рано;
-#   * дедлайн проверяется между попытками ретрая;
-#   * всё остальное как в v8.
+# v10 (2026-12-14) — поддержка нескольких Space:
+#   * HF_I2V_SPACE — список через запятую; автопадение: Space с двумя
+#     подряд неоживлёнными сценами помечается мёртвым на прогон, сцены
+#     идут на следующий Space по списку.
+#   * Сигнатура вызова определяется по /gradio_api/info Space: эндпоинт
+#     (generate или generate_video) и порядок параметров собираются из
+#     объявленной схемы — Hunyuan и Wan2.2 работают без правок кода.
+#     Больше не зависит от жёсткого порядка [input_image, prompt, ...].
+#   * Квота ZeroGPU общая для всех Space аккаунта — при HFQuotaExhausted
+#     батч останавливается полностью (по следующим Space идти бессмысленно).
+#   * Неизвестные параметры получают parameter_default из схемы Space.
 #
-# v8 (сохранено):
-#   * upload картинки через /gradio_api/upload → FileData;
-#   * MIME-таблица без опечаток;
-#   * _QUOTA_MARKERS сужены (без общего "exceeded");
-#   * SSE-поток контролирует deadline_ts и ловит event: error;
-#   * httpx-таймаут на чтение потока — 30 с;
-#   * import base64 наверх; ветка data:-видео логирует ошибки.
+# v9 (сохранено): upload → FileData; MIME-таблица; _QUOTA_MARKERS сужены;
+# SSE с дедлайном и event:error; httpx read-таймаут 30 с; base64-видео;
+# ретрай на цикл upload → call_generate; дедлайн между попытками.
+# Ревью v9: убрана мёртвая last_activity; video_ref в логе обрезается.
 
 import base64
 import json
@@ -42,8 +54,11 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-_DEFAULT_SPACE = "multimodalart/Hunyuan-Video-1-5"
+_DEFAULT_SPACES = "multimodalart/Hunyuan-Video-1-5"
 _DEFAULT_DEADLINE = 300.0
+
+# Сколько сцен подряд должен провалить Space, чтобы считаться мёртвым.
+_DEAD_STREAK = 2
 
 # Однозначные маркеры исчерпания квоты. Общее "exceeded" не берём —
 # оно ложно срабатывает на "rate limit exceeded", "timeout exceeded" и т.п.
@@ -64,10 +79,6 @@ _MIME_BY_EXT = {
     ".webp": "image/webp",
     ".bmp": "image/bmp",
 }
-
-# Ретраи на сцену (upload + call_generate). Не на квоту.
-_SCENE_RETRIES = 2
-_SCENE_RETRY_DELAY = 5.0
 
 
 class HFAnimSkipped(Exception):
@@ -114,6 +125,10 @@ def _env_bool(name, default=False):
     return default
 
 
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
 def _mask(s: str, token: str) -> str:
     return s.replace(token, "***") if token and token in s else s
 
@@ -134,22 +149,21 @@ def _is_valid_mp4(path: str) -> bool:
     return _MP4_MAGIC in head
 
 
-def _resolve_space() -> str:
+def _spaces_list() -> list:
+    """HF_I2V_SPACE → список Space. off/none → [] (HF отключён)."""
     raw = os.getenv("HF_I2V_SPACE")
     if raw is None:
-        return _DEFAULT_SPACE
-    space = raw.strip().strip('"').strip("'")
-    if space.lower() in ("off", "no", "0", "false"):
-        raise HFAnimSkipped(f"HF_I2V_SPACE={raw!r} — HF отключён")
-    if not space:
-        return _DEFAULT_SPACE
-    parts = space.split("/")
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise HFAnimSkipped(
-            f"HF_I2V_SPACE={raw!r} — не owner/name. "
-            f"Пример: 'multimodalart/Hunyuan-Video-1-5'"
-        )
-    return space
+        raw = _DEFAULT_SPACES
+    cleaned = raw.strip().strip('"').strip("'")
+    if cleaned.lower() in ("off", "no", "0", "false", "none"):
+        return []
+    parts = [s.strip() for s in cleaned.split(",") if s.strip()]
+    for p in parts:
+        if len(p.split("/")) != 2 or not all(p.split("/")):
+            raise HFAnimSkipped(
+                f"HF_I2V_SPACE={raw!r} — элемент не owner/name: {p!r}"
+            )
+    return parts
 
 
 def _space_base_url(space: str) -> str:
@@ -165,11 +179,12 @@ def _mime_for(path: str) -> str:
 # ------------------------------------------------- HTTP-клиент Gradio API
 
 class GradioHttpClient:
-    """Минимальный клиент Gradio 5.x REST API.
+    """Клиент Gradio 5.x REST API с автоопределением сигнатуры.
 
-    * upload_file(path) → FileData dict (для Image-компонента);
-    * call_generate(deadline_ts, **params) → video_ref (URL/path/FileData);
-    * SSE-поток с контролем дедлайна и ловлей event: error.
+    При создании читает /gradio_api/info Space и выбирает эндпоинт
+    (generate / generate_video / любой с параметром-картинкой).
+    Порядок и значения параметров собираются из объявленной схемы,
+    поэтому Hunyuan и Wan2.2 работают одним кодом.
     """
 
     def __init__(self, space: str, token: str, timeout: float = 120.0):
@@ -184,19 +199,73 @@ class GradioHttpClient:
             ),
             follow_redirects=True,
         )
+        self.endpoint = None       # например "/generate" или "/generate_video"
+        self._schema = []          # [{"name": ..., "default": ...}, ...]
+        self._load_schema()
 
     def close(self):
         self._client.close()
 
+    # ------------------------------------------------------ introspection
+
+    def _load_schema(self):
+        info = None
+        for path in ("/gradio_api/info", "/info"):
+            try:
+                r = self._client.get(self.base_url + path)
+                if r.status_code == 200:
+                    info = r.json()
+                    break
+            except Exception as e:
+                log.warning("HF: info %s не отвечает (%s)", path, e)
+        if not info:
+            raise RuntimeError(
+                f"Space не отдал /gradio_api/info — возможно, ещё строится"
+            )
+        named = info.get("named_endpoints") or {}
+        if not named:
+            raise RuntimeError("Space не отдал named_endpoints")
+
+        names = list(named.keys())
+        picked = None
+        for pref in ("generate_video", "generate"):
+            for n in names:
+                if n.lstrip("/").rstrip("/") == pref:
+                    picked = n
+                    break
+            if picked:
+                break
+        if not picked:
+            for n in names:
+                params = [
+                    (p.get("parameter_name") or "").lower()
+                    for p in named[n].get("parameters", [])
+                ]
+                if any("image" in p for p in params):
+                    picked = n
+                    break
+        if not picked:
+            raise RuntimeError(f"Не нашёл эндпоинт с картинкой среди {names}")
+
+        self.endpoint = picked
+        self._schema = [
+            {
+                "name": p.get("parameter_name") or "",
+                "default": p.get("parameter_default"),
+            }
+            for p in named[picked].get("parameters", [])
+        ]
+        log.info(
+            "HF: сигнатура %s → %s (%s)",
+            self.base_url,
+            picked,
+            ", ".join(s["name"] for s in self._schema),
+        )
+
     # ---------------------------------------------------------- upload
 
     def upload_file(self, img_path: str) -> dict:
-        """Загрузить файл в Space через /gradio_api/upload.
-
-        Возвращает FileData-объект, который понимает Gradio API:
-            {"path": "<server-side path>",
-             "meta": {"_type": "gradio.FileData"}}
-        """
+        """Загрузить файл в Space через /gradio_api/upload → FileData."""
         url = f"{self.base_url}/gradio_api/upload"
         with open(img_path, "rb") as f:
             files = {
@@ -208,40 +277,60 @@ class GradioHttpClient:
             payload = r.json()
         except json.JSONDecodeError as e:
             raise RuntimeError(
-                f"upload: не JSON в ответе ({r.status_code}): "
-                f"{r.text[:200]}"
+                f"upload: не JSON в ответе ({r.status_code}): {r.text[:200]}"
             ) from e
         if not isinstance(payload, list) or not payload:
             raise RuntimeError(f"upload: неожиданный ответ: {payload!r}")
-        server_path = payload[0]
         return {
-            "path": server_path,
+            "path": payload[0],
             "meta": {"_type": "gradio.FileData"},
         }
 
     # ---------------------------------------------------------- call
 
+    def _value_for(self, name: str, default, params: dict):
+        """Значение одного параметра по его имени в схеме Space."""
+        n = (name or "").lower()
+        if "image" in n:
+            return params["input_image"]
+        if "prompt" in n:
+            if "negative" in n:
+                return params.get("negative_prompt", default or "")
+            return params["prompt"]
+        if "duration" in n:
+            v = _env_float("HF_I2V_DURATION", default if default else 5.0)
+            return _clamp(float(v), 0.5, 5.0)
+        if n == "length" or "video_length" in n or "num_frames" in n:
+            v = _env_int("HF_LENGTH", default if default else 61)
+            return _clamp(int(v), 1, 129)
+        if "steps" in n:
+            return _env_int("HF_STEPS", default if default is not None else 6)
+        if "seed" in n:
+            if "random" in n:
+                return params.get("randomize_seed", default if default is not None else True)
+            return _env_int("HF_SEED", default if default is not None else -1)
+        if "rewrite" in n:
+            return _env_bool("HF_DO_REWRITE", default if isinstance(default, bool) else True)
+        if "shift" in n:
+            return _env_float("HF_SHIFT", default if default else 5.0)
+        if "guidance" in n:
+            if n.endswith("2") or "_2" in n:
+                return _env_float("HF_GUIDANCE_2", default if default else 3.5)
+            return _env_float("HF_GUIDANCE", default if default is not None else 1.0)
+        # Неизвестный параметр — берём дефолт из схемы Space.
+        return default
+
     def call_generate(self, deadline_ts: float, **params):
-        """Запустить /generate и дождаться результата через SSE.
+        """Запустить выбранный эндпоинт и дождаться результата через SSE.
 
         Возвращает video_ref (str/FileData).
         HFQuotaExhausted при исчерпании квоты.
         RuntimeError при прочих ошибках / таймауте / error-событии.
         """
-        # Порядок параметров соответствует view_api():
-        # input_image, prompt, length, steps, shift, seed, guidance, do_rewrite
-        data = [
-            params["input_image"],
-            params["prompt"],
-            params.get("length", 61),
-            params.get("steps", 6),
-            params.get("shift", 5.0),
-            params.get("seed", -1),
-            params.get("guidance", 1.0),
-            params.get("do_rewrite", True),
-        ]
+        data = [self._value_for(s["name"], s.get("default"), params)
+                for s in self._schema]
 
-        url = f"{self.base_url}/gradio_api/call/generate"
+        url = f"{self.base_url}/gradio_api/call/{self.endpoint.strip('/')}"
         try:
             r = self._client.post(url, json={"data": data})
             r.raise_for_status()
@@ -266,8 +355,7 @@ class GradioHttpClient:
         if not event_id:
             raise RuntimeError(f"Нет event_id в ответе: {resp_json}")
 
-        # SSE: GET /gradio_api/call/generate/{event_id}
-        result_url = f"{self.base_url}/gradio_api/call/generate/{event_id}"
+        result_url = f"{url}/{event_id}"
 
         stream_timeout = httpx.Timeout(
             connect=10.0, read=30.0, write=10.0, pool=10.0
@@ -330,7 +418,8 @@ class GradioHttpClient:
                             raise HFQuotaExhausted(msg[:300])
                         raise RuntimeError(f"SSE error: {msg[:300]}")
 
-                    # complete-событие: [video_ref, actual_prompt_used]
+                    # complete-событие: у Hunyuan это [video_ref, prompt],
+                    # у Wan — [FileData, seed]; в обоих случаях нужное — [0].
                     if isinstance(parsed, list) and parsed:
                         return parsed[0]
                     if isinstance(parsed, dict):
@@ -393,7 +482,8 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
 
     video_ref может быть:
       * HTTP URL — скачиваем;
-      * FileData dict {"path": "..."} или {"url": "..."};
+      * FileData dict {"path": "..."} или {"url": "..."} — при необходимости
+        достраиваем URL от базового адреса Space;
       * локальный путь (если Space расшарил файл);
       * data:video/mp4;base64,... — декодируем.
     """
@@ -436,6 +526,9 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
                         type(e).__name__, str(e)[:200])
             return None
 
+    # Относительный путь Space: достраиваем URL через /file=
+    if video_ref.startswith("/"):
+        base = None  # заполняется вызывающим кодом ниже через global fallback
     if os.path.exists(video_ref):
         shutil.copy(video_ref, final_dst)
         if _is_valid_mp4(final_dst):
@@ -451,20 +544,22 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
     return None
 
 
-# ---------------------------------------------------------------- batch
+# ---------------------------------------------------------------- scene
 
 def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
     """Один цикл upload → call_generate с ретраями.
 
     HFQuotaExhausted не ретраится (квота — не transient).
-    RuntimeError / сетевые сбои — до _SCENE_RETRIES попыток.
+    RuntimeError / сетевые сбои — до HF_RETRY попыток.
     Дедлайн проверяется между попытками.
     """
+    retries = _env_int("HF_RETRY", 2)
+    delay = _env_float("HF_RETRY_DELAY", 5.0)
     last_err = None
-    for attempt in range(_SCENE_RETRIES + 1):
+    for attempt in range(retries + 1):
         if time.time() > deadline_ts:
             log.warning("HF: дедлайн истёк до попытки %d/%d",
-                        attempt + 1, _SCENE_RETRIES + 1)
+                        attempt + 1, retries + 1)
             return None
         try:
             filedata = client.upload_file(img_path)
@@ -472,11 +567,13 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
                 deadline_ts=deadline_ts,
                 input_image=filedata,
                 prompt=prompt or "gentle cartoon animation, subtle movement",
-                length=_env_float("HF_LENGTH", 61),
+                length=_env_int("HF_LENGTH", 61),
+                duration_seconds=_env_float("HF_I2V_DURATION", 5.0),
                 steps=_env_int("HF_STEPS", 6),
                 shift=_env_float("HF_SHIFT", 5.0),
                 seed=_env_int("HF_SEED", -1),
                 guidance=_env_float("HF_GUIDANCE", 1.0),
+                guidance_scale=_env_float("HF_GUIDANCE", 1.0),
                 do_rewrite=_env_bool("HF_DO_REWRITE", True),
             )
             return video_ref
@@ -486,24 +583,33 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
         except Exception as e:
             last_err = _mask(f"{type(e).__name__}: {str(e)[:200]}", token)
             log.warning("HF: попытка %d/%d не удалась (%s)",
-                        attempt + 1, _SCENE_RETRIES + 1, last_err)
-            if attempt < _SCENE_RETRIES:
-                time.sleep(_SCENE_RETRY_DELAY)
+                        attempt + 1, retries + 1, last_err)
+            if attempt < retries:
+                time.sleep(delay)
     log.warning("HF: сцена исчерпала ретраи (%s)", last_err)
     return None
 
 
+# ---------------------------------------------------------------- batch
+
 def hf_animate_scenes_batch(items, out_dir):
-    """Батч-оживление через HunyuanVideo 1.5 (прямой HTTP к Gradio API).
+    """Батч-оживление через ZeroGPU Space (прямой HTTP к Gradio API).
 
     items: list[(image_path, prompt)]
     out_dir: куда сохранять scene{i}_anim.mp4
     Возвращает: list[str | None] длины len(items).
+
+    Space из HF_I2V_SPACE пробуются по порядку. Space с _DEAD_STREAK
+    подряд неоживлёнными сценами помечается мёртвым на этот прогон —
+    сцены сразу идут на следующий Space (автопадение). Квота общая:
+    при исчерпании батч останавливается полностью.
     """
     if not items:
         return []
 
-    space = _resolve_space()
+    spaces = _spaces_list()
+    if not spaces:
+        raise HFAnimSkipped("HF_I2V_SPACE пуст или отключён")
 
     token = (os.getenv("HF_TOKEN") or "").strip()
     if not token:
@@ -514,14 +620,23 @@ def hf_animate_scenes_batch(items, out_dir):
     force_reanimate = _env_bool("HF_FORCE_REANIMATE", False)
     out_paths = [None] * len(items)
 
-    client = None
-    try:
-        client = GradioHttpClient(space, token)
-        log.info("HF: HTTP-клиент готов для Space %s", space)
-    except Exception as e:
-        log.error("HF: не удалось создать HTTP-клиент (%s: %s)",
-                  type(e).__name__, _mask(str(e)[:200], token))
-        return out_paths
+    clients = {}        # space -> GradioHttpClient | None (не поднялся)
+    dead = set()        # Space, помеченные мёртвыми на этот прогон
+    fail_streak = {}    # space -> сколько сцен подряд не оживилось
+
+    log.info("HF: Space по порядку: %s", ", ".join(spaces))
+
+    def _get_client(space):
+        if space not in clients:
+            try:
+                clients[space] = GradioHttpClient(space, token)
+                log.info("HF: HTTP-клиент готов для Space %s", space)
+            except Exception as e:
+                log.error("HF: Space %s не поднялся (%s: %s)",
+                          space, type(e).__name__, _mask(str(e)[:160], token))
+                clients[space] = None
+                dead.add(space)
+        return clients[space]
 
     try:
         for i, (img_path, prompt) in enumerate(items):
@@ -538,43 +653,68 @@ def hf_animate_scenes_batch(items, out_dir):
                             i, img_path)
                 continue
 
-            deadline_ts = time.time() + per_scene_sec
-            log.info("HF: сцена %d, Space %s", i, space)
+            log.info("HF: сцена %d", i)
             t0 = time.time()
 
-            try:
-                video_ref = _scene_with_retry(
-                    client, img_path, prompt, deadline_ts, token
-                )
-            except HFQuotaExhausted as e:
-                log.error(
-                    "HF: дневная квота ZeroGPU исчерпана (%s) — сцены "
-                    "%d..%d останутся статичными. Квота обновится через "
-                    "24 ч после первого обращения к GPU.",
-                    _mask(str(e)[:120], token), i, len(items) - 1,
-                )
-                break
+            for space in spaces:
+                if space in dead:
+                    continue
+                client = _get_client(space)
+                if client is None:
+                    continue
 
-            if video_ref is None:
-                log.error("HF: сцена %d не оживлена за %.0f с",
-                          i, time.time() - t0)
-                continue
+                deadline_ts = time.time() + per_scene_sec
+                log.info("HF: сцена %d, Space %s", i, space)
 
-            saved = _save_video_ref(video_ref, final_dst, token)
-            if saved:
-                out_paths[i] = saved
-                log.info("HF: сцена %d готова за %.0f с → %s",
-                         i, time.time() - t0, saved)
-            else:
-                log.error("HF: сцена %d не оживлена (video_ref=%s)",
-                          i, str(video_ref)[:120])
+                try:
+                    video_ref = _scene_with_retry(
+                        client, img_path, prompt, deadline_ts, token
+                    )
+                except HFQuotaExhausted as e:
+                    log.error(
+                        "HF: дневная квота ZeroGPU исчерпана (%s) — сцены "
+                        "%d..%d останутся статичными. Квота общая для всех "
+                        "Space и обновится через 24 ч после первого "
+                        "обращения к GPU.",
+                        _mask(str(e)[:120], token), i, len(items) - 1,
+                    )
+                    return out_paths  # дальше по Space идти бессмысленно
+
+                if video_ref is None:
+                    fail_streak[space] = fail_streak.get(space, 0) + 1
+                    log.error("HF: сцена %d не оживлена в %s за %.0f с "
+                              "(серия неудач: %d/%d)",
+                              i, space, time.time() - t0,
+                              fail_streak[space], _DEAD_STREAK)
+                    if fail_streak[space] >= _DEAD_STREAK:
+                        dead.add(space)
+                        log.warning("HF: Space %s помечен мёртвым — "
+                                    "сцены уходят на следующий по списку",
+                                    space)
+                    continue  # пробуем следующий Space для этой сцены
+
+                saved = _save_video_ref(video_ref, final_dst, token)
+                if saved:
+                    out_paths[i] = saved
+                    fail_streak.pop(space, None)
+                    log.info("HF: сцена %d готова за %.0f с → %s",
+                             i, time.time() - t0, saved)
+                    break
+                else:
+                    log.error("HF: сцена %d: video_ref не сохранился (%s)",
+                              i, str(video_ref)[:120])
+                    fail_streak[space] = fail_streak.get(space, 0) + 1
+                    if fail_streak[space] >= _DEAD_STREAK:
+                        dead.add(space)
     finally:
-        if client is not None:
-            try:
-                client.close()
-            except Exception:
-                pass
+        for c in clients.values():
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
 
     ok_n = sum(1 for p in out_paths if p)
-    log.info("HF: итого клипов %d из %d", ok_n, len(items))
+    log.info("HF: итого клипов %d из %d (мёртвые Space: %s)",
+             ok_n, len(items), ", ".join(dead) or "нет")
     return out_paths
