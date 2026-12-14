@@ -10,6 +10,11 @@
 #   USE_KAGGLE=on/off    — Kaggle-fallback (сейчас off)
 #   ANIM_UPSCALE=on/off  — апскейл HF-клипов до 1080p (по умолчанию on)
 #
+# FIX (2026-12-14, v8):
+#   * Антишаблон тем: «А что, если…» и подобные зачины отсекаются
+#     до ретрая (_is_template_topic) — модель копировала стиль примеров
+#     из промта и штамповала одинаковые заголовки в каждом прогоне.
+#
 # FIX (2026-12-14, v7):
 #   * _upscale_anim: Space отдаёт клипы в 480p (480x848), финал рендерится
 #     в 1080x1920 — растяжение в 2,25 раза давало «мыло». После успешного
@@ -355,6 +360,21 @@ def _topics_similar(candidate: str, used) -> str | None:
     return None
 
 
+# Шаблонные зачины заголовков, которые убивают охваты.
+# «А что, если» встречалось в прогонах дважды подряд — модель копирует
+# стиль примеров из промта. Фильтр отсекает зачин до ретрая.
+_BANNED_STARTS = (
+    "а что, если", "а что если", "что, если", "что если",
+    "что бы было", "если бы",
+)
+
+
+def _is_template_topic(topic: str) -> bool:
+    t = (topic or "").strip().lower().replace("ё", "е")
+    t = re.sub(r'^[«"\'\s]+', "", t)
+    return any(t.startswith(b) for b in _BANNED_STARTS)
+
+
 def _make_run_id(topic: str) -> str:
     raw = f"{topic}_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
@@ -391,7 +411,7 @@ def main(dry_run: bool = False, stage: str = "all"):
             )
         # Антиповтор: журнал used_topics.txt + ретрай до 3 попыток.
         # Вместо «скипа» прогона просим модель ещё раз — слоты расписания
-        # не теряются из-за повтора.
+        # не теряются из-за повтора. v8: добавлен отсев шаблонных зачинов.
         seen = {str(u).strip().lower() for u in used if u}
         topic = None
         candidate = None
@@ -403,6 +423,10 @@ def main(dry_run: bool = False, stage: str = "all"):
             if candidate.strip().lower() in seen:
                 print(f"Тема: «{candidate}» уже выходила дословно — "
                       f"подбираю другую ({attempt}/3)")
+                continue
+            if _is_template_topic(candidate):
+                print(f"Тема: «{candidate}» — шаблонный зачин "
+                      f"(«а что, если» и подобные) — подбираю другую ({attempt}/3)")
                 continue
             clash = _topics_similar(candidate, used)
             if clash:
