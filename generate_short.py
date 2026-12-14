@@ -5,6 +5,15 @@
 # Wan2GP v21.21 + LTX 2.3 22B distilled INT8 через headless Python API
 # (init + run_manifest) — ОДНА загрузка модели на все сцены.
 #
+# FIX (2026-12-14, v4):
+#   * PIPELINE_BUDGET_SEC: дефолт приведён к 1800 (как в workflow).
+#     Раньше код по умолчанию давал 3600 — локальный запуск без workflow
+#     неожиданно получал 60 мин бюджета вместо 30.
+#   * current_stage ставится ДО этапов 4/5/6 («images», «animate»,
+#     «clips»), а не только перед «render_ru»/«render_en»/«publish».
+#     Раньше падение на этапе 4 уходило в mark_failed(run_id, "init", ...)
+#     — баннер говорил «init», хотя упали картинки.
+#
 # FIX (2026-12-13, v3): _setup_logging() глушит шумные библиотеки
 # (moviepy, still_motion, imageio_ffmpeg, py.warnings) и технический
 # print из сторонних пакетов (SpeechKit, [Kernels], [WanGP], [MMGP],
@@ -147,7 +156,7 @@ def _animate_batch(items, tmp, t_pipeline):
         anim_paths = animate_scenes_batch(items, tmp)
     except KaggleSkipped as e:
         print(f"Kaggle: пропущен ({e}) — все сцены останутся статичными")
-        # FIX: time.time() — сброс бюджета. Время ожидания Kaggle
+        # FIX (v2): time.time() — сброс бюджета. Время ожидания Kaggle
         # не считается потраченным на пайплайн.
         return None, time.time()
     except Exception as e:
@@ -250,16 +259,21 @@ def main(dry_run: bool = False, stage: str = "all"):
     yt_tags = None
     yt_lang = "en"
 
+    # FIX (v4): дефолт приведён к 1800 (как в workflow). Раньше код по
+    # умолчанию давал 3600 — локальный запуск без workflow неожиданно
+    # получал 60 мин бюджета вместо 30.
     try:
         PIPELINE_BUDGET_SEC = max(
-            120, int(os.getenv("PIPELINE_BUDGET_SEC") or "3600")
+            120, int(os.getenv("PIPELINE_BUDGET_SEC") or "1800")
         )
     except (TypeError, ValueError):
-        PIPELINE_BUDGET_SEC = 3600
+        PIPELINE_BUDGET_SEC = 1800
     t_pipeline = time.time()
 
     try:
         # ── ЭТАП 4: картинки ─────────────────────────────────────
+        # FIX (v4): current_stage → «images» до начала этапа.
+        current_stage = "images"
         items_ru = []
         with gs_progress.stage(4, "Рисую картинки",
                                hint=f"Alice AI: {len(scenes)} кадров, ~4 сек на кадр"):
@@ -284,6 +298,8 @@ def main(dry_run: bool = False, stage: str = "all"):
                 items_ru.append((img, prompt))
 
         # ── ЭТАП 5: оживление на Kaggle ──────────────────────────
+        # FIX (v4): current_stage → «animate».
+        current_stage = "animate"
         with gs_progress.stage(5, "Оживляю на Kaggle",
                                hint="самый долгий этап: 20–35 минут, можно отдохнуть"):
             anim_paths, t_pipeline = _animate_batch(items_ru, tmp_ru, t_pipeline)
@@ -293,6 +309,8 @@ def main(dry_run: bool = False, stage: str = "all"):
                 gs_progress.warn("Kaggle не дал анимаций — все сцены останутся статичными")
 
         # ── ЭТАП 6: сборка клипов ────────────────────────────────
+        # FIX (v4): current_stage → «clips».
+        current_stage = "clips"
         with gs_progress.stage(6, "Собираю клипы",
                                hint="Ken Burns + субтитры + тизеры + анимации"):
             clips_by_idx = {}
