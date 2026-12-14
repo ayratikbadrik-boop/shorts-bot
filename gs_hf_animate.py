@@ -24,6 +24,29 @@
 #
 # Требуется в requirements.txt: httpx>=0.27,<1.0
 #
+# v12 (2026-12-14) — правки по ревью:
+#   * _PROMPT_EN_CACHE → OrderedDict с LRU-вытеснением (лимит 500),
+#     защита от дублирования motion-хвоста.
+#   * SSE read-таймаут 30 с → 120 с: ZeroGPU-очередь без heartbeat
+#     больше не рвёт поток до выделения GPU.
+#   * _scene_with_retry: убраны избыточные kwargs — _value_for всё
+#     равно читает значения из env.
+#   * _save_video_ref: FileData с path без url — явный warning с путём.
+#   * _value_for: image-проверка сужена (не ловит negative/mask_image).
+#   * _spaces_list: битые элементы логируются и пропускаются; если
+#     валидных нет — HFAnimSkipped.
+#
+# v11 (2026-12-14) — FIX рассинхрона картинки и озвучки:
+#   * Промт для I2V собирается в generate_short.py (этап 4) на русском:
+#     «сцена, мастер, стиль». Видеомодели (Wan2.2, HunyuanVideo) и
+#     rewrite-модель Space обучены на английских промтах — русский текст
+#     rewrite переосмысляет непредсказуемо, вплоть до подмены сцены
+#     («ролик не по теме озвучки»). Промт теперь переводится на
+#     английский перед отправкой (_en_prompt через gpt, кеш на процесс).
+#   * К переведённому промту добавляется motion-хвост: промт сцены
+#     описывает статичный кадр, I2V-модели нужен намёк на движение.
+#   * Перевод НЕ блокирует оживление: любой сбой gpt → оригинальный промт.
+#
 # v10 (2026-12-14) — поддержка нескольких Space:
 #   * HF_I2V_SPACE — список через запятую; автопадение: Space с двумя
 #     подряд неоживлёнными сценами помечается мёртвым на прогон, сцены
@@ -31,15 +54,13 @@
 #   * Сигнатура вызова определяется по /gradio_api/info Space: эндпоинт
 #     (generate или generate_video) и порядок параметров собираются из
 #     объявленной схемы — Hunyuan и Wan2.2 работают без правок кода.
-#     Больше не зависит от жёсткого порядка [input_image, prompt, ...].
 #   * Квота ZeroGPU общая для всех Space аккаунта — при HFQuotaExhausted
-#     батч останавливается полностью (по следующим Space идти бессмысленно).
+#     батч останавливается полностью.
 #   * Неизвестные параметры получают parameter_default из схемы Space.
 #
 # v9 (сохранено): upload → FileData; MIME-таблица; _QUOTA_MARKERS сужены;
 # SSE с дедлайном и event:error; httpx read-таймаут 30 с; base64-видео;
 # ретрай на цикл upload → call_generate; дедлайн между попытками.
-# Ревью v9: убрана мёртвая last_activity; video_ref в логе обрезается.
 
 import base64
 import json
@@ -48,17 +69,28 @@ import os
 import shutil
 import time
 import urllib.request
+from collections import OrderedDict
 from typing import Optional
 
 import httpx
 
 log = logging.getLogger(__name__)
 
+try:
+    from gs_api import gpt
+except Exception as e:  # gs_api может отсутствовать в тестовом окружении
+    gpt = None
+    log.warning("gs_api не импортировался (%s) — промты пойдут без перевода", e)
+
 _DEFAULT_SPACES = "multimodalart/Hunyuan-Video-1-5"
 _DEFAULT_DEADLINE = 300.0
 
 # Сколько сцен подряд должен провалить Space, чтобы считаться мёртвым.
 _DEAD_STREAK = 2
+
+# Motion-хвост: промт сцены описывает статичную картинку, I2V-модели
+# нужен намёк на движение — иначе клип почти не двигается.
+_MOTION_TAIL = ", gentle cartoon animation, subtle movement"
 
 # Однозначные маркеры исчерпания квоты. Общее "exceeded" не берём —
 # оно ложно срабатывает на "rate limit exceeded", "timeout exceeded" и т.п.
@@ -71,6 +103,15 @@ _QUOTA_MARKERS = (
 )
 
 _MP4_MAGIC = b"ftyp"
+
+# Лимит записей в кеше переводов. Батч обычно десятки сцен; 500 — с запасом
+# на долгоживущий процесс и повторные прогоны с теми же промтами.
+_PROMPT_EN_CACHE_MAX = 500
+
+# SSE read-таймаут: ZeroGPU-очередь может молчать минутами до выделения GPU,
+# короткий read рвёт поток. 120 с — компромисс между отзывчивостью на
+# реальный обрыв и ожиданием очереди.
+_SSE_READ_TIMEOUT = 120.0
 
 _MIME_BY_EXT = {
     ".png": "image/png",
@@ -87,6 +128,54 @@ class HFAnimSkipped(Exception):
 
 class HFQuotaExhausted(Exception):
     """Дневная квота ZeroGPU исчерпана."""
+
+
+# ------------------------------------------------------------- промты EN
+
+_PROMPT_EN_CACHE: "OrderedDict[str, str]" = OrderedDict()
+
+
+def _en_prompt(prompt: str) -> str:
+    """Промт для I2V — только на английском.
+
+    Wan2.2 и HunyuanVideo обучены на англоязычных промтах, а rewrite-модель
+    Space — англоязычный LLM: русский текст она переосмысляет
+    непредсказуемо, вплоть до подмены сцены. Русский промт сцены
+    переводим на английский (один вызов gpt на сцену, LRU-кеш на процесс).
+    При сбое перевода отдаём оригинал — оживление не должно падать.
+    """
+    p = (prompt or "").strip()
+    if not p:
+        return p
+    cached = _PROMPT_EN_CACHE.get(p)
+    if cached is not None:
+        _PROMPT_EN_CACHE.move_to_end(p)
+        return cached
+    if gpt is None:
+        return p
+    try:
+        en = gpt(
+            "You translate short animation prompts for video generation models. Answer in English only.",
+            "Translate this image-to-video prompt into simple English. "
+            "Keep only what is written, do not add or invent anything:\n\n" + p,
+            max_tokens=300, temperature=0.2,
+        )
+        en = (en or "").strip().strip('"').strip("'")
+        if 5 <= len(en) <= 1200:
+            # Не дублируем motion-хвост, если модель его уже добавила.
+            if _MOTION_TAIL.lower() not in en.lower():
+                en = en + _MOTION_TAIL
+            _PROMPT_EN_CACHE[p] = en
+            _PROMPT_EN_CACHE.move_to_end(p)
+            while len(_PROMPT_EN_CACHE) > _PROMPT_EN_CACHE_MAX:
+                _PROMPT_EN_CACHE.popitem(last=False)
+            log.info("HF: промт переведён: %s", en[:120])
+            return en
+        log.warning("HF: перевод промта странный (%d симв.) — шлю оригинал", len(en))
+    except Exception as e:
+        log.warning("HF: перевод промта не удался (%s: %s) — шлю оригинал",
+                    type(e).__name__, str(e)[:80])
+    return p
 
 
 # ---------------------------------------------------------------- env
@@ -150,19 +239,30 @@ def _is_valid_mp4(path: str) -> bool:
 
 
 def _spaces_list() -> list:
-    """HF_I2V_SPACE → список Space. off/none → [] (HF отключён)."""
+    """HF_I2V_SPACE → список Space. off/none → [] (HF отключён).
+
+    Битые элементы (не owner/name) логируются и пропускаются. Если
+    валидных нет, но в env было что-то кроме off/none — HFAnimSkipped.
+    """
     raw = os.getenv("HF_I2V_SPACE")
     if raw is None:
         raw = _DEFAULT_SPACES
     cleaned = raw.strip().strip('"').strip("'")
     if cleaned.lower() in ("off", "no", "0", "false", "none"):
         return []
-    parts = [s.strip() for s in cleaned.split(",") if s.strip()]
-    for p in parts:
-        if len(p.split("/")) != 2 or not all(p.split("/")):
-            raise HFAnimSkipped(
-                f"HF_I2V_SPACE={raw!r} — элемент не owner/name: {p!r}"
-            )
+    parts = []
+    for s in cleaned.split(","):
+        s = s.strip()
+        if not s:
+            continue
+        if len(s.split("/")) != 2 or not all(s.split("/")):
+            log.warning("HF_I2V_SPACE: элемент не owner/name — пропускаю: %r", s)
+            continue
+        parts.append(s)
+    if not parts and cleaned:
+        raise HFAnimSkipped(
+            f"HF_I2V_SPACE={raw!r} — нет валидных элементов (owner/name)"
+        )
     return parts
 
 
@@ -291,7 +391,8 @@ class GradioHttpClient:
     def _value_for(self, name: str, default, params: dict):
         """Значение одного параметра по его имени в схеме Space."""
         n = (name or "").lower()
-        if "image" in n:
+        # image-параметр: не путать с negative_image / mask_image
+        if "image" in n and "negative" not in n and "mask" not in n:
             return params["input_image"]
         if "prompt" in n:
             if "negative" in n:
@@ -357,8 +458,10 @@ class GradioHttpClient:
 
         result_url = f"{url}/{event_id}"
 
+        # v12: read-таймаут увеличен до 120 с — ZeroGPU-очередь может
+        # молчать дольше 30 с до выделения GPU.
         stream_timeout = httpx.Timeout(
-            connect=10.0, read=30.0, write=10.0, pool=10.0
+            connect=10.0, read=_SSE_READ_TIMEOUT, write=10.0, pool=10.0
         )
 
         try:
@@ -493,6 +596,13 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
         if url:
             return _download_video(url, final_dst, token)
         if path:
+            # v12: явный warning — path из FileData указывает внутрь
+            # контейнера Space, а не на локальную ФС. Если Space не отдал
+            # url, скорее всего видео не сохранится.
+            log.warning(
+                "HF: FileData без url, path=%s — пробую как локальный путь",
+                str(path)[:200],
+            )
             video_ref = path
         else:
             log.warning("HF: FileData без url/path: %s",
@@ -526,9 +636,7 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
                         type(e).__name__, str(e)[:200])
             return None
 
-    # Относительный путь Space: достраиваем URL через /file=
-    if video_ref.startswith("/"):
-        base = None  # заполняется вызывающим кодом ниже через global fallback
+    # Локальный путь (Space расшарил файл на диск runner'а) — копируем.
     if os.path.exists(video_ref):
         shutil.copy(video_ref, final_dst)
         if _is_valid_mp4(final_dst):
@@ -552,6 +660,9 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
     HFQuotaExhausted не ретраится (квота — не transient).
     RuntimeError / сетевые сбои — до HF_RETRY попыток.
     Дедлайн проверяется между попытками.
+
+    v11: промт переводится на английский (_en_prompt).
+    v12: убраны избыточные kwargs — _value_for читает значения из env.
     """
     retries = _env_int("HF_RETRY", 2)
     delay = _env_float("HF_RETRY_DELAY", 5.0)
@@ -566,15 +677,7 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
             video_ref = client.call_generate(
                 deadline_ts=deadline_ts,
                 input_image=filedata,
-                prompt=prompt or "gentle cartoon animation, subtle movement",
-                length=_env_int("HF_LENGTH", 61),
-                duration_seconds=_env_float("HF_I2V_DURATION", 5.0),
-                steps=_env_int("HF_STEPS", 6),
-                shift=_env_float("HF_SHIFT", 5.0),
-                seed=_env_int("HF_SEED", -1),
-                guidance=_env_float("HF_GUIDANCE", 1.0),
-                guidance_scale=_env_float("HF_GUIDANCE", 1.0),
-                do_rewrite=_env_bool("HF_DO_REWRITE", True),
+                prompt=_en_prompt(prompt) or "gentle cartoon animation, subtle movement",
             )
             return video_ref
         except HFQuotaExhausted:
