@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-"""HF-оживление через ZeroGPU Space zerogpu-aoti/wan2-2-fp8da-aoti-faster."""
+# gs_hf_animate.py — оживление кадров через Hugging Face ZeroGPU Space.
+#
+# Space: zerogpu-aoti/wan2-2-fp8da-aoti-faster (Wan 2.2 14B I2V, FP8).
+# Через gradio_client. Один HF_TOKEN (PRO: 40 мин GPU-времени в день).
+# 6 сцен ≈ 3–4 минуты квоты.
+#
+# Контракт: hf_animate_scenes_batch(items, out_dir) -> list[str | None]
+# — совпадает с gs_kaggle.animate_scenes_batch, поэтому _animate_batch
+# в generate_short.py может вызывать их взаимозаменяемо.
 
 import logging
 import os
@@ -11,32 +19,32 @@ from gradio_client import Client, handle_file
 log = logging.getLogger(__name__)
 
 _DEFAULT_SPACE = "zerogpu-aoti/wan2-2-fp8da-aoti-faster"
-_DEFAULT_DEADLINE = 180  # секунд на один вызов
+_DEFAULT_DEADLINE = 180  # секунд на один вызов Space
 
 
 class HFAnimSkipped(Exception):
-    """HF_TOKEN не задан или Space недоступен — оживление пропускается."""
+    """HF_TOKEN не задан — оживление пропускается (как KaggleSkipped)."""
 
 
 def _env_int(name, default):
-    raw = (os.getenv(name) or "").strip()
+    raw = (os.getenv(name) or "").strip().strip('"').strip("'")
     if not raw:
         return default
     try:
         return int(raw)
     except ValueError:
+        print(f"{name}={raw!r} не число — использую {default}")
         return default
 
 
 def _token():
-    """Возвращает HF_TOKEN или бросает HFAnimSkipped."""
     tok = (os.getenv("HF_TOKEN") or "").strip()
     if not tok:
         raise HFAnimSkipped("нет HF_TOKEN")
     return tok
 
 
-def _call_space(space, token, img_path, prompt, deadline):
+def _call_space(space, token, img_path, prompt, deadline_sec):
     """Один вызов Space. Возвращает путь к mp4 или None."""
     client = Client(space, token=token, verbose=False)
     try:
@@ -57,22 +65,26 @@ def _call_space(space, token, img_path, prompt, deadline):
         log.warning("HF: Space вернул несуществующий путь: %r", video_path)
         return None
     except Exception as e:
-        log.warning("HF: вызов Space не удался (%s: %s)", type(e).__name__, str(e)[:200])
+        log.warning(
+            "HF: вызов Space не удался (%s: %s)",
+            type(e).__name__,
+            str(e)[:200],
+        )
         return None
 
 
 def hf_animate_scenes_batch(items, out_dir):
-    """Аналог animate_scenes_batch, но через HF Space.
+    """Оживляет список (image_path, prompt) через HF Space.
 
-    items: список (image_path, prompt)
-    out_dir: куда сохранять scene{i}_anim.mp4
-    Возвращает: list[str | None] длины len(items)
+    Возвращает list[str | None] длины len(items): путь к scene{i}_anim.mp4
+    или None для упавшей сцены.
     """
     if not items:
         return []
 
     space = (os.getenv("HF_I2V_SPACE") or _DEFAULT_SPACE).strip()
     token = _token()
+    deadline = _env_int("HF_ANIM_DEADLINE_SEC", _DEFAULT_DEADLINE)
 
     os.makedirs(out_dir, exist_ok=True)
     out_paths = [None] * len(items)
@@ -80,7 +92,7 @@ def hf_animate_scenes_batch(items, out_dir):
     for i, (img_path, prompt) in enumerate(items):
         log.info("HF: сцена %d, Space %s", i, space)
         t0 = time.time()
-        video_path = _call_space(space, token, img_path, prompt, deadline=_env_int("HF_ANIM_DEADLINE_SEC", _DEFAULT_DEADLINE))
+        video_path = _call_space(space, token, img_path, prompt, deadline)
         elapsed = time.time() - t0
         if video_path:
             dst = os.path.join(out_dir, f"scene{i}_anim.mp4")
