@@ -1,6 +1,20 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
+# v16 (2026-12-14): отключение thinking у DeepSeek штатным параметром.
+#   * В payload _hf_gpt добавлено "thinking": {"type": "disabled"} —
+#     официальный переключатель DeepSeek API. У V4 Pro reasoning включён
+#     по умолчанию: ~12k токенов размышлений и ~2 мин даже на простых
+#     задачах, при упоре в лимит — content=null (finish_reason=length).
+#   * Фолбэк: если бэкенд не знает поле (HTTP 400) — повтор без него.
+#   * Тег и директива из v15 остаются как дополнительный слой.
+#
+# v15 (2026-12-14): дисциплинирование reasoning-модели.
+#   * Тег в конце user-сообщения — штатный механизм DeepSeek,
+#     отключающий генерацию размышлений; для прочих моделей тег безвреден.
+#   * Директива в system дублирует запрет — подстраховка для моделей,
+#     которые тег не знают. Цель: убрать холостые ретраи content=null.
+#
 # v14 (2026-12-14): FIX картинок — FLUX.1-schnell удалён отовсюду, где
 #   хостится hf-inference (HTTP 410 deprecated, провайдер убрал модель).
 #   _hf_image переведён на huggingface_hub InferenceClient с роутингом
@@ -16,13 +30,6 @@
 #     размышления расходуют тот же лимит max_tokens. Лимит умножается на 4;
 #     при пустом content — повтор с лимитом x2, и только после 3 попыток —
 #     откат на YandexGPT.
-#
-# v15 (2026-12-14): дисциплинирование reasoning-модели.
-#   * Тег ྞии в конце user-сообщения — штатный механизм DeepSeek,
-#     отключающий генерацию размышлений; для прочих моделей тег безвреден.
-#   * Директива в system дублирует запрет — подстраховка для моделей,
-#     которые тег не знают. Цель: убрать холостые ретраи content=null
-#     (по 2–5 минут на этапах 2–3) и ускорить _en_prompt на этапе 5.
 #
 # v12 (2026-12-14): генерация через Hugging Face Inference Providers.
 #   * Переключатель GEN_BACKEND (Settings → Variables):
@@ -101,13 +108,19 @@ _GPT_URL_FALLBACKS = [
     "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
 ]
 
-# v15: DeepSeek (и другие reasoning-модели HF) «думают» внутри того же
-# лимита max_tokens и на простых задачах могут съесть его целиком —
-# content=null, finish_reason=length. Тег gency в конце user-сообщения
-# штатно отключает генерацию размышлений (chat template DeepSeek); для
-# моделей, которые тег не знают, он безвреден — попадёт в текст как
-# обычное слово, поэтому продублирован директивой в system.
-_NO_THINK_TAG = "\ngency"
+# v16: у DeepSeek V4 Pro thinking включён по умолчанию — размышления
+# расходуют тот же лимит max_tokens и на простых задачах съедают его
+# целиком (content=null, finish_reason=length, ~12k токенов и ~2 мин).
+# Отключаем штатным параметром API; если конкретный провайдер за роутером
+# поле не знает (HTTP 400), повторяем запрос без него — см. _hf_gpt.
+_THINK_DISABLED = {"type": "disabled"}
+
+# v15: тег в конце user-сообщения — штатный механизм DeepSeek,
+# отключающий генерацию размышлений; для моделей, которые тег не знают,
+# он безвреден — попадёт в текст как обычное слово. Директива в system
+# дублирует запрет — подстраховка. Оставлены как второй слой после
+# поля thinking.
+_NO_THINK_TAG = "\n"
 _NO_THINK_SYSTEM = (
     " Отвечай сразу и по делу, без размышлений вслух и без пересказа "
     "задания. Длина ответа — ровно столько, сколько требует задача."
@@ -345,15 +358,17 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
     лимит max_tokens. Базовый лимит умножается на 4; при пустом content
     (или обрезке при strict_truncation) — повтор с лимитом x2, максимум
     3 попытки, дальше исключение и откат на YandexGPT.
-    v15: тег gency в user-сообщении и директива в system отключают
-    размышления — ответ приходит с первой попытки, без холостых ретраев.
+    v15: тег в user-сообщении и директива в system — дисциплинирующий
+    слой для моделей, которые поле thinking не поддерживают.
+    v16: thinking отключается штатным полем "thinking": {"type": "disabled"}
+    (DeepSeek API). Если бэкенд поле не знает (HTTP 400) — запрос
+    повторяется без него.
     """
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN не задан")
     # Размышления reasoning-модели идут внутри того же лимита токенов:
     # без запаса content приходит null (finish_reason=length). Запас и
-    # ретраи остаются как страховка на случай, если модель «думает» вопреки
-    # тегу.
+    # ретраи остаются как страховка на случай, если модель всё же «думает».
     budget = max_tokens * 4
     payload = {
         "model": HF_TEXT_MODEL,
@@ -364,6 +379,10 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
             {"role": "user", "content": prompt + _NO_THINK_TAG},
         ],
         "stream": False,
+        # v16: официальный выключатель размышлений DeepSeek. Без него
+        # V4 Pro тратит ~12k токенов на thinking даже на простых задачах
+        # и упирается в лимит до выдачи ответа.
+        "thinking": dict(_THINK_DISABLED),
     }
     headers = {
         "Authorization": f"Bearer {HF_TOKEN}",
@@ -403,7 +422,13 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
                 raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {r.text[:200]}")
             time.sleep(5)
             continue
-        # 4xx — реальный отказ (модель недоступна, нет прав и т.п.)
+        # 4xx — реальный отказ (модель недоступна, нет прав и т.п.).
+        # Исключение: бэкенд за роутером может не знать поле thinking —
+        # тогда повторяем запрос без него.
+        if r.status_code == 400 and "thinking" in payload:
+            print("  HF GPT: 400 — бэкенд не принял thinking, повтор без него")
+            payload.pop("thinking", None)
+            continue
         raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {r.text[:300]}")
     raise RuntimeError(f"HF GPT: попытки кончились — {r.text[:200] if r is not None else 'нет ответа'}")
 
