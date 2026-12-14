@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
+#
+# v11: добавлен import re; publish_vk_clip переписан — обмен основного
+# VK ID-токена на веб-токен через login.vk.com (shortVideo.* принимает
+# только веб-токен), загрузка файла POST с полем 'file', в publish
+# добавлен license_agree=1. При любом отказе — полуручной режим,
+# ролик не теряется.
 
-import json, mimetypes, os, time
+import json, mimetypes, os, re, time
 import requests
 from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MADE_FOR_KIDS
 
@@ -611,34 +617,83 @@ def publish_vk_manual(path, title, desc):
     print("VK manual: видео в разделе Видео группы — пост опубликуйте вручную")
 
 
+def _vk_web_token(user_token):
+    """Обмен основного VK ID-токена на «веб-токен» VK.
+
+    shortVideo.* методы принимают только веб-токен (как в vk.com),
+    основной токен VK ID на shortVideo.create отвечает error 5.
+    Обмен — один POST на login.vk.com, refresh-механизм не затрагивается:
+    vk_refresh_user_token остаётся как есть.
+    """
+    try:
+        r = requests.post("https://login.vk.com/?act=web_token", data={
+            "version": "1",
+            "app_id": "6287487",          # внутренний web-id vk.com
+            "access_token": user_token,
+        }, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36",
+            "Origin": "https://vk.com",
+        }, timeout=30)
+        r.raise_for_status()
+        try:
+            tok = r.json().get("access_token") or ""
+        except ValueError:
+            m = re.search(r'"access_token":"(.*?)","expires', r.text)
+            tok = m.group(1) if m else ""
+        if tok:
+            print("VK clip: веб-токен получен")
+        else:
+            print(f"VK clip: веб-токен не получен: {r.text[:150]}")
+        return tok or None
+    except requests.RequestException as e:
+        print(f"VK clip: обмен на веб-токен упал ({type(e).__name__}: {str(e)[:100]})")
+        return None
+
+
 def publish_vk_clip(path, title, desc):
+    """Клипы через shortVideo.*: create → POST upload (поле 'file') →
+    edit → publish (license_agree обязателен). При любом отказе —
+    полуручной режим, ролик не теряется.
+
+    Токен: основной VK ID-токен обменивается на веб-токен через
+    _vk_web_token — короткие методы клипов основной токен не принимают.
+    """
     if not GROUP:
         raise RuntimeError("VK clip: не задан VK_GROUP_ID")
     user_token = vk_refresh_user_token() or USER_TOKEN
     if not user_token:
         raise PublishSkipped("VK clip: не задан VK_USER_TOKEN")
-    upload_started = False
 
+    web_token = _vk_web_token(user_token)
+    if not web_token:
+        return publish_vk_manual(path, title, desc)
+
+    size = int(os.path.getsize(path))
     try:
-        # file_size — обязательный параметр метода (размер файла в байтах);
-        # v=5.199 — минимальная версия, на которой метод отвечает.
-        s = vk_api("shortVideo.create", user_token, owner_id=f"-{GROUP}",
-                   file_size=int(os.path.getsize(path)), v="5.199")
+        # file_size — обязательный параметр метода (размер файла в байтах).
+        s = vk_api("shortVideo.create", web_token, group_id=GROUP,
+                   file_size=size, description=desc[:9000], wallpost=0,
+                   v="5.231")
     except VkApiError as e:
         # Метод недоступен этому токену/приложению (error 3, 1051 и т. п.)
         # — переходим в полуручной режим: загрузка видео без уведомлений.
-        print(f"VK clip: shortVideo.create недоступен (error {e.code}: {e.msg[:100]}) "
+        print(f"VK clip: shortVideo.create отклонён (error {e.code}: {e.msg[:100]}) "
               "— перехожу в полуручной режим")
         return publish_vk_manual(path, title, desc)
     if not isinstance(s, dict) or not s.get("upload_url"):
         raise RuntimeError(f"VK clip: shortVideo.create не вернул upload_url: {str(s)[:200]}")
     upload_url = s["upload_url"]
+    owner_id = s.get("owner_id")
     video_id = s.get("video_id")
 
+    upload_started = False
     try:
         upload_started = True
+        # ВАЖНО: POST с files={'file': f}. PUT/data VK не принимает —
+        # сервер в таком случае молча не принимает файл.
         with open(path, "rb") as f:
-            r = requests.put(upload_url, data=f, timeout=900)
+            r = requests.post(upload_url, files={"file": f}, timeout=900)
         r.raise_for_status()
         try:
             j = r.json()
@@ -647,7 +702,7 @@ def publish_vk_clip(path, title, desc):
         video_id = ((j.get("video_id") if isinstance(j, dict) else None) or video_id)
         if not video_id:
             raise VkAmbiguous(f"VK clip: загрузка прошла, но video_id не найден: {str(j)[:200]}")
-        print("VK clip: видео загружено")
+        print("VK clip: файл загружен")
     except VkAmbiguous:
         raise
     except (requests.RequestException, RuntimeError) as e:
@@ -655,7 +710,9 @@ def publish_vk_clip(path, title, desc):
             raise VkAmbiguous("VK clip: сеть во время загрузки — статус неизвестен") from None
         raise
 
-    def _retry(fn, attempts=3, delay=3):
+    time.sleep(8)  # дать VK обработать файл, иначе edit/publish ответят 3001
+
+    def _retry(fn, attempts=3, delay=5):
         last = None
         for i in range(attempts):
             try:
@@ -667,11 +724,17 @@ def publish_vk_clip(path, title, desc):
                     time.sleep(delay)
         raise last
 
-    _retry(lambda: vk_api("shortVideo.edit", user_token, owner_id=f"-{GROUP}",
-                          video_id=video_id, title=title[:120], v="5.199"))
-    _retry(lambda: vk_api("shortVideo.publish", user_token, owner_id=f"-{GROUP}",
-                          video_id=video_id, v="5.199"))
-    print("VK clip: клип опубликован в Клипах сообщества")
+    _retry(lambda: vk_api("shortVideo.edit", web_token,
+                          owner_id=owner_id, video_id=video_id,
+                          title=title[:120], description=desc[:9000],
+                          privacy_view="all", privacy_comment="all",
+                          publish_date=0, v="5.231"))
+    _retry(lambda: vk_api("shortVideo.publish", web_token,
+                          owner_id=owner_id, video_id=video_id,
+                          license_agree=1, publish_date=0,
+                          wallpost=1, ref="clips_viewer", v="5.231"))
+    print(f"VK clip: клип опубликован в Клипах, пост на стене: "
+          f"https://vk.com/wall-{GROUP}_{video_id}")
 
 
 def send_tg(path, caption):
