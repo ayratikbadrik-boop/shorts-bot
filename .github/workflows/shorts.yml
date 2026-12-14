@@ -19,7 +19,9 @@ concurrency:
 jobs:
   generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 95
+    # v8: worst case = 2 попытки Kaggle (preflight 5 + ядро 50) + пауза 5
+    # + прочие этапы ~25 мин = ~146 мин. 150 с запасом.
+    timeout-minutes: 150
 
     steps:
       - name: Checkout
@@ -130,14 +132,21 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
-          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '50' }}
+          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '45' }}
           # steps: 8 для ltx2_22B_distilled — оптимум по времени/качеству.
-          # 24 = ~3x времени → не влезает в KAGGLE_MAX_WAIT_MIN=50
-          # и в timeout-minutes:95. Не поднимать без пересчёта бюджета
-          # (нужно KAGGLE_MAX_WAIT_MIN>=120 и timeout-minutes>=150).
+          # 24 = ~3x времени → не влезает в KAGGLE_MAX_WAIT_MIN=45
+          # и в timeout-minutes:150. Не поднимать без пересчёта бюджета
+          # (нужно KAGGLE_MAX_WAIT_MIN>=120 и timeout-minutes>=200).
           KAGGLE_I2V_STEPS: ${{ vars.KAGGLE_I2V_STEPS || '8' }}
+          # v8: retry после отмены ядра (cancel_acknowledged / cancelled).
+          # 2 попытки, пауза 300 с, pre-flight ждёт освобождения слота
+          # до 300 с. Увеличивать KAGGLE_MAX_WAIT_MIN вместе с
+          # timeout-minutes — см. комментарий выше.
+          KAGGLE_RETRY_ATTEMPTS: ${{ vars.KAGGLE_RETRY_ATTEMPTS || '2' }}
+          KAGGLE_RETRY_DELAY_SEC: ${{ vars.KAGGLE_RETRY_DELAY_SEC || '300' }}
+          KAGGLE_PREFLIGHT_WAIT_SEC: ${{ vars.KAGGLE_PREFLIGHT_WAIT_SEC || '300' }}
           # KAGGLE_RIFE / KAGGLE_GUIDANCE / KAGGLE_MODEL_DATASET /
-          # KAGGLE_MODEL_DIR — в gs_kaggle.py v6 НЕ читаются.
+          # KAGGLE_MODEL_DIR — в gs_kaggle.py v8 НЕ читаются.
           # Вернуть из комментария только вместе с реализацией в коде:
           #   * KAGGLE_RIFE — RIFE-интерполятор (сейчас нет)
           #   * KAGGLE_GUIDANCE — guidance_scale (нужна проверка, что
