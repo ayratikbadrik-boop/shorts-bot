@@ -183,6 +183,14 @@ jobs:
           MAX_TOTAL_SEC: ${{ vars.MAX_TOTAL_SEC || '50' }}
           KEEP_VIDEO: '1'
           KEEP_TMP: '0'
+          # Переключатель генерации текста/картинок (Settings → Variables):
+          #   GEN_BACKEND=yandex — текст и картинки только через Yandex
+          #   (DeepSeek в HF роутере сжигал лимит размышлениями, этапы
+          #   2–3 длились по 4 мин на холостых ретраях);
+          #   GEN_BACKEND=hf — HF основной, Yandex fallback.
+          # HF_TEXT_MODEL — модель HF-текста, сильнее дефолта в gs_api.py.
+          GEN_BACKEND: ${{ vars.GEN_BACKEND || 'hf' }}
+          HF_TEXT_MODEL: ${{ vars.HF_TEXT_MODEL || 'deepseek-ai/DeepSeek-V4-Pro' }}
         run: python -u generate_short.py
 
       - name: Rotate VK refresh token
