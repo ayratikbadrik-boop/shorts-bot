@@ -12,36 +12,31 @@
 #
 # Требуется в requirements.txt: httpx>=0.27,<1.0
 #
-# v11 (2026-12-14) — откат ошибочного guidance=6.0 из v10:
-#   * guidance 6.0 → 1.0: Space гоняет STEP-DISTILLED HunyuanVideo 1.5
-#     (8–12 шагов), официальная калибровка Tencent для distilled 480p I2V —
-#     CFG scale = 1.0. При guidance=6.0 сэмплер уходит из калиброванного
-#     режима: перенасыщение, «переваренные» цвета, дрожание вместо резкости.
-#     Размытие в v9 было не от guidance=1.0, а от steps=6 и do_rewrite=False
-#     на русских промптах.
-#   * do_rewrite False → True: официальный пайплайн Tencent включает
-#     переписывание промпта по умолчанию. Hunyuan обучена на английском
-#     и китайском; промпты сцен у нас на русском («глобус светится,
-#     на нём появляются контуры древних городов…»). Rewrite на Space
-#     конвертирует сырой русский текст в понятный модели промпт. Без
-#     него модель буквально не знает, что анимировать.
-#   * steps=8 — оставлено (официальный диапазон «8 или 12 (рекомендовано)»).
-#   * seed=42 — оставлено для воспроизводимости отладки. ВНИМАНИЕ:
-#     при 36 сценах в день все получат одинаковый сид — движение в похожих
-#     сценах будет дублироваться. Если заметите одинаковость — HF_SEED=-1.
-#   * shift=5.0 — оставлено. В таблице Tencent для distilled 480p I2V
-#     указан flow shift=7; гайды ComfyUI дают 5; Space использует 5.
-#     Если движение покажется вялым/резким на границах — HF_SHIFT=7
-#     первая вещь для теста.
-#   * Логирование actual_prompt_used из v10 — сохранено и теперь особенно
-#     полезно: с do_rewrite=True в логе видно, во что переписался русский
-#     промпт. Если после этого качество всё ещё плохое — значит дело
-#     не в промпте, а в параметрах или в самом Space.
+# v12 (2026-12-14) — дефолт steps 8 → 12:
+#   * максимум качества из официального distilled-диапазона Tencent
+#     («8 или 12, рекомендовано»);
+#   * плата: ~75–90 с/сцену вместо ~44 с. День из 6 роликов ≈ 50–55 мин
+#     GPU при квоте Pro 40 мин → последние 1–2 ролика дня могут уйти
+#     в статику (квотная логика v11 отрабатывает штатно);
+#   * переменная HF_STEPS в Variables по-прежнему перекрывает дефолт —
+#     если она там есть, удалите, чтобы не было двух «истин»;
+#   * Kaggle не включается по решению пользователя (USE_KAGGLE=off).
 #
-# v10 (сохранено):
-#   * логирование actual_prompt_used (второй элемент ответа Hunyuan);
-#   * дефолты вынесены в env (HF_GUIDANCE, HF_STEPS, HF_DO_REWRITE, HF_SEED,
-#     HF_LENGTH, HF_SHIFT) — переопределяемы без правок кода.
+# v11 (сохранено):
+#   * guidance 6.0 → 1.0: Space гоняет STEP-DISTILLED HunyuanVideo 1.5,
+#     официальная калибровка Tencent для distilled 480p I2V — CFG=1.0.
+#     При guidance=6.0 сэмплер уходит из калиброванного режима:
+#     перенасыщение, «переваренные» цвета, дрожание вместо резкости.
+#     Размытие в v9 было от steps=6 и русских промптов, не от guidance;
+#   * do_rewrite=True: официальный пайплайн Tencent включает переписывание
+#     промпта по умолчанию; Hunyuan обучена на EN/ZH, промпты у нас
+#     на русском — rewrite конвертирует их в понятный модели вид;
+#   * seed=42 — воспроизводимость отладки; при 36 сценах в день все
+#     получат одинаковый сид — при заметной одинаковости HF_SEED=-1;
+#   * shift=5.0 — Space'а дефолт (Tencent для distilled 480p даёт 7;
+#     если движение вялое/резкое на границах — HF_SHIFT=7 для теста);
+#   * логирование actual_prompt_used: с do_rewrite=True видно, во что
+#     переписался русский промпт.
 #
 # v9 (сохранено):
 #   * upload картинки через /gradio_api/upload → FileData;
@@ -49,6 +44,10 @@
 #   * SSE-поток с дедлайном и ловлей event: error;
 #   * ретраи на цикл upload → call_generate;
 #   * video_ref в логах обрезается до 120 символов.
+#
+# v8 (сохранено):
+#   * import base64 наверх; ветка data:-видео логирует ошибки;
+#   * SSE с read=30; _save_video_ref покрывает URL/path/data:/FileData.
 
 import base64
 import json
@@ -255,7 +254,9 @@ class GradioHttpClient:
         #   Высокий guidance (6.0) даёт перенасыщение и дрожание, а не резкость.
         # do_rewrite=True — официальный пайплайн Tencent; Hunyuan обучена
         #   на EN/ZH, промпты у нас на русском — rewrite конвертирует их.
-        # steps=8 — официальный диапазон «8 или 12 (рекомендовано)».
+        # steps=12 — максимум из официального диапазона «8 или 12
+        #   (рекомендовано)» Tencent; качество важнее скорости (v12).
+        #   Плата: ~75–90 с/сцену вместо ~44 с при 8 шагах.
         # shift=5.0 — Space'а дефолт (Tencent для distilled 480p даёт 7,
         #   ComfyUI-гайды 5; 5 — стабильный выбор).
         # seed=42 — воспроизводимость отладки; для 36 сцен в день все
@@ -264,7 +265,7 @@ class GradioHttpClient:
             params["input_image"],
             params["prompt"],
             params.get("length", 61),
-            params.get("steps", 8),
+            params.get("steps", 12),
             params.get("shift", 5.0),
             params.get("seed", 42),
             params.get("guidance", 1.0),
@@ -361,7 +362,7 @@ class GradioHttpClient:
 
                     # complete-событие Hunyuan: [video_ref, actual_prompt_used].
                     if isinstance(parsed, list) and parsed:
-                        # v10: логируем, что Space реально отправил в модель.
+                        # Логируем, что Space реально отправил в модель.
                         # С do_rewrite=True здесь видно, во что переписался
                         # русский промпт. Если качество всё ещё плохое —
                         # значит дело не в промпте, а в параметрах/Space.
@@ -496,8 +497,8 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
     RuntimeError / сетевые сбои — до _SCENE_RETRIES попыток.
     Дедлайн проверяется между попытками.
 
-    v11: дефолты Hunyuan-параметров — официальная калибровка step-distilled
-    HunyuanVideo 1.5 (CFG=1.0, steps=8, do_rewrite=True, shift=5.0,
+    v12: дефолты Hunyuan-параметров — официальная калибровка step-distilled
+    HunyuanVideo 1.5 (CFG=1.0, steps=12, do_rewrite=True, shift=5.0,
     seed=42 для отладки). Все переопределяемы через env.
     """
     last_err = None
@@ -512,9 +513,9 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
                 deadline_ts=deadline_ts,
                 input_image=filedata,
                 prompt=prompt or "gentle cartoon animation, subtle movement",
-                # v11: дефолты — официальная калибровка distilled-модели.
-                length=_env_float("HF_LENGTH", 61),          # кадры (≈3.8 с)
-                steps=_env_int("HF_STEPS", 8),               # 8 или 12
+                # v12: дефолты — официальная калибровка distilled-модели.
+                length=_env_float("HF_LENGTH", 61),          # кадры (≈2.5 с)
+                steps=_env_int("HF_STEPS", 12),              # было 8 (v12)
                 shift=_env_float("HF_SHIFT", 5.0),           # Space дефолт
                 seed=_env_int("HF_SEED", 42),                # отладка
                 guidance=_env_float("HF_GUIDANCE", 1.0),     # CFG=1 для distilled
