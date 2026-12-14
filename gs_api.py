@@ -1,6 +1,18 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
+# v13 (2026-12-14): DeepSeek-V4-Pro как текстовая модель HF по умолчанию.
+#   * HF_TEXT_MODEL: дефолт заменён openai/gpt-oss-120b → deepseek-ai/DeepSeek-V4-Pro.
+#     ВАЖНО: если в workflow env задан HF_TEXT_MODEL — значение там тоже
+#     надо поменять (env перекрывает дефолт).
+#   * FIX content=null: DeepSeek-V4-Pro — reasoning-модель, внутренние
+#     размышления расходуют тот же лимит max_tokens. Лимит умножается на 4
+#     (запас на размышления + ответ); при пустом content — повтор с ещё
+#     вдвое большим лимитом, и только после 3 попыток — откат на Yandex.
+#   * Обрезанный ответ (finish_reason=length) при strict_truncation=True
+#     тоже перезапрашивается с увеличенным лимитом — вместо немедленной
+#     ошибки и отката.
+#
 # v12 (2026-12-14): генерация через Hugging Face Inference Providers.
 #   * Переключатель GEN_BACKEND (Settings → Variables):
 #       "hf"     — HF основной, при сбое автоматический откат на Yandex (по умолчанию);
@@ -29,7 +41,10 @@ from gs_config import ART_URL, FOLDER, GPT_URL, HEADERS, PROMPT_LIMIT
 #              "yandex" — только Yandex.
 GEN_BACKEND = (os.environ.get("GEN_BACKEND") or "hf").strip().lower()
 HF_TOKEN = (os.environ.get("HF_TOKEN") or "").strip()
-HF_TEXT_MODEL = (os.environ.get("HF_TEXT_MODEL") or "openai/gpt-oss-120b").strip()
+# v13: текстовая модель — DeepSeek-V4-Pro (reasoning, сильный русский).
+# Если в workflow env прописано HF_TEXT_MODEL — там значение приоритетнее.
+HF_TEXT_MODEL = (os.environ.get("HF_TEXT_MODEL")
+                 or "deepseek-ai/DeepSeek-V4-Pro").strip()
 HF_IMAGE_MODEL = (os.environ.get("HF_IMAGE_MODEL")
                   or "black-forest-labs/FLUX.1-schnell").strip()
 
@@ -297,13 +312,22 @@ def _parse_gpt_response(
 
 def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
             strict_truncation: bool) -> str:
-    """Генерация текста через HF Inference Providers (кредиты Pro)."""
+    """Генерация текста через HF Inference Providers (кредиты Pro).
+
+    v13: DeepSeek-V4-Pro — reasoning-модель, размышления расходуют тот же
+    лимит max_tokens. Базовый лимит умножается на 4; при пустом content
+    (или обрезке при strict_truncation) — повтор с лимитом x2, максимум
+    3 попытки, дальше исключение и откат на YandexGPT.
+    """
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN не задан")
+    # Размышления reasoning-модели идут внутри того же лимита токенов:
+    # без запаса content приходит null (finish_reason=length).
+    budget = max_tokens * 4
     payload = {
         "model": HF_TEXT_MODEL,
         "temperature": temperature,
-        "max_tokens": max_tokens,
+        "max_tokens": budget,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
@@ -325,7 +349,19 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
             time.sleep(5)
             continue
         if r.status_code == 200:
-            return _parse_gpt_response(r, strict_truncation=strict_truncation)
+            try:
+                return _parse_gpt_response(r, strict_truncation=strict_truncation)
+            except ValueError as e:
+                # Пустой content или обрезка: reasoning съел лимит —
+                # перезапрашиваем с удвоенным запасом.
+                if attempt < 3:
+                    budget *= 2
+                    payload["max_tokens"] = budget
+                    print(f"  HF GPT: {str(e)[:100]} — повтор с "
+                          f"max_tokens={budget} (попытка {attempt + 1}/3)")
+                    time.sleep(2)
+                    continue
+                raise
         if r.status_code == 429:
             print(f"  HF GPT: 429 (лимит роутера), ждём 10 с... (попытка {attempt}/3)")
             time.sleep(10)
