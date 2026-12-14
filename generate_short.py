@@ -9,6 +9,16 @@
 #   USE_HF_ANIM=on/off   — HF-оживление (по умолчанию on)
 #   USE_KAGGLE=on/off    — Kaggle-fallback (сейчас off)
 #
+# FIX (2026-12-14, v6):
+#   * Этап 2: Википедия убрана (wiki_seed больше не вызывается).
+#     Разнообразие тем держится на журнале used_topics.txt + случайном
+#     направлении/сиде вызова YandexGPT.
+#   * Этап 2: антиповтор тем — ретрай до 3 попыток с проверками:
+#     дословный повтор, похожесть (_topics_similar), кулдаун.
+#     Вместо скипа прогона модель переспрашивается — слоты расписания
+#     не теряются из-за повтора.
+#   * Этап 3: wiki=None в make_video_prompt и make_scenes.
+#
 # FIX (2026-12-14, v5):
 #   * HF-оживление добавлено как основной путь. Kaggle оставлен
 #     fallback-веткой и включается через USE_KAGGLE=on.
@@ -86,7 +96,12 @@ from gs_script import (
 )
 from gs_state import is_published, mark_failed, mark_published, topic_on_cooldown
 from gs_thumbnail import _add_thumb_caption, make_thumbnail
-from gs_topics import holiday_seed, read_used_topics, save_used_topic, wiki_seed
+from gs_topics import (
+    _pick_fallback_topic,
+    holiday_seed,
+    read_used_topics,
+    save_used_topic,
+)
 
 log = logging.getLogger(__name__)
 
@@ -224,6 +239,42 @@ def _animate_batch(items, tmp, t_pipeline):
     return None, t_pipeline
 
 
+def _topics_similar(candidate: str, used) -> str | None:
+    """Возвращает совпавшую тему из журнала или None.
+
+    Похожесть — по осмысленным словам: если у двух тем совпадает
+    хотя бы 2 значимых слова (или >50% слов кандидата), считаем
+    темы дубликатами. Стоп-слова и короткие слова (<=4 букв)
+    игнорируем, чтобы «мосты» и «мостики» не блокировали, а
+    «самые/чтобы/потому» — тем более.
+    """
+    stop = {
+        "что", "как", "почему", "зачем", "если", "когда", "это", "этот",
+        "про", "для", "без", "самые", "самый", "какой", "такие", "чтобы",
+        "есть", "быть", "были", "будет", "надо", "нужно", "можно",
+    }
+
+    def words(s: str) -> set:
+        out = set()
+        for w in str(s).lower().replace("ё", "е").split():
+            w = w.strip(",.!?«»-—:;()\"'")
+            if len(w) > 4 and w not in stop:
+                out.add(w[:8])  # обрубок корня: «титаны»/«титанов» = одно
+        return out
+
+    cand = words(candidate)
+    if not cand:
+        return None
+    for old in used:
+        old_w = words(old)
+        if not old_w:
+            continue
+        overlap = cand & old_w
+        if len(overlap) >= 2 or len(overlap) / len(cand) > 0.5:
+            return str(old)
+    return None
+
+
 def _make_run_id(topic: str) -> str:
     raw = f"{topic}_{datetime.now(timezone.utc).strftime('%Y%m%d')}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
@@ -250,25 +301,50 @@ def main(dry_run: bool = False, stage: str = "all"):
             log.error("не заданы секреты: %s", ", ".join(missing))
             raise RuntimeError(f"не заданы секреты: {', '.join(missing)}")
 
-    with gs_progress.stage(2, "Придумываю тему", hint="YandexGPT + Википедия"):
+    with gs_progress.stage(2, "Придумываю тему", hint="YandexGPT"):
         used = read_used_topics()
         holiday = holiday_seed()
-        wiki = None
         if holiday:
             print(
                 f"Праздничное окно: {holiday['name']} ({holiday['date']}, через "
-                f"{holiday['days_left']} дн.) — приоритет над Википедией"
+                f"{holiday['days_left']} дн.) — тема строится вокруг праздника"
             )
-        else:
-            wiki = wiki_seed()
-            if wiki:
-                print(f"Опорный факт (Википедия): {wiki['title']}")
-        topic = make_topic(used, wiki, holiday)
+        # Антиповтор: журнал used_topics.txt + ретрай до 3 попыток.
+        # Вместо «скипа» прогона просим модель ещё раз — слоты расписания
+        # не теряются из-за повтора.
+        seen = {str(u).strip().lower() for u in used if u}
+        topic = None
+        candidate = None
+        for attempt in range(1, 4):
+            candidate = make_topic(used, None, holiday)
+            if not candidate:
+                print(f"Тема: модель вернула пусто — попытка {attempt}/3")
+                continue
+            if candidate.strip().lower() in seen:
+                print(f"Тема: «{candidate}» уже выходила дословно — "
+                      f"подбираю другую ({attempt}/3)")
+                continue
+            clash = _topics_similar(candidate, used)
+            if clash:
+                print(f"Тема: «{candidate}» похожа на «{clash}» — "
+                      f"подбираю другую ({attempt}/3)")
+                continue
+            if topic_on_cooldown(candidate):
+                print(f"Тема: «{candidate}» на кулдауне — подбираю другую "
+                      f"({attempt}/3)")
+                continue
+            topic = candidate
+            break
+        if topic is None:
+            # 3 попытки не дали свежей темы — берём резервный список, чтобы
+            # слот расписания не пропал. Редкий случай.
+            topic = candidate or _pick_fallback_topic(used)
+            print("Тема: свежих вариантов нет за 3 попытки — беру резервную")
         print("Тема:", topic)
 
     with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
-        story, master, style, char = make_video_prompt(topic, wiki, holiday)
-        scenes = make_scenes(topic, story, style, char, wiki, holiday)
+        story, master, style, char = make_video_prompt(topic, None, holiday)
+        scenes = make_scenes(topic, story, style, char, None, holiday)
         print(f"Сценарий готов: {len(scenes)} сцен")
 
     if not scenes:
