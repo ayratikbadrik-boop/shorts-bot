@@ -1,13 +1,6 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# Правки этого прохода (v9, 2026-12-14):
-# 1. Генерация картинок переведена на шлюз gs_images.art_image:
-#    HF FLUX (основной) → Яндекс ART (запасной, автоматом).
-#    Управление: IMAGE_PROVIDER=hf (дефолт) / yandex (как раньше).
-#    Сам gs_api._flux_safe не тронут — вызывается из gs_images
-#    как запасная дорога. Логика кеша, reuse и заглушек не изменена.
-#
 # Правки этого прохода (v8, 2026-12-14):
 # 1. Сцена подстраивается под голос: _prepare_audio возвращает
 #    dur = длительность озвучки + SCENE_TAIL_SEC. Голос больше НЕ
@@ -44,10 +37,7 @@ except ImportError:
     _STILL_MOTION_AVAILABLE = False
     print("still-motion не установлен — Ken Burns останется на ffmpeg zoompan")
 
-# v9: _flux_safe остаётся импортирован — его зовёт gs_images.art_image
-# как запасную Яндекс-дорогу. Прямой вызов из этого файла убран.
 from gs_api import _flux_safe
-from gs_images import art_image
 from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
 # ВАЖНО: USE_KAGGLE объявлен в gs_config.py:
@@ -338,7 +328,7 @@ def _placeholder_image(prompt, path, w=PRE_CROP_W, h=PRE_CROP_H):
         arr = np.tile(row[:, None, :], (1, w, 1))
         img = Image.fromarray(arr, "RGB")
         font = load_font(min(60, w // 12))
-        text = (prompt or "").strip().upper()[:80] or "ИЛЮСТРАЦИЯ"
+        text = (prompt or "").strip().upper()[:80] or "ИЛЛЮСТРАЦИЯ"
         lines = wrap_words(text.split(), font, max_w=w - 100)
         if len(lines) > 4:
             lines = lines[:4]
@@ -371,9 +361,6 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
     (кадр подготовлен в отдельном шаге батч-оживления), функция возвращает
     его как есть — без повторной генерации и без shutil.copy(src == dst),
     который падает с SameFileError.
-
-    v9: генерация идёт через gs_images.art_image — HF FLUX первым,
-    Яндекс ART запасным (автоматически). Обе дороги упали — заглушка.
     """
     img_path = os.path.join(tmp, f"img{i}.png")
     if os.path.exists(img_path):
@@ -405,7 +392,7 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
                 print(f"  кадр {i}: кеш не прочитался ({str(e)[:60]})")
         if not cached:
             print(f"Промт кадра {i}: {img_prompt[:100]}...")
-            data = art_image(img_prompt, master, style, label=f"кадр {i}")
+            data = _flux_safe(img_prompt, master, style, label=f"кадр {i}")
             if data is not None:
                 with open(img_path, "wb") as f:
                     f.write(data)
@@ -415,7 +402,7 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
                     except Exception:
                         pass
             else:
-                print(f"  кадр {i}: HF и Яндекс оба отказали — рисую заглушку")
+                print(f"  кадр {i}: Alice ART отказал — рисую заглушку")
                 if not _placeholder_image(img_prompt, img_path):
                     Image.new("RGB", (PRE_CROP_W, PRE_CROP_H), (30, 40, 90)).save(img_path)
 
