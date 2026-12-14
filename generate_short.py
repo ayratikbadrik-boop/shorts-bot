@@ -2,12 +2,21 @@
 # Часть проекта generate_short (разбивка из одного файла)
 #
 # Оживление: HF Space (основной) → Kaggle (fallback).
-# HF: ZeroGPU Space zerogpu-aoti/wan2-2-fp8da-aoti-faster через gradio_client.
+# HF: Space через gradio_client (пространство задаётся HF_I2V_SPACE).
 # Kaggle: Wan2GP v21.21 + LTX 2.3 22B distilled INT8 (батч-режим, как раньше).
 #
 # Переключатели (Settings → Variables):
 #   USE_HF_ANIM=on/off   — HF-оживление (по умолчанию on)
 #   USE_KAGGLE=on/off    — Kaggle-fallback (сейчас off)
+#   ANIM_UPSCALE=on/off  — апскейл HF-клипов до 1080p (по умолчанию on)
+#
+# FIX (2026-12-14, v7):
+#   * _upscale_anim: Space отдаёт клипы в 480p (480x848), финал рендерится
+#     в 1080x1920 — растяжение в 2,25 раза давало «мыло». После успешного
+#     оживления клипы перегоняются через ffmpeg: lanczos до 1080 по
+#     короткой стороне + unsharp (восстановление резкости на контурах).
+#     Замена на месте, ошибки не роняют прогон. Управление:
+#     ANIM_UPSCALE=on/off, ANIM_UPSCALE_STRENGTH (0.2..1.5, дефолт 0.7).
 #
 # FIX (2026-12-14, v6):
 #   * Этап 2: Википедия убрана (wiki_seed больше не вызывается).
@@ -45,7 +54,9 @@ import argparse
 import hashlib
 import logging
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -167,6 +178,73 @@ def _cleanup_output_videos(keep):
             print(f"Не удалось удалить {p}: {str(e)[:60]}")
 
 
+def _upscale_anim(paths):
+    """Перегоняет HF-клипы (480p) до 1080p: lanczos + unsharp.
+
+    Space отдаёт клипы в 480p (480x848), а финал рендерится в 1080x1920 —
+    растяжение в 2,25 раза даёт «мыло». Управление через env:
+    ANIM_UPSCALE=on/off, ANIM_UPSCALE_STRENGTH (0.2..1.5, дефолт 0.7).
+    Замена на месте (os.replace), любые ошибки возвращают исходный путь —
+    апскейл не может уронить прогон.
+    """
+    if (os.getenv("ANIM_UPSCALE", "on") or "on").strip().lower() in (
+            "off", "0", "no", "false"):
+        return paths
+    try:
+        strength = max(0.2, min(1.5, float(os.getenv("ANIM_UPSCALE_STRENGTH") or "0.7")))
+    except (TypeError, ValueError):
+        strength = 0.7
+    try:
+        import imageio_ffmpeg
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        ff = "ffmpeg"
+    out = []
+    for p in paths or []:
+        if not p or not os.path.exists(p):
+            out.append(p)
+            continue
+        try:
+            r = subprocess.run(
+                [ff, "-i", p], capture_output=True, text=True, timeout=30)
+            m = re.search(r"(\d{2,5})x(\d{2,5})", r.stderr or "")
+            if not m:
+                out.append(p)
+                continue
+            w, h = int(m.group(1)), int(m.group(2))
+            short = min(w, h)
+            f = max(1080 / short, 1.0)
+            tw = max(2, int(w * f) // 2 * 2)
+            th = max(2, int(h * f) // 2 * 2)
+            if (tw, th) == (w, h):
+                out.append(p)
+                continue
+            tmp = p + ".up.mp4"
+            r2 = subprocess.run(
+                [ff, "-y", "-i", p,
+                 "-vf", f"scale={tw}:{th}:flags=lanczos,unsharp=5:5:{strength}:5:5:0.0",
+                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
+                 "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
+                 tmp],
+                capture_output=True, text=True, timeout=300)
+            if r2.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 1000:
+                os.replace(tmp, p)
+                print(f"  апскейл: {w}x{h} → {tw}x{th} ({os.path.basename(p)})")
+                out.append(p)
+            else:
+                print(f"  апскейл: ffmpeg код {r2.returncode} — оставляю как есть")
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                out.append(p)
+        except Exception as e:
+            print(f"  апскейл: пропущен ({str(e)[:60]})")
+            out.append(p)
+    return out
+
+
 def _animate_batch(items, tmp, t_pipeline):
     if not items:
         return None, t_pipeline
@@ -188,6 +266,7 @@ def _animate_batch(items, tmp, t_pipeline):
         try:
             anim_paths = hf_animate_scenes_batch(items, tmp)
             if anim_paths and any(anim_paths):
+                anim_paths = _upscale_anim(anim_paths)
                 elapsed = time.time() - t_k
                 t_pipeline += elapsed
                 print(
@@ -217,6 +296,7 @@ def _animate_batch(items, tmp, t_pipeline):
         try:
             anim_paths = kaggle_animate_scenes_batch(items, tmp)
             if anim_paths and any(anim_paths):
+                anim_paths = _upscale_anim(anim_paths)
                 elapsed = time.time() - t_k
                 t_pipeline += elapsed
                 print(
