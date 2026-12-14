@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     # v8: worst case = 2 попытки Kaggle (preflight 5 + ядро 50) + пауза 5
     # + прочие этапы ~25 мин = ~146 мин. 150 с запасом.
+    # HF-EDIT: timeout-minutes оставлен 150 — запас нужен, если HF упадёт
+    # и включится Kaggle-fallback.
     timeout-minutes: 150
 
     steps:
@@ -56,7 +58,10 @@ jobs:
           import importlib.util
           # "nacl" — import-имя пакета pynacl. Нужен шагу "Rotate VK refresh token".
           # Если pynacl не поставился — падаем ЗДЕСЬ, а не после 90 минут генерации.
-          missing = [m for m in ("kaggle", "moviepy", "still_motion", "nacl")
+          # HF-EDIT: добавлен gradio_client (нужен gs_hf_animate.py).
+          # kaggle оставлен — fallback-ветка.
+          missing = [m for m in ("kaggle", "gradio_client", "moviepy",
+                                 "still_motion", "nacl")
                      if not importlib.util.find_spec(m)]
           if missing:
               print("НЕ УСТАНОВЛЕНО:", ", ".join(missing))
@@ -125,8 +130,10 @@ jobs:
           DIALOGUE_PAUSE: ${{ vars.DIALOGUE_PAUSE || '0.35' }}
           LINK_DONATE: ${{ vars.LINK_DONATE }}
           PARTNER_LINKS: ${{ vars.PARTNER_LINKS }}
+          # HF-EDIT: HF_TOKEN_2 удалён (у аккаунта один токен).
+          # HF-EDIT: USE_HF_ANIM добавлен — главный переключатель HF-оживления.
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_TOKEN_2: ${{ secrets.HF_TOKEN_2 }}
+          USE_HF_ANIM: ${{ vars.USE_HF_ANIM || 'on' }}
           HF_I2V_SPACE: ${{ vars.HF_I2V_SPACE || 'zerogpu-aoti/wan2-2-fp8da-aoti-faster' }}
           HF_ANIM_DEADLINE_SEC: ${{ vars.HF_ANIM_DEADLINE_SEC || '180' }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
@@ -157,7 +164,9 @@ jobs:
           # KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}
           # KAGGLE_MODEL_DATASET: ${{ vars.KAGGLE_MODEL_DATASET }}
           # KAGGLE_MODEL_DIR: ${{ vars.KAGGLE_MODEL_DIR }}
-          USE_KAGGLE: ${{ vars.USE_KAGGLE || 'on' }}
+          # HF-EDIT: USE_KAGGLE дефолт теперь 'off' — Kaggle только как
+          # fallback, включается в Settings → Variables когда нужен.
+          USE_KAGGLE: ${{ vars.USE_KAGGLE || 'off' }}
           TTS_CACHE: ${{ vars.TTS_CACHE || '1' }}
           TTS_CACHE_DIR: ${{ vars.TTS_CACHE_DIR || 'cache/tts' }}
           # KENBURNS_FADE — не читается в gs_clips.py v4 (константа KENBURNS_FADE=0.0
