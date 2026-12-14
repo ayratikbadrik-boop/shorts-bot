@@ -151,7 +151,10 @@ jobs:
           USE_KAGGLE: ${{ vars.USE_KAGGLE || 'on' }}
           TTS_CACHE: ${{ vars.TTS_CACHE || '1' }}
           TTS_CACHE_DIR: ${{ vars.TTS_CACHE_DIR || 'cache/tts' }}
-          KENBURNS_FADE: ${{ vars.KENBURNS_FADE || '0.15' }}
+          # KENBURNS_FADE — не читается в gs_clips.py v4 (константа KENBURNS_FADE=0.0
+          # и она нигде не используется). Убрано, чтобы не создавать иллюзию
+          # управления. Вернуть только вместе с реализацией fade в _zoompan_base_*.
+          # KENBURNS_FADE: ${{ vars.KENBURNS_FADE || '0.15' }}
           VK_MODE: ${{ vars.VK_MODE || 'wall' }}
           VK_DEBUG_NO_ATTACH: ${{ vars.VK_DEBUG_NO_ATTACH || '0' }}
           YT_UPLOAD: ${{ vars.YT_UPLOAD || 'on' }}
