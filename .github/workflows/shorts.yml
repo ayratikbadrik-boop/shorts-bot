@@ -131,22 +131,24 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
           KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '50' }}
-          KAGGLE_I2V_STEPS: '24'
-          KAGGLE_RIFE: ${{ vars.KAGGLE_RIFE || '1' }}
-          KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}
-          # OPT: если залить веса LTX как Kaggle Dataset (один раз),
-          # ядро будет грузить их из /kaggle/input — минус 5–10 мин на запуск.
-          # Оставьте пустым, чтобы не активировать.
-          KAGGLE_MODEL_DATASET: ${{ vars.KAGGLE_MODEL_DATASET }}
-          KAGGLE_MODEL_DIR: ${{ vars.KAGGLE_MODEL_DIR }}
-          # USE_KAGGLE: главный выключатель Kaggle-оживления.
-          # В Settings → Variables поставь USE_KAGGLE=off — и Kaggle
-          # не будет вызываться вообще (этап 5 за 0 сек, сцены статичные).
-          # Секреты KAGGLE_USERNAME/KAGGLE_KEY остаются на месте.
-          # Вернуть: удалить переменную или поставить USE_KAGGLE=on.
+          # steps: 8 для ltx2_22B_distilled — оптимум по времени/качеству.
+          # 24 = ~3x времени → не влезает в KAGGLE_MAX_WAIT_MIN=50
+          # и в timeout-minutes:95. Не поднимать без пересчёта бюджета
+          # (нужно KAGGLE_MAX_WAIT_MIN>=120 и timeout-minutes>=150).
+          KAGGLE_I2V_STEPS: ${{ vars.KAGGLE_I2V_STEPS || '8' }}
+          # KAGGLE_RIFE / KAGGLE_GUIDANCE / KAGGLE_MODEL_DATASET /
+          # KAGGLE_MODEL_DIR — в gs_kaggle.py v6 НЕ читаются.
+          # Вернуть из комментария только вместе с реализацией в коде:
+          #   * KAGGLE_RIFE — RIFE-интерполятор (сейчас нет)
+          #   * KAGGLE_GUIDANCE — guidance_scale (нужна проверка, что
+          #     run_manifest WanGP v21.21 принимает ключ в settings_list)
+          #   * KAGGLE_MODEL_DATASET / KAGGLE_MODEL_DIR — веса из
+          #     /kaggle/input (нужна реализация в _KERNEL_TEMPLATE)
+          # KAGGLE_RIFE: ${{ vars.KAGGLE_RIFE || '1' }}
+          # KAGGLE_GUIDANCE: ${{ vars.KAGGLE_GUIDANCE || '3.0' }}
+          # KAGGLE_MODEL_DATASET: ${{ vars.KAGGLE_MODEL_DATASET }}
+          # KAGGLE_MODEL_DIR: ${{ vars.KAGGLE_MODEL_DIR }}
           USE_KAGGLE: ${{ vars.USE_KAGGLE || 'on' }}
-          # OPT: кэш TTS-синтеза между прогонами (переживает перезапуск CI).
-          # Отключается TTS_CACHE=0.
           TTS_CACHE: ${{ vars.TTS_CACHE || '1' }}
           TTS_CACHE_DIR: ${{ vars.TTS_CACHE_DIR || 'cache/tts' }}
           KENBURNS_FADE: ${{ vars.KENBURNS_FADE || '0.15' }}
@@ -171,7 +173,6 @@ jobs:
       - name: Rotate VK refresh token
         # always() — потому что новый токен валиден, даже если генератор
         # упал уже ПОСЛЕ того, как получил и сохранил его в vk_new_refresh.txt.
-        # pynacl гарантированно установлен (см. "Check critical deps").
         if: always()
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -222,8 +223,6 @@ jobs:
 
       - name: Save used topics
         if: always()
-        # Страховка: даже если git-операции неожиданно упадут, job не станет
-        # красным после успешной генерации — просто потеряем один апдейт журнала.
         continue-on-error: true
         run: |
           set -e
@@ -243,8 +242,6 @@ jobs:
           git pull --rebase --autostash origin main || true
           git push origin HEAD:main || echo "push не удался — не блокируем job"
 
-      # Включается vars.SAVE_ARTIFACTS=on — на случай разбора качества
-      # «зелёного» прогона. По умолчанию только failure/manual.
       - name: Save videos for review
         if: failure() || github.event_name == 'workflow_dispatch' || vars.SAVE_ARTIFACTS == 'on'
         uses: actions/upload-artifact@v4
