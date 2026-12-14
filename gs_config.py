@@ -101,11 +101,19 @@ YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "on")
 
 # Раньше был голый .strip() — HF_I2V_SPACE="off" в кавычках уходил в
 # animate_first_scene как URL "'off'", три фейла по 0.5 с и статика.
+#
+# Сейчас gs_hf_animate.hf_animate_scenes_batch читает HF_I2V_SPACE
+# напрямую из env и трактует off/no/0/false/"" как штатное отключение HF
+# (HFAnimSkipped → _animate_batch переключится на Kaggle или соберёт
+# статику). Пустое значение = дефолтный Space _DEFAULT_SPACE в
+# gs_hf_animate.py.
 HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 
-# USE_KAGGLE: включает основной путь оживления через Kaggle GPU.
+# USE_KAGGLE: включает fallback-ветку оживления через Kaggle GPU.
 # Читается в gs_clips.animate_first_scene и в generate_short._animate_batch.
-# Дефолт "on" — Kaggle основной, Space (HF) — фолбэк.
+# Дефолт "on" для совместимости со старым поведением; workflow передаёт
+# 'off' по умолчанию — HF Space основной, Kaggle включается только
+# когда нужен fallback (USE_KAGGLE=on в Settings → Variables).
 USE_KAGGLE = _flag("USE_KAGGLE", "on")
 
 KEEP_TMP = _flag("KEEP_TMP", "off")
