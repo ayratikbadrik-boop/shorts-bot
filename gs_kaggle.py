@@ -7,6 +7,30 @@
 # Через headless Python API (init + run_manifest) — ОДНА загрузка модели
 # на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 30 мин + загрузка.
 #
+# FIX (2026-12-14, v6):
+#   * steps читаются из KAGGLE_I2V_STEPS (имя, которое реально задаёт
+#     workflow), затем из WAN2GP_STEPS (legacy/override), иначе дефолт 8
+#     для distilled. Если steps > 2×дефолта — warning в лог: для
+#     ltx2_22B_distilled длинный трек обычно не нужен и стоит ~пропорцио-
+#     нально больше времени на инференс.
+#   * Сообщения об ошибке push больше не хардкодят «1 МБ» — печатают
+#     реальный лимит из CODE_HARD_LIMIT.
+#
+# FIX (2026-12-14, v5):
+#   * Кернел: маппинг клипов по seed из имени файла, а не по позиции в
+#     generated_files. Раньше при упавшей сцене все следующие клипы
+#     сдвигались (сцена N+1 попадала в clipN.mp4). Позиционный fallback
+#     остаётся, но только если ни одно имя не содержит seed — с явным
+#     warning в лог кернела.
+#   * Родитель: fallback-поиск по seed берёт seed из payload, а не 42.
+#   * Кернел: init() и run_manifest() в общем try, batch_result.json
+#     пишется в finally — при падении init причина видна родителю.
+#   * _dump_kernel_log: рекурсивный поиск *.log (**/*.log).
+#   * Slug санитизируется (иначе kernels_push падает с 400).
+#   * _force_payload использует уже переведённые промты (без повторного
+#     вызова Yandex API).
+#   * Пустой prompt явно → _DEFAULT_ANIM_PROMPT до проверки кэша.
+#
 # FIX (2026-12-13, v4): свежие сборки WanGP вызывают sys.stdout.reconfigure(),
 # а в скриптовых ядрах Kaggle stdout — OutStream из jupyter_client, у которого
 # такого метода нет. В runner добавлен no-op-патч стримов ДО импорта WanGP.
@@ -52,6 +76,8 @@ _DEFAULT_ANIM_PROMPT = ("gentle cartoon animation, subtle character movement, "
 
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 
+_SLUG_OK_RE = re.compile(r"[^a-z0-9-]+")
+
 
 class KaggleSkipped(Exception):
     """Kaggle-секреты не заданы или пакет не установлен — оживление пропускается."""
@@ -66,6 +92,11 @@ def _env_int(name, default):
     except ValueError:
         print(f"{name}={raw!r} не число — использую {default}")
         return default
+
+
+def _sanitize_slug(raw):
+    s = _SLUG_OK_RE.sub("-", (raw or "").lower()).strip("-")
+    return s or "shorts-i2v-runner"
 
 
 # ---------- Перевод промта RU→EN ----------
@@ -123,10 +154,23 @@ def _frame_b64(path, target_w, target_h, quality):
 
 
 def _payload_base():
+    # steps: приоритет у KAGGLE_I2V_STEPS (его задаёт workflow), затем
+    # WAN2GP_STEPS (legacy/override из окружения), иначе дефолт 8 для
+    # distilled. Если KAGGLE_I2V_STEPS задан и заметно больше дефолта —
+    # шумим в лог: для ltx2_22B_distilled длинный трек обычно не нужен
+    # и стоит ~пропорционально больше времени на инференс.
+    _DISTILLED_STEPS_DEFAULT = WAN_STEPS  # 8
+    steps = _env_int("KAGGLE_I2V_STEPS",
+                     _env_int("WAN2GP_STEPS", _DISTILLED_STEPS_DEFAULT))
+    if steps > _DISTILLED_STEPS_DEFAULT * 2:
+        print(f"Kaggle: steps={steps} для distilled-модели — это "
+              f"~{steps / _DISTILLED_STEPS_DEFAULT:.1f}x времени на инференс; "
+              f"если это не осознанный эксперимент, верните 8 "
+              f"(WAN_STEPS) или снимите KAGGLE_I2V_STEPS из workflow")
     return {
         "model_type": WAN_MODEL_TYPE,
         "num_frames": _env_int("WAN2GP_NUM_FRAMES", WAN_NUM_FRAMES),
-        "steps": _env_int("WAN2GP_STEPS", WAN_STEPS),
+        "steps": steps,
         "resolution": WAN_RESOLUTION,
         "fps_out": WAN_FPS,
         "seed": _env_int("WAN2GP_SEED", WAN_SEED),
@@ -137,7 +181,7 @@ def _translate_all(items):
     cache = {}
     translated = []
     for _, prompt in items:
-        p = (prompt or "").strip()[:500]
+        p = (prompt or "").strip()[:500] or _DEFAULT_ANIM_PROMPT
         if p not in cache:
             cache[p] = _translate_en(p)[:460] + _MOTION_SUFFIX
         translated.append(cache[p])
@@ -145,7 +189,11 @@ def _translate_all(items):
 
 
 def _build_payload(items):
-    """Каскад: кодируем code целиком на каждом tier, сравниваем с лимитом."""
+    """Каскад: кодируем code целиком на каждом tier, сравниваем с лимитом.
+
+    Возвращает (payload, code, translated) — переведённые промты нужны
+    вызывающему, чтобы _force_payload не гонял их через API ещё раз.
+    """
     translated = _translate_all(items)
     base = _payload_base()
     payload = None
@@ -159,14 +207,13 @@ def _build_payload(items):
         size = len(code)
         if size <= CODE_HARD_LIMIT:
             print(f"Kaggle: код ядра {size // 1024} КБ (JPEG q{q}, {w}x{h})")
-            return payload, code
+            return payload, code, translated
         print(f"Kaggle: код ядра {size // 1024} КБ > {CODE_HARD_LIMIT // 1024} КБ — жму сильнее")
     print("Kaggle: минимальный tier не влез — беру последний как есть")
-    return payload, code
+    return payload, code, translated
 
 
-def _force_payload(items):
-    translated = _translate_all(items)
+def _force_payload(items, translated):
     images = [_frame_b64(p, _FORCE_W, _FORCE_H, _FORCE_QUALITY)
               for (p, _) in items]
     return dict(_payload_base(), images=images, prompts=translated)
@@ -176,7 +223,7 @@ def _force_payload(items):
 
 _KERNEL_TEMPLATE = """# -*- coding: utf-8 -*-
 # Автогенерируемый runner: батч-оживление через Wan2GP Python API.
-import base64, glob, io, json, os, shutil, subprocess, sys, time
+import base64, glob, io, json, os, re, shutil, subprocess, sys, time
 
 PAYLOAD = json.loads(base64.b64decode(r'''__PAYLOAD__''').decode("utf-8"))
 
@@ -249,6 +296,7 @@ model_type = PAYLOAD.get("model_type", "ltx2_22B_distilled")
 steps = PAYLOAD.get("steps", 8)
 resolution = PAYLOAD.get("resolution", "480x832")
 seed_base = PAYLOAD.get("seed", 42)
+fps_out = PAYLOAD.get("fps_out", 24)
 
 settings_list = []
 for i, prompt in enumerate(PAYLOAD["prompts"]):
@@ -263,7 +311,8 @@ for i, prompt in enumerate(PAYLOAD["prompts"]):
         "video_prompt_type": "S",
         "seed": seed_base + i,
     })
-log(f"Задач: {len(settings_list)}")
+n_tasks = len(settings_list)
+log(f"Задач: {n_tasks}, steps={steps}")
 
 os.chdir(WAN_DIR)
 sys.path.insert(0, WAN_DIR)
@@ -271,53 +320,85 @@ os.makedirs(OUT_DIR, exist_ok=True)
 
 from shared.api import init
 
-t0 = time.time()
-session = init(
-    root=WAN_DIR,
-    output_dir=OUT_DIR,
-    cli_args=["--attention", "sdpa", "--profile", "4"],
-    console_output=True,
-)
-log(f"Сессия инициализирована за {time.time()-t0:.0f} c")
-
 results_arr = []
 try:
+    t0 = time.time()
+    session = init(
+        root=WAN_DIR,
+        output_dir=OUT_DIR,
+        cli_args=["--attention", "sdpa", "--profile", "4"],
+        console_output=True,
+    )
+    log(f"Сессия инициализирована за {time.time()-t0:.0f} c")
+
     t1 = time.time()
     result = session.run_manifest(settings_list)
     log(f"Батч завершён за {time.time()-t1:.0f} c")
-    log(f"success={result.success} files={len(result.generated_files)} "
-        f"errors={len(result.errors)}")
+    gen_files = list(result.generated_files or [])
+    errs = list(result.errors or [])
+    log(f"success={result.success} files={len(gen_files)} errors={len(errs)}")
 
-    for i, src in enumerate(result.generated_files):
+    # FIX (v5): маппинг клипов по seed из имени файла, а не по позиции.
+    # Если WanGP положил файлы без seed в имени — падаем на позиционный
+    # маппинг и шумим в лог.
+    seed_map = {}
+    for src in gen_files:
+        if not src:
+            continue
+        m = re.search(r"seed(\\d+)", os.path.basename(src))
+        if m:
+            seed_map[int(m.group(1))] = src
+    n_nonempty = sum(1 for s in gen_files if s)
+    expected_seeds = set(range(seed_base, seed_base + n_tasks))
+    seed_ok = (
+        n_nonempty > 0
+        and len(seed_map) == n_nonempty
+        and all(s in expected_seeds for s in seed_map)
+    )
+    if not seed_ok:
+        log(f"[warn] seed-mapping недоступен (files={n_nonempty}, "
+            f"seeds={len(seed_map)}, tasks={n_tasks}) — беру позиционный "
+            f"маппинг; при частичных ошибках возможен сдвиг клипов")
+
+    for i in range(n_tasks):
+        if seed_ok:
+            src = seed_map.get(seed_base + i)
+        else:
+            src = gen_files[i] if i < len(gen_files) else None
         if not src or not os.path.exists(src):
-            results_arr.append({"i": i, "ok": False, "err": f"file missing: {src}"})
+            results_arr.append({"i": i, "ok": False,
+                                "err": f"file missing: {src}"})
             continue
         dst = f"/kaggle/working/clip{i}.mp4"
         shutil.copy(src, dst)
         results_arr.append({
             "i": i, "ok": True,
-            "fps": 24, "size": os.path.getsize(dst),
+            "fps": fps_out, "size": os.path.getsize(dst),
             "src": os.path.basename(src),
         })
-        log(f"clip{i}.mp4: {os.path.getsize(dst)//1024} КБ")
+        log(f"clip{i}.mp4: {os.path.getsize(dst)//1024} КБ "
+            f"(src={os.path.basename(src)})")
 
-    for j, err in enumerate(result.errors or []):
-        results_arr.append({"i": j + len(result.generated_files),
-                            "ok": False, "err": str(err)[:300]})
+    for j, err in enumerate(errs):
+        results_arr.append({"i": -1, "ok": False,
+                            "err": f"error[{j}]: {str(err)[:300]}"})
 except Exception as e:
     log(f"Ошибка batch: {type(e).__name__}: {e}")
     results_arr.append({"i": -1, "ok": False,
                         "err": f"{type(e).__name__}: {str(e)[:300]}"})
-
-with open("/kaggle/working/batch_result.json", "w") as f:
-    json.dump({
-        "results": results_arr,
-        "fps_out": PAYLOAD.get("fps_out", 24),
-        "num_frames": num_frames,
-        "model_type": model_type,
-    }, f, ensure_ascii=False, indent=1)
-
-log(f"Готово: {sum(1 for r in results_arr if r.get('ok'))} из {len(settings_list)}")
+finally:
+    try:
+        with open("/kaggle/working/batch_result.json", "w") as f:
+            json.dump({
+                "results": results_arr,
+                "fps_out": fps_out,
+                "num_frames": num_frames,
+                "model_type": model_type,
+            }, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        log(f"batch_result.json не записался: {type(e).__name__}: {e}")
+    ok_n = sum(1 for r in results_arr if r.get("ok"))
+    log(f"Готово: {ok_n} из {n_tasks}")
 """
 
 
@@ -384,7 +465,8 @@ def _push_kernel(api, user, slug, code):
                                      or "too large" in low or "payload" in low):
                     raise RuntimeError(
                         f"Kaggle отклонил ядро по размеру кода "
-                        f"({len(code) // 1024} КБ > лимита 1 МБ). "
+                        f"({len(code) // 1024} КБ > лимита "
+                        f"{CODE_HARD_LIMIT // 1024} КБ). "
                         f"Уменьшите батч кадров или агрессивнее сжимайте их."
                     ) from e
                 if "401" in msg or "403" in msg or "unauthor" in low or "forbidden" in low:
@@ -421,10 +503,14 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
     try:
         with tempfile.TemporaryDirectory() as td:
             api.kernels_output(f"{user}/{slug}", path=td)
-            files = os.listdir(td) if os.path.isdir(td) else []
-            print(f"Kaggle: файлы в output ядра: {files[:20]}")
+            all_files = glob.glob(os.path.join(td, "**", "*"), recursive=True)
+            all_files = [p for p in all_files if os.path.isfile(p)]
+            rel_files = [os.path.relpath(p, td) for p in all_files]
+            print(f"Kaggle: файлы в output ядра ({len(all_files)}): {rel_files[:30]}")
 
-            log_candidates = [os.path.join(td, f) for f in files if f.endswith(".log")]
+            # FIX (v5): ищем лог рекурсивно — kernels_output может положить
+            # его в подпапку (output/ или <slug>/).
+            log_candidates = [p for p in all_files if p.endswith(".log")]
             if log_candidates:
                 log_path = max(log_candidates, key=lambda p: os.path.getsize(p))
                 with open(log_path, encoding="utf-8", errors="ignore") as f:
@@ -433,9 +519,11 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
                 print(f"Kaggle: хвост лога ядра ({os.path.basename(log_path)}, "
                       f"последние {tail_chars} симв.):\n{tail}")
             else:
-                print(f"Kaggle: лог ядра не найден среди output (файлы: {files[:20]})")
+                print(f"Kaggle: лог ядра не найден среди output "
+                      f"(файлы: {rel_files[:20]})")
 
-            br_candidates = glob.glob(os.path.join(td, "**", "batch_result.json"), recursive=True)
+            br_candidates = [p for p in all_files
+                             if os.path.basename(p) == "batch_result.json"]
             if br_candidates:
                 try:
                     with open(br_candidates[0], encoding="utf-8") as f:
@@ -444,7 +532,7 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
                     if fails:
                         print("Kaggle: ошибки клипов из batch_result.json:")
                         for r in fails:
-                            print(f"  clip{r.get('i')}: {r.get('err')}")
+                            print(f"  i={r.get('i')}: {r.get('err')}")
                 except Exception as e:
                     print(f"Kaggle: batch_result.json не прочитался ({e})")
     except Exception as e:
@@ -504,7 +592,6 @@ def _pull_output(api, user, slug, dst):
             api.kernels_output(f"{user}/{slug}", path=dst, force=True)
             return True
         except TypeError:
-            # совсем старый kaggle без force — качаем как есть
             try:
                 api.kernels_output(f"{user}/{slug}", path=dst)
                 return True
@@ -522,7 +609,6 @@ def _pull_output(api, user, slug, dst):
             api.kernels_output(f"{user}/{slug}", path=dst,
                                file_pattern=pattern, force=True)
         except TypeError:
-            # старый kaggle без file_pattern — сразу полный pull
             _full_pull()
             return
         except Exception as e:
@@ -539,14 +625,16 @@ def animate_scenes_batch(items, out_dir):
     if not items:
         return []
     api, user = _api()
-    slug = (os.getenv("KAGGLE_KERNEL_SLUG") or "shorts-i2v-runner").strip()
+    # FIX (v5): санитизируем slug — kernels_push падает с 400 на невалидных
+    # символах в id ядра.
+    slug = _sanitize_slug(os.getenv("KAGGLE_KERNEL_SLUG") or "shorts-i2v-runner")
 
-    payload, code = _build_payload(items)
+    payload, code, translated = _build_payload(items)
     if len(code) > CODE_HARD_LIMIT:
         print(f"Kaggle: исходник ядра {len(code) // 1024} КБ > "
               f"{CODE_HARD_LIMIT // 1024} КБ — сжимаю картинки до минимума "
               f"(q{_FORCE_QUALITY}/{_FORCE_W}x{_FORCE_H})")
-        payload = _force_payload(items)
+        payload = _force_payload(items, translated)
         code = _kernel_code(payload)
         if len(code) > CODE_HARD_LIMIT:
             raise RuntimeError(
@@ -563,7 +651,6 @@ def animate_scenes_batch(items, out_dir):
     with tempfile.TemporaryDirectory() as od:
         _pull_output(api, user, slug, od)
 
-        # DEBUG: что реально скачалось
         contents = os.listdir(od) if os.path.isdir(od) else []
         print(f"Kaggle: содержимое output (корень): {contents[:20]}")
         for sub in contents:
@@ -578,13 +665,16 @@ def animate_scenes_batch(items, out_dir):
 
         by_name = {os.path.basename(p): p for p in all_mp4}
 
+        # FIX (v5): fallback по seed берёт seed из payload, а не хардкод 42.
+        seed_base = payload.get("seed", 42)
+
         os.makedirs(out_dir, exist_ok=True)
         out_paths = []
         for i in range(len(items)):
             src = by_name.get(f"clip{i}.mp4")
             if src is None:
                 candidates = [p for p in all_mp4
-                              if f"seed{42 + i}" in os.path.basename(p)]
+                              if f"seed{seed_base + i}" in os.path.basename(p)]
                 if candidates:
                     src = candidates[0]
             if src:
@@ -597,7 +687,8 @@ def animate_scenes_batch(items, out_dir):
                 print(f"Kaggle: clip{i} НЕ найден в output")
 
         res = {}
-        br_candidates = glob.glob(os.path.join(od, "**", "batch_result.json"), recursive=True)
+        br_candidates = glob.glob(os.path.join(od, "**", "batch_result.json"),
+                                  recursive=True)
         if br_candidates:
             try:
                 with open(br_candidates[0], encoding="utf-8") as f:
