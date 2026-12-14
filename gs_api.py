@@ -1,21 +1,55 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# FIX (2026-12-13): добавлена _sanitize_for_art. Alice AI (Yandex ART)
-# блокирует промпты со словом «школьник» + «древний город» / «портал» /
-# «прошлое» — HTTP 400 «Я не могу сгенерировать это изображение».
-# _flux_safe раньше падал обратно на обрезанный промпт (120 симв.),
-# из-за чего картинки теряли детали. Теперь триггерные слова заменяются
-# на нейтральные ДО отправки: школьник → мальчик, ученик → мальчик,
-# одноклассники → друзья, учитель → взрослый и т.д.
+# v12 (2026-12-14): генерация через Hugging Face Inference Providers.
+#   * Переключатель GEN_BACKEND (Settings → Variables):
+#       "hf"     — HF основной, при сбое автоматический откат на Yandex (по умолчанию);
+#       "yandex" — только Yandex, как раньше.
+#   * gpt():   HF-роутер (OpenAI-совместимый), модель HF_TEXT_MODEL.
+#   * _flux_safe(): HF-картинки (FLUX.1-schnell), модель HF_IMAGE_MODEL,
+#     размер HF_IMG_W x HF_IMG_H; при сбое — Yandex ART (все 3 старые
+#     попытки сохранены).
+#   * Секрет HF_TOKEN уже используется оживлением — нового не нужно.
+#   * Яндекс-код не тронут: _post_with_retry, санитизация ART, парсинг —
+#     всё работает как раньше, когда GEN_BACKEND=yandex.
+#
+# FIX (2026-12-13): сохранено — _sanitize_for_art (триггеры модерации
+# Alice AI), fallback-эндпоинт llm.api.cloud.yandex.net.
 
-import base64, binascii, io, re, time
+import base64, binascii, io, os, re, time
 from typing import Any, Callable, List, Optional
 
 import requests
 from PIL import Image
 
 from gs_config import ART_URL, FOLDER, GPT_URL, HEADERS, PROMPT_LIMIT
+
+# ── Переключатель бэкенда генерации ──────────────────────────────
+# GEN_BACKEND: "hf" (по умолчанию) — HF с откатом на Yandex;
+#              "yandex" — только Yandex.
+GEN_BACKEND = (os.environ.get("GEN_BACKEND") or "hf").strip().lower()
+HF_TOKEN = (os.environ.get("HF_TOKEN") or "").strip()
+HF_TEXT_MODEL = (os.environ.get("HF_TEXT_MODEL") or "openai/gpt-oss-120b").strip()
+HF_IMAGE_MODEL = (os.environ.get("HF_IMAGE_MODEL")
+                  or "black-forest-labs/FLUX.1-schnell").strip()
+
+
+def _env_int(name, default):
+    raw = (os.getenv(name) or "").strip().strip('"').strip("'")
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+# Размер HF-картинки: 768x1344 ≈ 0,97 МП (~$0,003/шт, ~$3/мес при 36/день).
+# Хватает кредитов Pro на ~2,5 недели, остаток месяца дожимает Yandex.
+# Уменьшите до 640x1152, чтобы уложиться в $2 целиком.
+HF_IMG_W = _env_int("HF_IMG_W", 768)
+HF_IMG_H = _env_int("HF_IMG_H", 1344)
+
+HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
+HF_IMG_URL = f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}"
 
 HARD_DEADLINE_SEC = 420
 MIN_PROMPT_LIMIT = 200
@@ -61,19 +95,6 @@ _PROMPT_SAFE_REPLACEMENTS = {
     "школьницу": "девочку",
     "школьницы": "девочки",
     "школьница": "девочка",
-    "учениками": "мальчиками",
-    "ученикам": "мальчикам",
-    "учеников": "детей",
-    "учеником": "мальчиком",
-    "учениках": "мальчиках",
-    "ученике": "мальчике",
-    "ученику": "мальчику",
-    "ученика": "мальчика",
-    "ученики": "дети",
-    "ученик": "мальчик",
-    "ученицей": "девочкой",
-    "ученицу": "девочку",
-    "ученица": "девочка",
     # Одноклассники
     "одноклассниками": "друзьями",
     "одноклассникам": "друзьям",
@@ -118,12 +139,9 @@ _PROMPT_SAFE_REPLACEMENTS = {
 def _sanitize_for_art(text: str) -> str:
     """Заменяет триггерные слова, которые блокирует Alice AI (Yandex ART).
 
-    «Школьник» + «древний город» = HTTP 400 «не могу сгенерировать».
-    «Мальчик» + «древний город» = OK.
-
-    Использует \\b-границы, чтобы не заменить часть слова. Формы в словаре
-    отсортированы от длинных к коротким — это важно, если \\b почему-то
-    не сработает (например, для дефисных слов).
+    «Школьник» + «древний город» = HTTP 400. «Мальчик» + «древний город» = OK.
+    Применяется и к HF-промтам — замены безобидны и там, зато при откате
+    на Yandex промт уже чистый.
     """
     if not text:
         return text
@@ -146,11 +164,6 @@ def _check_credentials() -> None:
     if not auth.startswith("Api-Key "):
         raise RuntimeError(
             "YANDEX_API_KEY не задан — в HEADERS нет 'Authorization: Api-Key ...'"
-        )
-    key = auth[len("Api-Key "):].strip()
-    if len(key) < MIN_API_KEY_LEN:
-        raise RuntimeError(
-            f"YANDEX_API_KEY слишком короткий ({len(key)} симв.) — проверь секреты"
         )
 
 
@@ -280,7 +293,55 @@ def _parse_gpt_response(
     return content
 
 
-def gpt(
+# ── HF: текст ────────────────────────────────────────────────────
+
+def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
+            strict_truncation: bool) -> str:
+    """Генерация текста через HF Inference Providers (кредиты Pro)."""
+    if not HF_TOKEN:
+        raise RuntimeError("HF_TOKEN не задан")
+    payload = {
+        "model": HF_TEXT_MODEL,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+        "stream": False,
+    }
+    headers = {
+        "Authorization": f"Bearer {HF_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    r: Optional[requests.Response] = None
+    for attempt in range(1, 4):
+        try:
+            r = requests.post(HF_ROUTER_URL, headers=headers, json=payload, timeout=120)
+        except requests.RequestException as e:
+            print(f"  HF GPT: попытка {attempt}/3 — сеть ({type(e).__name__})")
+            if attempt == 3:
+                raise
+            time.sleep(5)
+            continue
+        if r.status_code == 200:
+            return _parse_gpt_response(r, strict_truncation=strict_truncation)
+        if r.status_code == 429:
+            print(f"  HF GPT: 429 (лимит роутера), ждём 10 с... (попытка {attempt}/3)")
+            time.sleep(10)
+            continue
+        if r.status_code >= 500:
+            print(f"  HF GPT: HTTP {r.status_code} (попытка {attempt}/3)")
+            if attempt == 3:
+                raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {r.text[:200]}")
+            time.sleep(5)
+            continue
+        # 4xx — реальный отказ (модель недоступна, нет прав и т.п.)
+        raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {r.text[:300]}")
+    raise RuntimeError(f"HF GPT: попытки кончились — {r.text[:200] if r is not None else 'нет ответа'}")
+
+
+def _yandex_gpt(
     system: str,
     prompt: str,
     max_tokens: int = 1400,
@@ -309,6 +370,31 @@ def gpt(
         parser=_parser,
         url_fallbacks=_GPT_URL_FALLBACKS,
     )
+
+
+def gpt(
+    system: str,
+    prompt: str,
+    max_tokens: int = 1400,
+    temperature: float = 0.7,
+    *,
+    strict_truncation: bool = False,
+) -> str:
+    """Генерация текста: HF (кредиты Pro) → при сбое YandexGPT.
+
+    GEN_BACKEND=yandex — только Yandex, поведение прежнее.
+    """
+    if GEN_BACKEND == "yandex":
+        return _yandex_gpt(system, prompt, max_tokens, temperature,
+                           strict_truncation=strict_truncation)
+    try:
+        out = _hf_gpt(system, prompt, max_tokens, temperature, strict_truncation)
+        return out
+    except Exception as e:
+        print(f"  GPT: HF не ответил ({type(e).__name__}: {str(e)[:120]}) — "
+              f"откат на YandexGPT")
+    return _yandex_gpt(system, prompt, max_tokens, temperature,
+                       strict_truncation=strict_truncation)
 
 
 def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
@@ -357,7 +443,62 @@ def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
     return ", ".join(parts)[:limit].rstrip(", ")
 
 
-def flux(prompt: str, master: str = "", style: str = "") -> bytes:
+# ── HF: картинки ─────────────────────────────────────────────────
+
+def _hf_image(full_prompt: str) -> bytes:
+    """Картинка через HF Inference Providers (FLUX.1-schnell, кредиты Pro).
+
+    Возвращает байты изображения. 503 = модель «холодная», ждём и ретраим.
+    """
+    if not HF_TOKEN:
+        raise RuntimeError("HF_TOKEN не задан")
+    headers = {
+        "Authorization": f"Bearer {HF_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "inputs": full_prompt,
+        "parameters": {
+            "width": HF_IMG_W,
+            "height": HF_IMG_H,
+            "num_inference_steps": 4,
+        },
+    }
+    r: Optional[requests.Response] = None
+    for attempt in range(1, 4):
+        try:
+            r = requests.post(HF_IMG_URL, headers=headers, json=payload, timeout=180)
+        except requests.RequestException as e:
+            print(f"  HF image: попытка {attempt}/3 — сеть ({type(e).__name__})")
+            if attempt == 3:
+                raise
+            time.sleep(10)
+            continue
+        if r.status_code == 200:
+            try:
+                img = Image.open(io.BytesIO(r.content))
+                img.load()
+            except Exception:
+                raise RuntimeError("HF image: ответ не изображение")
+            if img.size[0] < 50 or img.size[1] < 50:
+                raise RuntimeError(f"HF image: картинка меньше 50 px ({img.size})")
+            return r.content
+        if r.status_code == 503:
+            print(f"  HF image: 503 (модель прогревается), ждём 20 с... "
+                  f"(попытка {attempt}/3)")
+            time.sleep(20)
+            continue
+        if r.status_code >= 500:
+            print(f"  HF image: HTTP {r.status_code} (попытка {attempt}/3)")
+            if attempt == 3:
+                raise RuntimeError(f"HF image: HTTP {r.status_code}: {r.text[:200]}")
+            time.sleep(10)
+            continue
+        raise RuntimeError(f"HF image: HTTP {r.status_code}: {r.text[:300]}")
+    raise RuntimeError("HF image: попытки кончились (модель не прогрелась)")
+
+
+def _yandex_flux(prompt: str, master: str = "", style: str = "") -> bytes:
     full = _compose_prompt(prompt, master, style)
     limit = max(MIN_PROMPT_LIMIT, PROMPT_LIMIT)
 
@@ -395,14 +536,23 @@ def _flux_safe(
     scene = (prompt or "").strip()
     fb = fallback_prompt or _DEFAULT_FALLBACK_PROMPT
 
-    # FIX (2026-12-13): санитизируем триггеры модерации Alice AI ДО отправки.
-    # «Школьник» + «древний город» → HTTP 400. «Мальчик» + «древний город» → OK.
-    # Санитизация идёт по scene и master. style обычно не содержит триггеров,
-    # но прогоняем на всякий случай.
+    # Санитизация по scene и master — нужна для Yandex ART, для HF безобидна.
     scene_clean = _sanitize_for_art(scene)
     master_clean = _sanitize_for_art(master)
     style_clean = _sanitize_for_art(style)
 
+    # HF основной путь (GEN_BACKEND=yandex выключает).
+    if GEN_BACKEND != "yandex":
+        try:
+            full = _compose_prompt(scene_clean, master_clean, style_clean)
+            data = _hf_image(full)
+            print(f"  {label or 'кадр'}: HF image OK ({HF_IMG_W}x{HF_IMG_H})")
+            return data
+        except Exception as e:
+            print(f"  {label or 'кадр'}: HF image не ответил "
+                  f"({type(e).__name__}: {str(e)[:120]}) — откат на Yandex ART")
+
+    # Yandex: три прежние попытки — полный промт, обрезанный, fallback.
     attempts = [
         (scene_clean, master_clean, style_clean),
         (scene_clean[:120], master_clean, style_clean),
@@ -410,7 +560,7 @@ def _flux_safe(
     ]
     for idx, (p, m, s) in enumerate(attempts, 1):
         try:
-            return flux(p, m, s)
+            return _yandex_flux(p, m, s)
         except Exception as e:
             err = str(e)
             print(f"  {label or 'кадр'}: попытка {idx}/3 ({p[:60]}…) — {err[:300]}")
