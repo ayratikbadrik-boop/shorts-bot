@@ -1,620 +1,270 @@
-# -*- coding: utf-8 -*-
-# gs_hf_animate.py — батч-оживление через Hugging Face ZeroGPU Space.
-#
-# Space: multimodalart/Hunyuan-Video-1-5 (HunyuanVideo 1.5 I2V).
-# Прямая работа с Gradio API через HTTP (httpx), БЕЗ gradio_client.
-#
-# Контракт совпадает с gs_kaggle.animate_scenes_batch:
-# hf_animate_scenes_batch(items, out_dir) -> list[str | None]
-#
-# HF_I2V_SPACE: owner/name Space'а (по умолчанию HunyuanVideo 1.5).
-# HF_TOKEN: токен PRO-аккаунта (квота считается по токену).
-#
-# Требуется в requirements.txt: httpx>=0.27,<1.0
-#
-# v11 (2026-12-14) — откат ошибочного guidance=6.0 из v10:
-# * guidance 6.0 → 1.0: Space гоняет STEP-DISTILLED HunyuanVideo 1.5
-# (8–12 шагов), официальная калибровка Tencent для distilled 480p I2V —
-# CFG scale = 1.0. При guidance=6.0 сэмплер уходит из калиброванного
-# режима: перенасыщение, «переваренные» цвета, дрожание вместо резкости.
-# Размытие в v9 было не от guidance=1.0, а от steps=6 и do_rewrite=False
-# на русских промптах.
-# * do_rewrite False → True: официальный пайплайн Tencent включает
-# переписывание промпта по умолчанию. Hunyuan обучена на английском
-# и китайском; промпты сцен у нас на русском («глобус светится,
-# на нём появляются контуры древних городов…»). Rewrite на Space
-# конвертирует сырой русский текст в понятный модели промпт. Без
-# него модель буквально не знает, что анимировать.
-# * steps=8 — оставлено (официальный диапазон «8 или 12 (рекомендовано)»).
-# * seed=42 — оставлено для воспроизводимости отладки. ВНИМАНИЕ:
-# при 36 сценах в день все получат одинаковый сид — движение в похожих
-# сценах будет дублироваться. Если заметите одинаковость — HF_SEED=-1.
-# * shift=5.0 — оставлено. В таблице Tencent для distilled 480p I2V
-# указан flow shift=7; гайды ComfyUI дают 5; Space использует 5.
-# Если движение покажется вялым/резким на границах — HF_SHIFT=7
-# первая вещь для теста.
-# * Логирование actual_prompt_used из v10 — сохранено и теперь особенно
-# полезно: с do_rewrite=True в логе видно, во что переписался русский
-# промпт. Если после этого качество всё ещё плохое — значит дело
-# не в промпте, а в параметрах или в самом Space.
-#
-# v10 (сохранено):
-# * логирование actual_prompt_used (второй элемент ответа Hunyuan);
-# * дефолты вынесены в env (HF_GUIDANCE, HF_STEPS, HF_DO_REWRITE, HF_SEED,
-# HF_LENGTH, HF_SHIFT) — переопределяемы без правок кода.
-#
-# v9 (сохранено):
-# * upload картинки через /gradio_api/upload → FileData;
-# * MIME-таблица без опечаток; _QUOTA_MARKERS сужены;
-# * SSE-поток с дедлайном и ловлей event: error;
-# * ретраи на цикл upload → call_generate;
-# * video_ref в логах обрезается до 120 символов.
-
-import base64
-import json
-import logging
-import os
-import shutil
-import time
-import urllib.request
-from typing import Optional
-
-import httpx
-
-log = logging.getLogger(__name__)
-
-_DEFAULT_SPACE = "multimodalart/Hunyuan-Video-1-5"
-_DEFAULT_DEADLINE = 300.0
-
-# Однозначные маркеры исчерпания квоты. Общее "exceeded" не берём —
-# оно ложно срабатывает на "rate limit exceeded", "timeout exceeded" и т.п.
-_QUOTA_MARKERS = (
-"exceeded your gpu quota",
-"gpu quota",
-"quota exceeded",
-"out of gpu",
-"out of gpu capacity",
-)
-
-_MP4_MAGIC = b"ftyp"
-
-_MIME_BY_EXT = {
-".png": "image/png",
-".jpg": "image/jpeg",
-".jpeg": "image/jpeg",
-".webp": "image/webp",
-".bmp": "image/bmp",
-}
-
-# Ретраи на сцену (upload + call_generate). Не на квоту.
-_SCENE_RETRIES = 2
-_SCENE_RETRY_DELAY = 5.0
-
-
-class HFAnimSkipped(Exception):
-"""Оживление пропускается (нет токена, Space выключен, ошибка формата)."""
-
-
-class HFQuotaExhausted(Exception):
-"""Дневная квота ZeroGPU исчерпана."""
-
-
-# ---------------------------------------------------------------- env
-
-def _env_float(name, default):
-raw = (os.getenv(name) or "").strip().strip('"').strip("'")
-if not raw:
-return default
-try:
-return float(raw)
-except ValueError:
-log.warning("%s=%r не число — использую %s", name, raw, default)
-return default
-
-
-def _env_int(name, default):
-raw = (os.getenv(name) or "").strip().strip('"').strip("'")
-if not raw:
-return default
-try:
-return int(raw)
-except ValueError:
-log.warning("%s=%r не число — использую %s", name, raw, default)
-return default
-
-
-def _env_bool(name, default=False):
-raw = (os.getenv(name) or "").strip().strip('"').strip("'").lower()
-if not raw:
-return default
-if raw in ("1", "on", "yes", "true"):
-return True
-if raw in ("0", "off", "no", "false"):
-return False
-log.warning("%s=%r не bool — использую %s", name, raw, default)
-return default
-
-
-def _mask(s: str, token: str) -> str:
-return s.replace(token, "***") if token and token in s else s
-
-
-def _is_quota_error(msg: str) -> bool:
-low = (msg or "").lower()
-return any(m in low for m in _QUOTA_MARKERS)
-
-
-def _is_valid_mp4(path: str) -> bool:
-try:
-if os.path.getsize(path) < 1024:
-return False
-with open(path, "rb") as f:
-head = f.read(64)
-except OSError:
-return False
-return _MP4_MAGIC in head
-
-
-def _resolve_space() -> str:
-raw = os.getenv("HF_I2V_SPACE")
-if raw is None:
-return _DEFAULT_SPACE
-space = raw.strip().strip('"').strip("'")
-if space.lower() in ("off", "no", "0", "false"):
-raise HFAnimSkipped(f"HF_I2V_SPACE={raw!r} — HF отключён")
-if not space:
-return _DEFAULT_SPACE
-parts = space.split("/")
-if len(parts) != 2 or not parts[0] or not parts[1]:
-raise HFAnimSkipped(
-f"HF_I2V_SPACE={raw!r} — не owner/name. "
-f"Пример: 'multimodalart/Hunyuan-Video-1-5'"
-)
-return space
-
-
-def _space_base_url(space: str) -> str:
-"""owner/name → https://owner-name.hf.space"""
-return f"https://{space.replace('/', '-')}.hf.space"
-
-
-def _mime_for(path: str) -> str:
-ext = os.path.splitext(path)[1].lower()
-return _MIME_BY_EXT.get(ext, "image/png")
-
-
-# ------------------------------------------------- HTTP-клиент Gradio API
-
-class GradioHttpClient:
-"""Минимальный клиент Gradio 5.x REST API.
-
-* upload_file(path) → FileData dict (для Image-компонента);
-* call_generate(deadline_ts, **params) → video_ref (URL/path/FileData);
-* SSE-поток с контролем дедлайна и ловлей event: error.
-"""
-
-def __init__(self, space: str, token: str, timeout: float = 120.0):
-self.base_url = _space_base_url(space).rstrip("/")
-self.token = token
-self.timeout = timeout
-self.headers = {"Authorization": f"Bearer {token}"} if token else {}
-self._client = httpx.Client(
-headers=self.headers,
-timeout=httpx.Timeout(
-connect=10.0, read=timeout, write=30.0, pool=10.0
-),
-follow_redirects=True,
-)
-
-def close(self):
-self._client.close()
-
-# ---------------------------------------------------------- upload
-
-def upload_file(self, img_path: str) -> dict:
-"""Загрузить файл в Space через /gradio_api/upload.
-
-Возвращает FileData-объект, который понимает Gradio API:
-{"path": "<server-side path>",
-"meta": {"_type": "gradio.FileData"}}
-"""
-url = f"{self.base_url}/gradio_api/upload"
-with open(img_path, "rb") as f:
-files = {
-"files": (os.path.basename(img_path), f, _mime_for(img_path)),
-}
-r = self._client.post(url, files=files)
-r.raise_for_status()
-try:
-payload = r.json()
-except json.JSONDecodeError as e:
-raise RuntimeError(
-f"upload: не JSON в ответе ({r.status_code}): "
-f"{r.text[:200]}"
-) from e
-if not isinstance(payload, list) or not payload:
-raise RuntimeError(f"upload: неожиданный ответ: {payload!r}")
-server_path = payload[0]
-return {
-"path": server_path,
-"meta": {"_type": "gradio.FileData"},
-}
-
-# ---------------------------------------------------------- call
-
-def call_generate(self, deadline_ts: float, **params):
-"""Запустить /generate и дождаться результата через SSE.
-
-Возвращает video_ref (str/FileData).
-HFQuotaExhausted при исчерпании квоты.
-RuntimeError при прочих ошибках / таймауте / error-событии.
-"""
-# Порядок и дефолты соответствуют view_api() Space'а.
-# guidance=1.0 — калибровка step-distilled HunyuanVideo 1.5:
-# официальная таблица Tencent для distilled 480p I2V — CFG=1.0.
-# Высокий guidance (6.0) даёт перенасыщение и дрожание, а не резкость.
-# do_rewrite=True — официальный пайплайн Tencent; Hunyuan обучена
-# на EN/ZH, промпты у нас на русском — rewrite конвертирует их.
-# steps=8 — официальный диапазон «8 или 12 (рекомендовано)».
-# shift=5.0 — Space'а дефолт (Tencent для distilled 480p даёт 7,
-# ComfyUI-гайды 5; 5 — стабильный выбор).
-# seed=42 — воспроизводимость отладки; для 36 сцен в день все
-# получат одинаковый сид — при заметной одинаковости HF_SEED=-1.
-data = [
-params["input_image"],
-params["prompt"],
-params.get("length", 61),
-params.get("steps", 8),
-params.get("shift", 5.0),
-params.get("seed", 42),
-params.get("guidance", 1.0),
-params.get("do_rewrite", True),
-]
-
-url = f"{self.base_url}/gradio_api/call/generate"
-try:
-r = self._client.post(url, json={"data": data})
-r.raise_for_status()
-except httpx.HTTPStatusError as e:
-body = e.response.text[:500]
-if _is_quota_error(body):
-raise HFQuotaExhausted(f"quota: {body}") from e
-raise RuntimeError(
-f"POST {url} → {e.response.status_code}: {body}"
-) from e
-except Exception as e:
-raise RuntimeError(f"POST {url} failed: {e}") from e
-
-try:
-resp_json = r.json()
-except json.JSONDecodeError as e:
-raise RuntimeError(
-f"POST {url}: не JSON в ответе: {r.text[:200]}"
-) from e
-
-event_id = resp_json.get("event_id")
-if not event_id:
-raise RuntimeError(f"Нет event_id в ответе: {resp_json}")
-
-result_url = f"{self.base_url}/gradio_api/call/generate/{event_id}"
-
-stream_timeout = httpx.Timeout(
-connect=10.0, read=30.0, write=10.0, pool=10.0
-)
-
-try:
-with self._client.stream(
-"GET", result_url, timeout=stream_timeout
-) as stream:
-stream.raise_for_status()
-
-current_event = None
-
-for line in stream.iter_lines():
-if time.time() > deadline_ts:
-raise RuntimeError(
-"SSE-поток превысил дедлайн сцены"
-)
-
-if not line:
-continue
-
-if line.startswith("event: "):
-current_event = line[7:].strip()
-if current_event == "error":
-log.warning(
-"HF: SSE event=error (поток %s)", event_id
-)
-continue
-
-if line.startswith("id: "):
-continue
-
-if not line.startswith("data: "):
-continue
-
-payload = line[6:].strip()
-
-if payload == "[DONE]":
-break
-
-if payload == "" or payload == "null":
-continue
-
-try:
-parsed = json.loads(payload)
-except json.JSONDecodeError:
-if current_event == "error":
-raise RuntimeError(
-f"SSE error: {payload[:300]}"
-)
-continue
-
-if current_event == "error":
-if isinstance(parsed, dict) and "error" in parsed:
-msg = str(parsed["error"])
-else:
-msg = str(parsed)
-if _is_quota_error(msg):
-raise HFQuotaExhausted(msg[:300])
-raise RuntimeError(f"SSE error: {msg[:300]}")
-
-# complete-событие Hunyuan: [video_ref, actual_prompt_used].
-if isinstance(parsed, list) and parsed:
-# v10: логируем, что Space реально отправил в модель.
-# С do_rewrite=True здесь видно, во что переписался
-# русский промпт. Если качество всё ещё плохое —
-# значит дело не в промпте, а в параметрах/Space.
-if len(parsed) > 1 and parsed[1]:
-log.info("HF: actual_prompt_used=%s",
-str(parsed[1])[:200])
-return parsed[0]
-if isinstance(parsed, dict):
-for key in ("video", "path", "url"):
-if key in parsed:
-return parsed[key]
-if "error" in parsed:
-msg = str(parsed["error"])
-if _is_quota_error(msg):
-raise HFQuotaExhausted(msg[:300])
-raise RuntimeError(f"SSE error: {msg[:300]}")
-
-except httpx.HTTPStatusError as e:
-body = e.response.text[:500]
-if _is_quota_error(body):
-raise HFQuotaExhausted(f"quota: {body}") from e
-raise RuntimeError(
-f"GET {result_url} → {e.response.status_code}: {body}"
-) from e
-except httpx.ReadTimeout as e:
-raise RuntimeError(
-f"SSE: таймаут чтения (поток {event_id})"
-) from e
-
-raise RuntimeError("SSE-поток завершился без результата")
-
-
-# ------------------------------------------------------------- download
-
-def _download_video(url: str, dst: str, token: str, retries: int = 2) -> Optional[str]:
-"""Скачать mp4 по HTTP URL."""
-tmp = dst + ".part"
-for attempt in range(retries + 1):
-try:
-req = urllib.request.Request(url)
-if token:
-req.add_header("Authorization", f"Bearer {token}")
-with urllib.request.urlopen(req, timeout=120) as r, \
-open(tmp, "wb") as f:
-shutil.copyfileobj(r, f, length=1 << 20)
-if not _is_valid_mp4(tmp):
-raise ValueError("не mp4")
-os.replace(tmp, dst)
-return dst
-except Exception as e:
-try:
-os.remove(tmp)
-except OSError:
-pass
-log.warning("HF: download попытка %d/%d не удалась (%s: %s)",
-attempt + 1, retries + 1,
-type(e).__name__, _mask(str(e)[:200], token))
-if attempt < retries:
-time.sleep(3)
-return None
-
-
-def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
-"""Сохранить видео из video_ref в final_dst.
-
-video_ref может быть:
-* HTTP URL — скачиваем;
-* FileData dict {"path": "..."} или {"url": "..."};
-* локальный путь (если Space расшарил файл);
-* data:video/mp4;base64,... — декодируем.
-"""
-if isinstance(video_ref, dict):
-url = video_ref.get("url")
-path = video_ref.get("path")
-if url:
-return _download_video(url, final_dst, token)
-if path:
-video_ref = path
-else:
-log.warning("HF: FileData без url/path: %s",
-str(video_ref)[:120])
-return None
-
-if not isinstance(video_ref, str):
-log.warning("HF: непонятный video_ref: %s",
-str(video_ref)[:120])
-return None
-
-if video_ref.startswith("http"):
-return _download_video(video_ref, final_dst, token)
-
-if video_ref.startswith("data:"):
-try:
-header, b64data = video_ref.split(",", 1)
-raw = base64.b64decode(b64data)
-with open(final_dst, "wb") as f:
-f.write(raw)
-if _is_valid_mp4(final_dst):
-return final_dst
-log.warning("HF: data:video не похож на mp4 — удаляю")
-try:
-os.remove(final_dst)
-except OSError:
-pass
-return None
-except Exception as e:
-log.warning("HF: data:-видео не декодировалось (%s: %s)",
-type(e).__name__, str(e)[:200])
-return None
-
-if os.path.exists(video_ref):
-shutil.copy(video_ref, final_dst)
-if _is_valid_mp4(final_dst):
-return final_dst
-log.warning("HF: скопированный файл не похож на mp4: %s", final_dst)
-try:
-os.remove(final_dst)
-except OSError:
-pass
-return None
-
-log.warning("HF: непонятный video_ref: %s", str(video_ref)[:120])
-return None
-
-
-# ---------------------------------------------------------------- batch
-
-def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
-"""Один цикл upload → call_generate с ретраями.
-
-HFQuotaExhausted не ретраится (квота — не transient).
-RuntimeError / сетевые сбои — до _SCENE_RETRIES попыток.
-Дедлайн проверяется между попытками.
-
-v11: дефолты Hunyuan-параметров — официальная калибровка step-distilled
-HunyuanVideo 1.5 (CFG=1.0, steps=8, do_rewrite=True, shift=5.0,
-seed=42 для отладки). Все переопределяемы через env.
-"""
-last_err = None
-for attempt in range(_SCENE_RETRIES + 1):
-if time.time() > deadline_ts:
-log.warning("HF: дедлайн истёк до попытки %d/%d",
-attempt + 1, _SCENE_RETRIES + 1)
-return None
-try:
-filedata = client.upload_file(img_path)
-video_ref = client.call_generate(
-deadline_ts=deadline_ts,
-input_image=filedata,
-prompt=prompt or "gentle cartoon animation, subtle movement",
-# v11: дефолты — официальная калибровка distilled-модели.
-length=_env_float("HF_LENGTH", 61), # кадры (≈3.8 с)
-steps=_env_int("HF_STEPS", 8), # 8 или 12
-shift=_env_float("HF_SHIFT", 5.0), # Space дефолт
-seed=_env_int("HF_SEED", 42), # отладка
-guidance=_env_float("HF_GUIDANCE", 1.0), # CFG=1 для distilled
-do_rewrite=_env_bool("HF_DO_REWRITE", True), # RU→EN конверсия
-)
-return video_ref
-except HFQuotaExhausted:
-raise
-except Exception as e:
-last_err = _mask(f"{type(e).__name__}: {str(e)[:200]}", token)
-log.warning("HF: попытка %d/%d не удалась (%s)",
-attempt + 1, _SCENE_RETRIES + 1, last_err)
-if attempt < _SCENE_RETRIES:
-time.sleep(_SCENE_RETRY_DELAY)
-log.warning("HF: сцена исчерпала ретраи (%s)", last_err)
-return None
-
-
-def hf_animate_scenes_batch(items, out_dir):
-"""Батч-оживление через HunyuanVideo 1.5 (прямой HTTP к Gradio API).
-
-items: list[(image_path, prompt)]
-out_dir: куда сохранять scene{i}_anim.mp4
-Возвращает: list[str | None] длины len(items).
-"""
-if not items:
-return []
-
-space = _resolve_space()
-
-token = (os.getenv("HF_TOKEN") or "").strip()
-if not token:
-raise HFAnimSkipped("нет HF_TOKEN")
-
-os.makedirs(out_dir, exist_ok=True)
-per_scene_sec = _env_float("HF_ANIM_DEADLINE_SEC", _DEFAULT_DEADLINE)
-force_reanimate = _env_bool("HF_FORCE_REANIMATE", False)
-out_paths = [None] * len(items)
-
-client = None
-try:
-client = GradioHttpClient(space, token)
-log.info("HF: HTTP-клиент готов для Space %s", space)
-except Exception as e:
-log.error("HF: не удалось создать HTTP-клиент (%s: %s)",
-type(e).__name__, _mask(str(e)[:200], token))
-return out_paths
-
-try:
-for i, (img_path, prompt) in enumerate(items):
-final_dst = os.path.join(out_dir, f"scene{i}_anim.mp4")
-
-if not force_reanimate and _is_valid_mp4(final_dst):
-log.info("HF: сцена %d уже готова — пропускаю (%s)",
-i, final_dst)
-out_paths[i] = final_dst
-continue
-
-if not os.path.exists(img_path):
-log.warning("HF: сцена %d — нет входного изображения %s",
-i, img_path)
-continue
-
-deadline_ts = time.time() + per_scene_sec
-log.info("HF: сцена %d, Space %s", i, space)
-t0 = time.time()
-
-try:
-video_ref = _scene_with_retry(
-client, img_path, prompt, deadline_ts, token
-)
-except HFQuotaExhausted as e:
-log.error(
-"HF: дневная квота ZeroGPU исчерпана (%s) — сцены "
-"%d..%d останутся статичными. Квота обновится через "
-"24 ч после первого обращения к GPU.",
-_mask(str(e)[:120], token), i, len(items) - 1,
-)
-break
-
-if video_ref is None:
-log.error("HF: сцена %d не оживлена за %.0f с",
-i, time.time() - t0)
-continue
-
-saved = _save_video_ref(video_ref, final_dst, token)
-if saved:
-out_paths[i] = saved
-log.info("HF: сцена %d готова за %.0f с → %s",
-i, time.time() - t0, saved)
-else:
-log.error("HF: сцена %d не оживлена (video_ref=%s)",
-i, str(video_ref)[:120])
-finally:
-if client is not None:
-try:
-client.close()
-except Exception:
-pass
-
-ok_n = sum(1 for p in out_paths if p)
-log.info("HF: итого клипов %d из %d", ok_n, len(items))
-return out_paths
+name: Generate and Post Short
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"
+    - cron: "0 8 * * *"
+    - cron: "0 12 * * *"
+    - cron: "0 15 * * *"
+    - cron: "0 17 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: shorts
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    # v12: HF-оживление HunyuanVideo 1.5 — 6 сцен × до 300 с/сцена = 30 мин
+    # (HF_ANIM_DEADLINE_SEC, дефолт 300). На 12 шагах сцена ~75–90 с,
+    # ролик ~8–9 мин, день из 6 роликов ≈ 50–55 мин GPU при квоте Pro
+    # 40 мин → последние ролики дня уйдут в статику (штатно, без падений).
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Ensure ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n1
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check critical deps
+        run: |
+          python - <<'PY'
+          import importlib.util
+          # "nacl" — import-имя пакета pynacl. Нужен шагу "Rotate VK refresh token".
+          # Если pynacl не поставился — падаем ЗДЕСЬ, а не после 90 минут генерации.
+          #
+          # gs_hf_animate.py работает с Gradio 5.x REST API напрямую
+          # через httpx (БЕЗ gradio_client), поэтому критичная проверка —
+          # httpx, а не gradio_client.
+          #
+          # kaggle оставлен — fallback-ветка.
+          missing = [m for m in ("kaggle", "httpx", "moviepy",
+                                 "still_motion", "nacl")
+                     if not importlib.util.find_spec(m)]
+          if missing:
+              print("НЕ УСТАНОВЛЕНО:", ", ".join(missing))
+              print("Проверь requirements.txt в репозитории — job падает намеренно,")
+              print("чтобы не тратить прогон на статичный ролик.")
+              raise SystemExit(1)
+          print("Критичные зависимости на месте")
+          PY
+
+      - name: Cache Silero model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/torch
+          key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}
+
+      - name: Pre-fetch Silero models
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          SILERO_REPO: ${{ vars.SILERO_REPO }}
+        run: |
+          python - <<'PY'
+          import os, torch
+          repo = os.environ.get("SILERO_REPO") or "snakers4/silero-models"
+          for lang, spk in [("ru", "v4_ru"), ("en", "v3_en")]:
+              torch.hub.load(repo, "silero_tts", language=lang,
+                             speaker=spk, trust_repo=True)
+              print(f"Silero {lang}: в кэше")
+          PY
+
+      - name: Restore generated images
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/images
+          key: images-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            images-
+
+      - name: Restore TTS cache
+        uses: actions/cache/restore@v4
+        with:
+          path: cache/tts
+          key: tts-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            tts-
+
+      - name: Run generator
+        env:
+          YANDEX_API_KEY: ${{ secrets.YANDEX_API_KEY }}
+          YANDEX_FOLDER_ID: ${{ secrets.YANDEX_FOLDER_ID }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
+          VK_COMMUNITY_TOKEN: ${{ secrets.VK_COMMUNITY_TOKEN }}
+          VK_USER_TOKEN: ${{ secrets.VK_USER_TOKEN }}
+          VK_USER_REFRESH: ${{ secrets.VK_USER_REFRESH }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SILERO_SPEAKER: ${{ vars.TTS_VOICE }}
+          SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 }}
+          SILERO_SPEAKER_EN: ${{ vars.TTS_VOICE_EN }}
+          SILERO_SPEAKER2_EN: ${{ vars.TTS_VOICE2_EN }}
+          SILERO_REPO: ${{ vars.SILERO_REPO }}
+          SLOWDOWN: ${{ vars.SLOWDOWN || '0.97' }}
+          DIALOGUE_PAUSE: ${{ vars.DIALOGUE_PAUSE || '0.35' }}
+          LINK_DONATE: ${{ vars.LINK_DONATE }}
+          PARTNER_LINKS: ${{ vars.PARTNER_LINKS }}
+          # HF_TOKEN — PRO-аккаунт. gs_hf_animate.py работает с Gradio 5.x
+          # REST API напрямую через httpx. HF_I2V_SPACE — owner/name,
+          # НЕ "in" и не пустое имя.
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          USE_HF_ANIM: ${{ vars.USE_HF_ANIM || 'on' }}
+          # Дефолт HunyuanVideo 1.5 I2V (multimodalart/Hunyuan-Video-1-5).
+          HF_I2V_SPACE: ${{ vars.HF_I2V_SPACE || 'multimodalart/Hunyuan-Video-1-5' }}
+          # Дефолты Hunyuan-параметров теперь в самом gs_hf_animate.py (v12):
+          # steps=12, guidance=1.0, do_rewrite=True, shift=5.0, seed=42,
+          # length=61. Переменные ниже — только если нужно переопределить.
+          # HF_STEPS / HF_GUIDANCE / HF_DO_REWRITE / HF_SEED / HF_LENGTH /
+          # HF_SHIFT — задавать в Variables при необходимости.
+          HF_ANIM_DEADLINE_SEC: ${{ vars.HF_ANIM_DEADLINE_SEC || '300' }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
+          KAGGLE_MAX_WAIT_MIN: ${{ vars.KAGGLE_MAX_WAIT_MIN || '45' }}
+          # steps: 8 для ltx2_22B_distilled — оптимум по времени/качеству.
+          # 24 = ~3x времени → не влезает в KAGGLE_MAX_WAIT_MIN=45
+          # и в timeout-minutes:180. Не поднимать без пересчёта бюджета
+          # (нужно KAGGLE_MAX_WAIT_MIN>=120 и timeout-minutes>=200).
+          KAGGLE_I2V_STEPS: ${{ vars.KAGGLE_I2V_STEPS || '8' }}
+          # retry после отмены ядра (cancel_acknowledged / cancelled).
+          # 2 попытки, пауза 300 с, pre-flight ждёт освобождения слота
+          # до 300 с.
+          KAGGLE_RETRY_ATTEMPTS: ${{ vars.KAGGLE_RETRY_ATTEMPTS || '2' }}
+          KAGGLE_RETRY_DELAY_SEC: ${{ vars.KAGGLE_RETRY_DELAY_SEC || '300' }}
+          KAGGLE_PREFLIGHT_WAIT_SEC: ${{ vars.KAGGLE_PREFLIGHT_WAIT_SEC || '300' }}
+          # USE_KAGGLE дефолт 'off' — Kaggle только как fallback, включается
+          # в Settings → Variables когда нужен.
+          USE_KAGGLE: ${{ vars.USE_KAGGLE || 'off' }}
+          TTS_CACHE: ${{ vars.TTS_CACHE || '1' }}
+          TTS_CACHE_DIR: ${{ vars.TTS_CACHE_DIR || 'cache/tts' }}
+          VK_MODE: ${{ vars.VK_MODE || 'wall' }}
+          VK_DEBUG_NO_ATTACH: ${{ vars.VK_DEBUG_NO_ATTACH || '0' }}
+          YT_UPLOAD: ${{ vars.YT_UPLOAD || 'on' }}
+          EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'on' }}
+          PLATFORMS: ${{ vars.PLATFORMS || 'vk,telegram,youtube' }}
+          YT_MADE_FOR_KIDS: ${{ vars.YT_MADE_FOR_KIDS || 'on' }}
+          THUMBNAIL: ${{ vars.THUMBNAIL || 'on' }}
+          THUMB_TEXT: ${{ vars.THUMB_TEXT || 'on' }}
+          THUMB_FONT: ${{ vars.THUMB_FONT || 'Lilita+One' }}
+          IMAGE_CACHE_DIR: ${{ vars.IMAGE_CACHE_DIR || '.cache/images' }}
+          ANSWER_TEASE: ${{ vars.ANSWER_TEASE || 'on' }}
+          HOLIDAY_WINDOW: ${{ vars.HOLIDAY_WINDOW || '21' }}
+          PIPELINE_BUDGET_SEC: ${{ vars.PIPELINE_BUDGET_SEC || '1800' }}
+          MAX_TOTAL_SEC: ${{ vars.MAX_TOTAL_SEC || '50' }}
+          KEEP_VIDEO: '1'
+          KEEP_TMP: '0'
+        run: python -u generate_short.py
+
+      - name: Rotate VK refresh token
+        # always() — потому что новый токен валиден, даже если генератор
+        # упал уже ПОСЛЕ того, как получил и сохранил его в vk_new_refresh.txt.
+        if: always()
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ ! -s vk_new_refresh.txt ]; then
+            echo "Ротации не было — пропуск"
+            exit 0
+          fi
+          python - <<'PY'
+          import base64, json, os, urllib.request
+          from nacl import encoding, public
+          token = open("vk_new_refresh.txt").read().strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pat = os.environ["GH_PAT"]
+          def api(path, method="GET", body=None):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/actions/secrets/{path}",
+                  data=json.dumps(body).encode() if body else None,
+                  method=method,
+                  headers={"Authorization": f"Bearer {pat}",
+                           "Accept": "application/vnd.github+json"})
+              return urllib.request.urlopen(req).read()
+          key = json.loads(api("public-key"))
+          pk = public.PublicKey(key["key"].encode(), encoding.Base64Encoder())
+          enc = public.SealedBox(pk).encrypt(token.encode())
+          api("VK_USER_REFRESH", method="PUT",
+              body={"encrypted_value": base64.b64encode(enc).decode(),
+                    "key_id": key["key_id"]})
+          print("Секрет VK_USER_REFRESH обновлён автоматически")
+          PY
+          rm -f vk_new_refresh.txt
+
+      - name: Save generated images
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/images
+          key: images-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save TTS cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: cache/tts
+          key: tts-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save used topics
+        if: always()
+        continue-on-error: true
+        run: |
+          set -e
+          if [ ! -f used_topics.txt ]; then
+            echo "Журнала тем нет — пропускаем"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f used_topics.txt
+          if git diff --cached --quiet; then
+            echo "Изменений нет"
+            exit 0
+          fi
+          git commit -m "topic log"
+          git fetch --quiet origin main || true
+          git pull --rebase --autostash origin main || true
+          git push origin HEAD:main || echo "push не удался — не блокируем job"
+
+      - name: Save videos for review
+        if: failure() || github.event_name == 'workflow_dispatch' || vars.SAVE_ARTIFACTS == 'on'
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-short-${{ github.run_id }}
+          path: |
+            short_ru.mp4
+            short_en.mp4
+            run.log
+          retention-days: 7
+          if-no-files-found: ignore
