@@ -10,6 +10,10 @@
 # 5. _tease_from_timing вынесена из _build_overlays и build_anim_clip.
 # 6. _zoompan_base_ffmpeg вынесена из _zoompan_base.
 # 7. USE_KAGGLE импортируется из gs_config (там теперь объявлен).
+# 8. KENBURNS_FADE = 0.0 — оставлено для обратной совместимости, но
+#    константа НИГДЕ не используется. В workflow v4 env KENBURNS_FADE
+#    закомментирован. Если хочешь реально управлять fade — нужно
+#    применить vfx.fadein/fadeout к base-клипу в _build_base_video.
 
 import hashlib, json, os, re, shutil, subprocess, time
 import numpy as np
@@ -39,6 +43,10 @@ MIN_SCENE_DUR = 0.3
 PAN_DX_FRACTION = 35 / VIEW_W
 PAN_DY_FRACTION = 50 / VIEW_H
 
+# KENBURNS_FADE = 0.0 — НЕ ИСПОЛЬЗУЕТСЯ. Оставлено как маркер: если
+# когда-нибудь понадобится fade in/out на Ken Burns base, реализовать
+# здесь и применить в _build_base_video через vfx.fadein/fadeout.
+# В workflow v4 env KENBURNS_FADE закомментирован (мёртворождённый).
 KENBURNS_FADE = 0.0
 
 # После стольких подряд падений still-motion уходим на ffmpeg до конца прогона.
@@ -219,6 +227,8 @@ def _zoompan_base_still_motion(img_path, dur, i, out_path):
         # Точность crf 14 в промежуточном файле полностью съедается этими
         # перекодированиями, но времени рендера base отнимает на 20–25%
         # больше. crf 18 не даёт видимой разницы после двух пережимов.
+        # ВАЖНО: RENDER_CRF из gs_config применяется только в финальном
+        # энкоде (gs_render.py), промежуточные base.mp4 всегда crf=18.
         crf=18,
         preset="veryfast",
         fps=RENDER_FPS,
