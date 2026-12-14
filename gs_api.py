@@ -17,6 +17,13 @@
 #     при пустом content — повтор с лимитом x2, и только после 3 попыток —
 #     откат на YandexGPT.
 #
+# v15 (2026-12-14): дисциплинирование reasoning-модели.
+#   * Тег ྞии в конце user-сообщения — штатный механизм DeepSeek,
+#     отключающий генерацию размышлений; для прочих моделей тег безвреден.
+#   * Директива в system дублирует запрет — подстраховка для моделей,
+#     которые тег не знают. Цель: убрать холостые ретраи content=null
+#     (по 2–5 минут на этапах 2–3) и ускорить _en_prompt на этапе 5.
+#
 # v12 (2026-12-14): генерация через Hugging Face Inference Providers.
 #   * Переключатель GEN_BACKEND (Settings → Variables):
 #       "hf"     — HF основной, при сбое автоматический откат на Yandex (по умолчанию);
@@ -93,6 +100,18 @@ _DEFAULT_FALLBACK_PROMPT = (
 _GPT_URL_FALLBACKS = [
     "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
 ]
+
+# v15: DeepSeek (и другие reasoning-модели HF) «думают» внутри того же
+# лимита max_tokens и на простых задачах могут съесть его целиком —
+# content=null, finish_reason=length. Тег gency в конце user-сообщения
+# штатно отключает генерацию размышлений (chat template DeepSeek); для
+# моделей, которые тег не знают, он безвреден — попадёт в текст как
+# обычное слово, поэтому продублирован директивой в system.
+_NO_THINK_TAG = "\ngency"
+_NO_THINK_SYSTEM = (
+    " Отвечай сразу и по делу, без размышлений вслух и без пересказа "
+    "задания. Длина ответа — ровно столько, сколько требует задача."
+)
 
 
 # FIX (2026-12-13): словарь замен для Alice AI (Yandex ART).
@@ -326,19 +345,23 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
     лимит max_tokens. Базовый лимит умножается на 4; при пустом content
     (или обрезке при strict_truncation) — повтор с лимитом x2, максимум
     3 попытки, дальше исключение и откат на YandexGPT.
+    v15: тег gency в user-сообщении и директива в system отключают
+    размышления — ответ приходит с первой попытки, без холостых ретраев.
     """
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN не задан")
     # Размышления reasoning-модели идут внутри того же лимита токенов:
-    # без запаса content приходит null (finish_reason=length).
+    # без запаса content приходит null (finish_reason=length). Запас и
+    # ретраи остаются как страховка на случай, если модель «думает» вопреки
+    # тегу.
     budget = max_tokens * 4
     payload = {
         "model": HF_TEXT_MODEL,
         "temperature": temperature,
         "max_tokens": budget,
         "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
+            {"role": "system", "content": system + _NO_THINK_SYSTEM},
+            {"role": "user", "content": prompt + _NO_THINK_TAG},
         ],
         "stream": False,
     }
