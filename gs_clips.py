@@ -1,7 +1,16 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# Правки этого прохода:
+# Правки этого прохода (v8, 2026-12-14):
+# 1. Сцена подстраивается под голос: _prepare_audio возвращает
+#    dur = длительность озвучки + SCENE_TAIL_SEC. Голос больше НЕ
+#    обрезается и НЕ масштабируется — сцена живёт столько, сколько
+#    говорит TTS, переход происходит после конца речи. Общий бюджет
+#    ≤60 с держится словесным бюджетом в gs_script.py, а не обрезкой.
+# 2. SCENE_HARD_CAP (env) — аварийный потолок одной сцены, по умолчанию
+#    выключен (0). Штатная защита от перелимита — бюджет слов.
+#
+# Правки предыдущих проходов (сохранено):
 # 1. _sanitize_prompt: добавлен .strip() в конце — после удаления годов
 #    оставались ведущие/хвостовые пробелы (re.sub(r"\s{2,}") их не ловит).
 # 2. Добавлен reset_still_motion_fails() — для тестов и длительных процессов.
@@ -79,6 +88,13 @@ def _env_float(name, default):
 
 
 HF_ANIM_DEADLINE_SEC = _env_float("HF_ANIM_DEADLINE_SEC", 180.0)
+
+# Пауза после конца речи перед переходом сцены (сцена живёт на 0,4 с дольше
+# голоса, чтобы фраза не упиралась в стык). Крутится через env.
+SCENE_TAIL_SEC = _env_float("SCENE_TAIL_SEC", 0.4)
+# Аварийный потолок одной сцены в секундах. 0 = никогда не обрезать голос.
+# Штатная защита от 60 с — словесный бюджет в gs_script, не здесь.
+SCENE_HARD_CAP = _env_float("SCENE_HARD_CAP", 0.0)
 
 # ---------- ART-санитизация промтов ----------
 
@@ -401,10 +417,14 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
 
 
 def _prepare_audio(scene, i, tmp, lang):
-    """TTS с обрезкой. Возвращает (audio, wav_path, timing_path, dur).
+    """TTS без обрезки. Возвращает (audio, wav_path, timing_path, dur).
 
-    В except удаляются осиротевшие vo*.wav/mp3, если tts() успел создать
-    файл, а trim/AudioFileClip упали следом.
+    Сцена подстраивается под голос: dur = длительность озвучки +
+    SCENE_TAIL_SEC. Голос не режется и не ускоряется; тайминги субтитров
+    (timing-json от SpeechKit) идут по реальным значениям TTS —
+    рассинхрона из-за ratio больше нет. Общий бюджет ≤60 с гарантируется
+    словесным бюджетом в gs_script.py, а не обрезкой здесь.
+    SCENE_HARD_CAP>0 — аварийный потолок, по умолчанию выключен.
     """
     audio_path = os.path.join(tmp, f"vo{i}.wav")
     timing_path = os.path.join(tmp, f"cap_t{i}.json")
@@ -418,12 +438,16 @@ def _prepare_audio(scene, i, tmp, lang):
         raw_dur = float(audio.duration or 0.0)
         if raw_dur <= 0:
             raise RuntimeError("audio.duration is None/0")
-        if raw_dur > MAX_SCENE_DUR:
-            print(f"Сцена {i}: озвучка {raw_dur:.1f} с > {MAX_SCENE_DUR} — обрезаю "
-                  f"(ratio={MAX_SCENE_DUR / raw_dur:.3f}, тайминги субтитров масштабируются)")
-        dur = max(MIN_SCENE_DUR, min(raw_dur, MAX_SCENE_DUR))
-        if dur < raw_dur:
+        dur = max(MIN_SCENE_DUR, raw_dur + SCENE_TAIL_SEC)
+        if SCENE_HARD_CAP > 0 and dur > SCENE_HARD_CAP:
+            dur = SCENE_HARD_CAP
             audio = audio.subclip(0, dur)
+            print(f"!!! Сцена {i}: озвучка {raw_dur:.1f} с > аварийного потолка "
+                  f"{SCENE_HARD_CAP} с — обрезаю (SCENE_HARD_CAP). Реплика слишком "
+                  f"длинная для лимита 60 с — проверь словесный бюджет в gs_script")
+        elif raw_dur > MAX_SCENE_DUR:
+            print(f"Сцена {i}: озвучка {raw_dur:.1f} с — сцена продлена до "
+                  f"{dur:.1f} с под речь (без обрезки)")
     except Exception as e:
         # КРИТИЧНО: сцена уходит в финал БЕЗ голоса (только музыка) —
         # _wav_path=None, в аудио-микс сцена не попадёт. Прогон останется
@@ -456,7 +480,11 @@ def _build_base_video(img_path, dur, i, tmp):
 
 
 def _tease_from_timing(timing_path, dur, tmp, lang, prefix):
-    """Собирает tease-плашку из timing-json. None, если нечего показывать."""
+    """Собирает tease-плашку из timing-json. None, если нечего показывать.
+
+    dur теперь = реальная речь + хвост, а timing-json соответствует
+    реальной речи, поэтому ratio близок к 1 и плашки остаются в такт.
+    """
     if not (ANSWER_TEASE and timing_path and os.path.exists(timing_path)):
         return None
     try:
@@ -706,6 +734,10 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
 
     is_last пробрасывается из generate_short.py, чтобы на оживлённой
     последней сцене не терять CTA-плашку (паритет с make_clip).
+
+    source_clip.duration теперь равен реальной озвучке + хвост (из
+    _prepare_audio), поэтому голос всегда укладывается целиком. Если
+    анимация короче сцены — зацикливается до конца речи (anim.loop).
     """
     dur = source_clip.duration
     anim = safe_videoclip(anim_path, label=f"anim{cap_index}")
