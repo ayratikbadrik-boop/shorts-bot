@@ -7,6 +7,21 @@
 # Через headless Python API (init + run_manifest) — ОДНА загрузка модели
 # на все сцены. Проверено на Kaggle T4 x2: 6 сцен ≈ 30 мин + загрузка.
 #
+# FIX (2026-12-14, v8):
+#   * Новый pre-flight _wait_slug_cleared: перед push ждём, пока слот
+#     slug освободится от ЛЮБОГО не-финального статуса. Раньше
+#     cancel_acknowledged в проверке не участвовал — push летел в
+#     залипший слот, Kaggle видел «дубль» и отменял новое ядро.
+#   * _wait_kernel: cancel_acknowledged / cancel_requested — транзиентные
+#     состояния (отмена в процессе), НЕ терминальные. Ждём до 10 мин,
+#     дольше — считаем слот poisoned и выходим как "cancelled" (retry).
+#   * animate_scenes_batch: retry-цикл после отмены (по умолчанию 2
+#     попытки, пауза 300 с), env: KAGGLE_RETRY_ATTEMPTS,
+#     KAGGLE_RETRY_DELAY_SEC, KAGGLE_PREFLIGHT_WAIT_SEC.
+#   * Статус ядра вынесен в _get_status — общий для pre-flight и пулинга.
+#   * timeout-minutes в workflow поднять до 140 (worst case:
+#     2×(preflight 5 мин + ядро 40-50 мин) + пауза 5 мин + остальные этапы).
+#
 # FIX (2026-12-14, v6):
 #   * steps читаются из KAGGLE_I2V_STEPS (имя, которое реально задаёт
 #     workflow), затем из WAN2GP_STEPS (legacy/override), иначе дефолт 8
@@ -498,6 +513,57 @@ def _extract_status(st):
     return str(st).strip().lower()
 
 
+def _get_status(api, user, slug):
+    """Нормализованный статус ядра: строка или 'unknown' при ошибке.
+
+    FIX (v8): вынесен из _wait_kernel — нужен и pre-flight-проверке
+    слота, и пулингу. Ошибки API (включая 409) дают 'unknown'.
+    """
+    try:
+        try:
+            st = api.kernels_status(f"{user}/{slug}")
+        except TypeError:
+            st = api.kernels_status(user, slug)
+        return _extract_status(st)
+    except Exception:
+        return "unknown"
+
+
+def _wait_slug_cleared(api, user, slug, max_wait_sec=300):
+    """FIX (v8): ждёт, пока предыдущее ядро с тем же slug выйдет из
+    любого НЕ-финального состояния.
+
+    Раньше pre-flight не существовал: push летел в слот с зависшим
+    cancel_acknowledged, Kaggle видел «дубль» и отменял новое ядро.
+
+    FIX (v8): таймаут 300 с — Kaggle обрабатывает отмену running-ядра
+    3-10 мин, 180 с мало.
+    """
+    if max_wait_sec <= 0:
+        return True
+    busy_states = {
+        "queued", "running", "cancelling", "queued_auto",
+        "cancel_acknowledged", "cancel_requested",
+    }
+    t0 = time.time()
+    last_logged = ""
+    while time.time() - t0 < max_wait_sec:
+        status = _get_status(api, user, slug)
+        if not status or status == "unknown":
+            return True
+        if status not in busy_states:
+            return True
+        if status != last_logged:
+            print(f"Kaggle: pre-flight — ядро {user}/{slug} "
+                  f"в статусе {status!r}, жду освобождения слота "
+                  f"(до {max_wait_sec} с)")
+            last_logged = status
+        time.sleep(15)
+    print(f"Kaggle: pre-flight — слот {user}/{slug} не освободился "
+          f"за {max_wait_sec} с, пробую push всё равно")
+    return False
+
+
 def _dump_kernel_log(api, user, slug, tail_chars=3000):
     """Тянет ЛЮБОЙ *.log + batch_result.json из output ядра."""
     try:
@@ -541,29 +607,43 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
 
 
 def _wait_kernel(api, user, slug, deadline_min):
-    """Пулинг статуса ядра."""
+    """Пулинг статуса ядра.
+
+    FIX (v8): cancel_acknowledged / cancel_requested — транзиентные
+    (отмена ещё в процессе), НЕ терминальные. Раньше «cancel» в подстроке
+    трактовался как финальный error, из-за чего retry впустую крутился:
+    первый push → мгновенный «cancelled» → пауза → второй push → снова
+    «cancelled», потому что серверная отмена не протухла.
+
+    Возвращает:
+      "complete"  — отработало;
+      "error"     — упало во время выполнения (есть лог);
+      "cancelled" — финально отменено или слот poisoned > 10 мин;
+      "timeout"   — окно deadline_min исчерпано.
+    """
     t0 = time.time()
     budget = max(60, deadline_min * 60)
     last_status = ""
+    cancel_started_at = None
     while time.time() - t0 < budget:
-        try:
-            try:
-                st = api.kernels_status(f"{user}/{slug}")
-            except TypeError:
-                st = api.kernels_status(user, slug)
-            status = _extract_status(st)
-        except Exception as e:
-            msg = str(e)
-            if "409" in msg:
-                time.sleep(30)
-                continue
-            print(f"Kaggle: статус недоступен ({type(e).__name__}: {msg[:80]})")
+        status = _get_status(api, user, slug)
+        if status == "unknown":
             time.sleep(30)
             continue
         if status and status != last_status:
             print(f"Kaggle: статус ядра — {status}")
             last_status = status
-        if "error" in status or "cancel" in status:
+        if status == "cancelled":
+            return "cancelled"
+        if "cancel_acknowledged" in status or "cancel_requested" in status:
+            if cancel_started_at is None:
+                cancel_started_at = time.time()
+            elif time.time() - cancel_started_at > 600:
+                print(f"Kaggle: висим в {status!r} > 10 мин — считаем слот poisoned")
+                return "cancelled"
+            time.sleep(20)
+            continue
+        if "error" in status:
             _dump_kernel_log(api, user, slug)
             return "error"
         if "complete" in status:
@@ -640,13 +720,49 @@ def animate_scenes_batch(items, out_dir):
             raise RuntimeError(
                 f"исходник ядра {len(code) // 1024} КБ всё ещё больше лимита "
                 f"{CODE_HARD_LIMIT // 1024} КБ — слишком много картинок в батче")
-    _push_kernel(api, user, slug, code)
 
     deadline_min = max(1, _env_int("KAGGLE_MAX_WAIT_MIN", 40))
-    status = _wait_kernel(api, user, slug, deadline_min)
+
+    # FIX (v8): retry после отмены. Kaggle обрабатывает отмену
+    # running-ядра 3-10 мин; пауза между попытками по умолчанию 300 с.
+    max_attempts = max(1, _env_int("KAGGLE_RETRY_ATTEMPTS", 2))
+    cancelled_delay_sec = max(120, _env_int("KAGGLE_RETRY_DELAY_SEC", 300))
+    preflight_wait_sec = max(0, _env_int("KAGGLE_PREFLIGHT_WAIT_SEC", 300))
+
+    status = "cancelled"
+    for attempt in range(1, max_attempts + 1):
+        _wait_slug_cleared(api, user, slug, max_wait_sec=preflight_wait_sec)
+        _push_kernel(api, user, slug, code)
+        status = _wait_kernel(api, user, slug, deadline_min)
+
+        if status != "cancelled":
+            break
+        if attempt < max_attempts:
+            print(f"Kaggle: ядро отменено (cancel_acknowledged/cancelled) — "
+                  f"жду {cancelled_delay_sec} с и перезапускаю "
+                  f"({attempt + 1}/{max_attempts}). Если и это не поможет — "
+                  f"смените KAGGLE_KERNEL_SLUG в Settings → Variables")
+            time.sleep(cancelled_delay_sec)
+
+    if status == "cancelled":
+        raise RuntimeError(
+            "Kaggle отменил ядро (cancel_acknowledged/cancelled). Слот "
+            f"{user}/{slug} залип. Рекомендации по порядку:\n"
+            "  1) Смените KAGGLE_KERNEL_SLUG в Settings → Variables "
+            "(например, добавьте суффикс -v2) — самый быстрый фикс.\n"
+            "  2) Проверьте kaggle.com/code — нет ли stuck-ядра "
+            f"в {slug}.\n"
+            "  3) Проверьте kaggle.com/settings → GPU hours "
+            "(недельная квота).\n"
+            "  4) Увеличьте KAGGLE_PREFLIGHT_WAIT_SEC / KAGGLE_RETRY_DELAY_SEC.")
+    if status == "timeout":
+        raise RuntimeError(
+            f"Kaggle: окно {deadline_min} мин исчерпано — ядро не "
+            f"завершилось. Увеличьте KAGGLE_MAX_WAIT_MIN или "
+            f"уменьшите батч кадров")
     if status != "complete":
-        raise RuntimeError(f"ядро завершилось со статусом {status} "
-                           f"(окно {deadline_min} мин)")
+        raise RuntimeError(
+            f"ядро завершилось со статусом {status} — см. лог ядра выше")
 
     with tempfile.TemporaryDirectory() as od:
         _pull_output(api, user, slug, od)
