@@ -79,7 +79,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/torch
-          key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}
+          # Пин ревизии Silero (тот же SHA в gs_tts.py): torch.hub с ветки
+          # main исполняет произвольный код из репозитория.
+          key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}-e382298387332f2bf461fe6eadfde99104611b0c
 
       - name: Pre-fetch Silero models
         continue-on-error: true
@@ -90,6 +92,9 @@ jobs:
           python - <<'PY'
           import os, torch
           repo = os.environ.get("SILERO_REPO") or "snakers4/silero-models"
+          pin = "e382298387332f2bf461fe6eadfde99104611b0c"
+          if repo == "snakers4/silero-models" and ":" not in repo:
+              repo = f"{repo}:{pin}"
           for lang, spk in [("ru", "v4_ru"), ("en", "v3_en")]:
               torch.hub.load(repo, "silero_tts", language=lang,
                              speaker=spk, trust_repo=True)
@@ -168,7 +173,9 @@ jobs:
           TTS_CACHE: ${{ vars.TTS_CACHE || '1' }}
           TTS_CACHE_DIR: ${{ vars.TTS_CACHE_DIR || 'cache/tts' }}
           VK_MODE: ${{ vars.VK_MODE || 'wall' }}
-          VK_DEBUG_NO_ATTACH: ${{ vars.VK_DEBUG_NO_ATTACH || '0' }}
+          # Устаревший отладочный флаг (пост без видео). Код его игнорирует,
+          # здесь жёстко 0, чтобы даже старый код не опубликовал текст без ролика.
+          VK_DEBUG_NO_ATTACH: '0'
           YT_UPLOAD: ${{ vars.YT_UPLOAD || 'on' }}
           EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'on' }}
           PLATFORMS: ${{ vars.PLATFORMS || 'vk,telegram,youtube' }}
@@ -264,23 +271,30 @@ jobs:
           path: cache/tts
           key: tts-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Save used topics
+      - name: Save used topics and state
         if: always()
         continue-on-error: true
         run: |
           set -e
-          if [ ! -f used_topics.txt ]; then
-            echo "Журнала тем нет — пропускаем"
+          files=()
+          [ -f used_topics.txt ] && files+=("used_topics.txt")
+          [ -f state.json ] && files+=("state.json")
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "Журнала тем и state нет — пропускаем"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f used_topics.txt
+          # state.json в .gitignore, поэтому -f. Без него защита от дублей,
+          # кулдаун тем и failed-лог не переживают между запусками CI.
+          for f in "${files[@]}"; do
+            git add -f "$f"
+          done
           if git diff --cached --quiet; then
             echo "Изменений нет"
             exit 0
           fi
-          git commit -m "topic log"
+          git commit -m "topic log + state"
           git fetch --quiet origin main || true
           git pull --rebase --autostash origin main || true
           git push origin HEAD:main || echo "push не удался — не блокируем job"
