@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
+# v12: publish_vk_clip переписан — «лестница» из трёх токенов для
+# shortVideo.create (веб-токен → ключ сообщества → основной VK ID-токен),
+# edit/publish идут тем же токеном, который создал клип. wallpost при
+# VK_MODE=wall теперь 0 — пост на стене делает publish_vk, иначе клип
+# плодил ДУБЛЬ поста. При отказе всех трёх — полуручной режим, ролик
+# не теряется.
 # v11.1: фикс «перекрестия» при мёртвом refresh-токене — провал refresh
 # запоминается в _refresh_cache, повторные запросы VK в том же прогоне
-# не выполняются (publish_vk_clip больше не дёргает VK вторым запросом
-# с тем же отвергнутым токеном). В нормальном прогоне поведение прежнее.
-# v11: добавлен import re; publish_vk_clip переписан — обмен основного
-# VK ID-токена на веб-токен через login.vk.com (shortVideo.* принимает
-# только веб-токен), загрузка файла POST с полем 'file', в publish
-# добавлен license_agree=1. При любом отказе — полуручной режим,
-# ролик не теряется.
+# не выполняются. В нормальном прогоне поведение прежнее.
+# v11: обмен основного VK ID-токена на веб-токен через login.vk.com
+# (shortVideo.* принимает только веб-токен), загрузка файла POST с
+# полем 'file', в publish добавлен license_agree=1.
 
 import json, mimetypes, os, re, time
 import requests
@@ -675,33 +678,58 @@ def publish_vk_clip(path, title, desc):
     edit → publish (license_agree обязателен). При любом отказе —
     полуручной режим, ролик не теряется.
 
-    Токен: основной VK ID-токен обменивается на веб-токен через
-    _vk_web_token — короткие методы клипов основной токен не принимают.
+    v12: shortVideo.create пробуется тремя способами по порядку:
+      1) веб-токен после обмена основного VK ID-токена (исторический путь);
+      2) ключ сообщества НАПРЯМУЮ — у него есть право video, и по
+         наблюдениям автоматизаций 2026 года shortVideo.create его
+         принимает (это не проверялось в наших прогонах — за один
+         дешёвый вызов выясним);
+      3) основной VK ID-токен напрямую.
+    Каждый способ — один вызов shortVideo.create; отказ переходит к
+    следующему, после всех — полуручной режим. edit/publish идут тем
+    же токеном, который создал клип — смешивать нельзя.
     """
     if not GROUP:
         raise RuntimeError("VK clip: не задан VK_GROUP_ID")
     user_token = vk_refresh_user_token() or USER_TOKEN
-    if not user_token:
-        raise PublishSkipped("VK clip: не задан VK_USER_TOKEN")
-
-    web_token = _vk_web_token(user_token)
-    if not web_token:
-        return publish_vk_manual(path, title, desc)
-
     size = int(os.path.getsize(path))
-    try:
-        # file_size — обязательный параметр метода (размер файла в байтах).
-        s = vk_api("shortVideo.create", web_token, group_id=GROUP,
-                   file_size=size, description=desc[:9000], wallpost=0,
-                   v="5.231")
-    except VkApiError as e:
-        # Метод недоступен этому токену/приложению (error 3, 1051 и т. п.)
-        # — переходим в полуручной режим: загрузка видео без уведомлений.
-        print(f"VK clip: shortVideo.create отклонён (error {e.code}: {e.msg[:100]}) "
-              "— перехожу в полуручной режим")
+
+    def _try_create(tok, label):
+        try:
+            # client_id=6287487 — внутренний web-id vk.com; в рабочих
+            # рецептах shortVideo.create он передаётся явно.
+            s = vk_api("shortVideo.create", tok, group_id=GROUP,
+                       file_size=size, description=desc[:9000], wallpost=0,
+                       v="5.231", client_id=6287487)
+        except VkApiError as e:
+            print(f"VK clip: shortVideo.create [{label}] — error {e.code}: {e.msg[:100]}")
+            return None
+        if not isinstance(s, dict) or not s.get("upload_url"):
+            print(f"VK clip: shortVideo.create [{label}] — нет upload_url: {str(s)[:150]}")
+            return None
+        print(f"VK clip: shortVideo.create принят ({label})")
+        return s
+
+    web_token = _vk_web_token(user_token) if user_token else None
+    candidates = []
+    if web_token:
+        candidates.append(("веб-токен", web_token))
+    if COMMUNITY_TOKEN:
+        candidates.append(("ключ сообщества", COMMUNITY_TOKEN))
+    if user_token:
+        candidates.append(("основной VK ID-токен", user_token))
+
+    s = None
+    used = None
+    for label, tok in candidates:
+        s = _try_create(tok, label)
+        if s:
+            used = tok
+            break
+    if not s:
+        print("VK clip: ни один способ не принят — перехожу в полуручной режим")
         return publish_vk_manual(path, title, desc)
-    if not isinstance(s, dict) or not s.get("upload_url"):
-        raise RuntimeError(f"VK clip: shortVideo.create не вернул upload_url: {str(s)[:200]}")
+
     upload_url = s["upload_url"]
     owner_id = s.get("owner_id")
     video_id = s.get("video_id")
@@ -743,17 +771,25 @@ def publish_vk_clip(path, title, desc):
                     time.sleep(delay)
         raise last
 
-    _retry(lambda: vk_api("shortVideo.edit", web_token,
+    _retry(lambda: vk_api("shortVideo.edit", used,
                           owner_id=owner_id, video_id=video_id,
                           title=title[:120], description=desc[:9000],
                           privacy_view="all", privacy_comment="all",
                           publish_date=0, v="5.231"))
-    _retry(lambda: vk_api("shortVideo.publish", web_token,
+
+    # Пост на стене из клипа нужен только если VK_MODE=clip — тогда
+    # отдельного поста publish_vk не будет. При VK_MODE=wall пост на
+    # стене уже делает publish_vk, и wallpost=1 даёт ДУБЛЬ поста.
+    clip_wallpost = 0 if VK_MODE == "wall" else 1
+    _retry(lambda: vk_api("shortVideo.publish", used,
                           owner_id=owner_id, video_id=video_id,
                           license_agree=1, publish_date=0,
-                          wallpost=1, ref="clips_viewer", v="5.231"))
-    print(f"VK clip: клип опубликован в Клипах, пост на стене: "
-          f"https://vk.com/wall-{GROUP}_{video_id}")
+                          wallpost=clip_wallpost, ref="clips_viewer", v="5.231"))
+    if clip_wallpost:
+        print(f"VK clip: клип опубликован в Клипах, пост на стене: "
+              f"https://vk.com/wall-{GROUP}_{video_id}")
+    else:
+        print("VK clip: клип опубликован в Клипах (пост на стене сделает publish_vk)")
 
 
 def send_tg(path, caption):
