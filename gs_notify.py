@@ -13,10 +13,9 @@
        TG_STATUS_CHAT_ID: ${{ secrets.TG_STATUS_CHAT_ID }}
      (если не задан — статусы пойдут в TG_CHAT_ID, как раньше).
 
-Исключение: уведомления о ручном завершении/неясном статусе публикации
-через notify_manual()/notify_success(manual=..., ambiguous=...) отправляются
-всегда при наличии TG_BOT_TOKEN и TG_CHAT_ID/TG_STATUS_CHAT_ID, даже при
-TG_NOTIFY_STATUSES=off.
+Все статусные уведомления (успех, провал, ручное завершение, неясный
+статус) отправляются только при TG_NOTIFY_STATUSES=on. По умолчанию
+они выключены, чтобы не засорять канал публикаций.
 """
 import html
 import os
@@ -46,8 +45,8 @@ def _esc(value) -> str:
     return html.escape(str(value), quote=False)
 
 
-def _send(text: str, force: bool = False) -> None:
-    if not NOTIFY_ENABLED and not force:
+def _send(text: str) -> None:
+    if not NOTIFY_ENABLED:
         # Статусные уведомления отключены — не шлём ничего.
         # Это НЕ влияет на отправку видео (send_tg в gs_publish.py).
         return
@@ -90,9 +89,6 @@ def notify_success(run_id: str, topic: str, url: str = "", manual=None,
         f"✅ <b>Опубликовано</b>\n"
         f"run: <code>{_esc(run_id)}</code>\n"
         f"топик: {_esc(topic)}{manual_line}{link}",
-        # Ручное завершение/неясный статус — не просто статус, а действие,
-        # поэтому шлём даже при TG_NOTIFY_STATUSES=off.
-        force=bool(manual or ambiguous),
     )
 
 
@@ -100,8 +96,8 @@ def notify_manual(run_id: str, topic: str, manual=None, ambiguous=None,
                   url: str = "") -> None:
     """Уведомление о публикациях, которые надо завершить/проверить вручную.
 
-    Шлётся даже при выключенных статусных уведомлениях (TG_NOTIFY_STATUSES=off),
-    если заданы TG_BOT_TOKEN и TG_CHAT_ID/TG_STATUS_CHAT_ID.
+    Шлётся только при включённых статусных уведомлениях
+    (TG_NOTIFY_STATUSES=on), как и остальные статусные уведомления.
     """
     lines = [
         "⚠️ <b>Требуется ручное завершение</b>",
@@ -114,7 +110,7 @@ def notify_manual(run_id: str, topic: str, manual=None, ambiguous=None,
         lines.append(f"Статус не подтверждён: {_esc(', '.join(ambiguous))}")
     if url and url.startswith(("http://", "https://")):
         lines.append(f'<a href="{html.escape(url, quote=True)}">смотреть</a>')
-    _send("\n".join(lines), force=True)
+    _send("\n".join(lines))
 
 
 def notify_failure(run_id: str, stage: str, error: str) -> None:
