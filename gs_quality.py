@@ -8,6 +8,7 @@
 import os, shutil, subprocess, tempfile
 import numpy as np
 from PIL import Image
+import gs_pil_compat  # noqa: F401  (фикс Image.ANTIALIAS для MoviePy)
 from moviepy.editor import VideoClip, AudioFileClip, CompositeAudioClip, concatenate_audioclips
 
 

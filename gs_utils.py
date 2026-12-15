@@ -2,6 +2,7 @@
 # Утилиты для работы с текстом и видео
 
 import re
+import gs_pil_compat  # noqa: F401  (фикс Image.ANTIALIAS для MoviePy)
 from moviepy.editor import VideoFileClip
 
 # Слова, которые GPT любит писать перед двоеточием ("Факт: ...") — это не спикеры.

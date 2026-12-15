@@ -18,6 +18,7 @@ from functools import lru_cache
 import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
+import gs_pil_compat  # noqa: F401  (фикс Image.ANTIALIAS для MoviePy)
 from moviepy.editor import ImageClip, VideoClip
 from gs_config import (CAPTION_ACTIVE, CAPTION_BG, CAPTION_IDLE, CAPTION_KEY, CAPTION_POP,
                        CAPTION_SIZE, CAPTION_WORDS, CAPTION_Y, CAPTION_MAX_W, CTA_DUR,

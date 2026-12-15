@@ -35,6 +35,7 @@
 import hashlib, json, os, re, shutil, subprocess, time
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
+import gs_pil_compat  # noqa: F401  (фикс Image.ANTIALIAS для MoviePy)
 from moviepy.editor import (AudioClip, AudioFileClip, CompositeVideoClip, ImageClip,
                             VideoClip, VideoFileClip, vfx)
 

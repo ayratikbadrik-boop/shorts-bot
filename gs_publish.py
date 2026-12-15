@@ -312,7 +312,7 @@ def publish_vk(path, title, desc):
 
     wall_token = _pick_token("wall.get", owner_id=f"-{GROUP}", count=1)
     video_token = _pick_token("video.get", owner_id=f"-{GROUP}", count=1)
-    print(f"VK: стена — {'ключ сообщества' if wall_token == COMMUNITY_TOKEN else 'пользовательский токен'}, "
+    print(f"VK: чтение стены — {'ключ сообщества' if wall_token == COMMUNITY_TOKEN else 'пользовательский токен'}, "
           f"видео — {'ключ сообщества' if video_token == COMMUNITY_TOKEN else 'пользовательский токен'}")
 
     def _fetch_post(pid):
@@ -531,11 +531,40 @@ def publish_vk(path, title, desc):
         """Кому VK разрешает постить вложение. Профильный токен VK ID
         wall.post не даёт (error 1051) — варианты с ним оставлены только
         на крайний случай."""
-        variants = [("ключ сообщества", wall_token, 1)]
+        variants = []
+        seen = set()
+
+        def add(label, tok, from_group):
+            if not tok or (tok, from_group) in seen:
+                return
+            seen.add((tok, from_group))
+            variants.append((label, tok, from_group))
+
+        # Ключ сообщества пробуем первым и явно: wall_token мог быть
+        # выбран для чтения через VK ID и не подходит для wall.post (1051).
+        add("ключ сообщества", COMMUNITY_TOKEN, 1)
         if user_token:
-            variants.append(("пользовательский токен от группы", user_token, 1))
-            variants.append(("пользовательский токен от себя", user_token, 0))
+            add("пользовательский токен от группы", user_token, 1)
+            add("пользовательский токен от себя", user_token, 0)
         return variants
+
+    def _delete_post(pid):
+        """Удаляет пост с перебором доступных токенов."""
+        errors = []
+        tried = set()
+        for label, tok in (("ключ сообщества", COMMUNITY_TOKEN),
+                           ("пользовательский токен (чтение стены)", wall_token),
+                           ("пользовательский токен", user_token)):
+            if not tok or tok in tried:
+                continue
+            tried.add(tok)
+            try:
+                vk_api("wall.delete", tok, owner_id=f"-{GROUP}", post_id=pid)
+                return
+            except Exception as e:
+                errors.append(f"{label}: {str(e)[:120]}")
+        raise VkAmbiguous(
+            f"VK: пост без видео не удалось удалить: {'; '.join(errors)[:300]}")
 
     def _post_once(tok, from_group, attach=None):
         p = dict(owner_id=f"-{GROUP}", message=desc[:3900])
@@ -602,11 +631,10 @@ def publish_vk(path, title, desc):
         return
     print("VK: пост без плеера — ждём обработку и перепощиваем")
     try:
-        vk_api("wall.delete", wall_token, owner_id=f"-{GROUP}", post_id=pid)
-    except Exception as e:
-        print(f"VK: удалить пост без плеера не удалось ({str(e)[:120]})")
-        raise VkAmbiguous(
-            f"VK: пост без видео не удалось удалить: {str(e)[:150]}") from None
+        _delete_post(pid)
+    except VkAmbiguous as e:
+        print(f"VK: {e}")
+        raise
     if not _wait_processed(video_id, max_polls=12, interval=5):
         print("VK: обработка не завершилась — видео останется в разделе Видео")
         return "manual"

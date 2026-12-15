@@ -1,7 +1,5 @@
 # Ежемесячный аудит: pip-audit -r requirements.txt
 # Известные осознанные риски (см. комментарии ниже):
-#   pillow==9.5.0     — CVE-2024-28219 (ImageMath.eval; у нас не используется,
-#                       картинки приходят от Yandex ART, недоверенных данных в eval нет)
 #   torch==2.2.2+cpu  — стабильная версия, проверенная с silero_tts
 #                       (не «последняя» — пин осознанный)
 #   decorator==4.4.2  — moviepy 1.0.3 требует <5, иначе ResolutionImpossible
@@ -10,9 +8,10 @@
 #                       github.com/tomastimelock/still-motion (маленький, 34 КБ).
 #                       Fallback на ffmpeg zoompan вшит в gs_clips.py.
 #
-# ВАЖНО: связка pillow==9.5.0 + torch==2.2.2 работает на Python 3.10–3.11.
-# на 3.12 у Pillow 9.5.0 нет wheels — pip полезнет собирать из исходников
-# и, скорее всего, упадёт. Перед подъёмом версии Python сначала поднимите Pillow.
+# ВАЖНО: Pillow обновлён до 13.0.0 (закрывает 70+ CVE).
+# MoviePy 1.0.3 использует Image.ANTIALIAS, удалённый в Pillow 10+, —
+# совместимость обеспечивает gs_pil_compat.py, импортируемый до moviepy
+# в gs_captions/gs_clips/gs_quality/gs_utils.
 
 # PyTorch CPU — специфичная сборка +cpu есть только на PyTorch-индексе.
 # --extra-index-url ищет torch там, остальные пакеты — на PyPI. В логах
@@ -21,21 +20,11 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 # --- Runtime ядра ---
-requests==2.32.5
+requests==2.33.0
 numpy==1.26.4
-# Pillow строго <10: moviepy 1.0.3 использует Image.ANTIALIAS, удалён в Pillow 10.0.0.
-# 9.5.0 — последняя из ветки 9.x, выше не поднять без рефакторинга gs_thumbnail.py.
-#
-# ПУТЬ ОБНОВЛЕНИЯ до 10.3.0 (закрывает CVE-2024-28219):
-#   1) в gs_config.py ДО импорта moviepy добавить monkey-patch:
-#        import PIL.Image
-#        if not hasattr(PIL.Image, "ANTIALIAS"):
-#            PIL.Image.ANTIALIAS = PIL.Image.LANCZOS
-#   2) поднять pillow до >=10.3.0;
-#   3) прогнать пайплайн на одной теме, проверить, что обложки и субтитры
-#      рендерятся без ошибок.
-# Без monkey-patch moviepy 1.0.3 упадёт с AttributeError на resize.
-pillow==9.5.0
+# Pillow 13.0.0 закрывает все известные CVE из pip-audit.
+# Для MoviePy 1.0.3 оставлен shim Image.ANTIALIAS в gs_pil_compat.py.
+pillow==13.0.0
 moviepy==1.0.3
 imageio==2.31.6
 imageio-ffmpeg==0.4.9
@@ -121,6 +110,6 @@ python-dotenv>=1.0
 # (libsodium sealed box) через GitHub API. Без пакета шаг ротации упадёт
 # на ImportError — и VK_USER_REFRESH останется старым. Через ~30 дней
 # он истечёт, и автопостинг в VK начнёт падать (YouTube/Telegram уцелеют).
-# 1.5.0 — стабильный релиз, wheels под cp310/cp311/cp312 есть.
+# 1.6.2 — закрывает PYSEC-2026-1448/3002, wheels под cp310/cp311/cp312 есть.
 # Проверяется в шаге "Check critical deps" как модуль `nacl`.
-pynacl==1.5.0
+pynacl==1.6.2
