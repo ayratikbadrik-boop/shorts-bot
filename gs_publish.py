@@ -351,7 +351,35 @@ def publish_vk(path, title, desc):
                 return items
             # Пустой ответ одним токеном — пробуем остальные: другой токен
             # может видеть пост, который этот не видит.
-        if any_ok:
+
+        # wall.getById может быть недоступен для типа профиля (error 1051).
+        # Тогда проверяем пост через wall.get: он уже проверен выше
+        # _pick_token("wall.get", ...) и видит ту же стену.
+        wall_ok = False
+        for tok in tokens:
+            try:
+                w = vk_api("wall.get", tok, owner_id=f"-{GROUP}", count=100)
+            except VkApiError as e:
+                last_err = e
+                print(f"VK: wall.get — error {e.code}: {e.msg[:80]}")
+                if str(e.code) in ("5", "15", "27"):
+                    continue
+                break
+            except requests.RequestException as e:
+                last_err = e
+                print(f"VK: wall.get — сеть ({type(e).__name__})")
+                break
+            except RuntimeError as e:
+                last_err = e
+                print(f"VK: wall.get — ошибка ({type(e).__name__})")
+                break
+            wall_ok = True
+            wall_items = w.get("items") if isinstance(w, dict) else (w or [])
+            found = [it for it in wall_items if str(it.get("id")) == str(pid)]
+            if found:
+                print(f"VK: wall.getById не подтвердил, но wall.get нашёл пост {pid}")
+                return found
+        if any_ok or wall_ok:
             return []
         raise VkAmbiguous(
             f"VK: wall.getById не подтвердил пост {pid} "
@@ -810,8 +838,8 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
             # Видео уже загружено в рамках поста на стене (publish_vk).
             # Повторный video.save создал бы вторую копию ролика в группе.
             print("VK clip: ролик уже загружен для поста на стене — "
-                  "вторую копию не загружаю")
-            return "manual"
+                  "вторую копию не загружаю; отдельная загрузка не требуется")
+            return "ok"
         return publish_vk_manual(path, title, desc)
 
     upload_url = s["upload_url"]
