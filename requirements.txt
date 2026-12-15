@@ -26,7 +26,9 @@ numpy==1.26.4
 # Для MoviePy 1.0.3 оставлен shim Image.ANTIALIAS в gs_pil_compat.py.
 pillow==13.0.0
 moviepy==1.0.3
-imageio==2.31.6
+# 2.38.2: снят верхний предел pillow<10.1.0 (в 2.31.6 он конфликтует
+# с pillow 13). Требует Python >=3.11 — совпадает с workflow.
+imageio==2.38.2
 imageio-ffmpeg==0.4.9
 proglog==0.1.10
 # decorator 4.4.2 — moviepy 1.0.3 пинит decorator<5.0, с 5.x pip упадёт
