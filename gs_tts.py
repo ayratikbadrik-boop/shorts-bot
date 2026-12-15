@@ -28,7 +28,15 @@ def slow_wav(path):
         print(f"Замедление речи не удалось ({str(e)[:60]})")
 
 
-_SILERO_REPO = _clean_env("SILERO_REPO") or "snakers4/silero-models"
+_SILERO_DEFAULT_REPO = "snakers4/silero-models"
+# Пин коммита: torch.hub.load без ревизии исполняет код из master
+# (supply-chain RCE). При смене модели обновить SHA здесь и в workflow.
+_SILERO_PINNED_SHA = "e382298387332f2bf461fe6eadfde99104611b0c"
+_SILERO_REPO = _clean_env("SILERO_REPO") or _SILERO_DEFAULT_REPO
+if _SILERO_REPO.strip() == _SILERO_DEFAULT_REPO:
+    _SILERO_LOAD_SPEC = f"{_SILERO_REPO}:{_SILERO_PINNED_SHA}"
+else:
+    _SILERO_LOAD_SPEC = _SILERO_REPO
 
 _SILERO_FATAL_MARKERS = ("Repository Not Found", "404", "Cannot find",
                           "not a valid", "Repo id must be")
@@ -47,9 +55,9 @@ def get_silero(lang):
     if lang not in _silero_models:
         last_err = None
         for attempt in range(1, 4):
-            print(f"Загружаю модель Silero ({lang}) из {_SILERO_REPO} (попытка {attempt}/3)...")
+            print(f"Загружаю модель Silero ({lang}) из {_SILERO_LOAD_SPEC} (попытка {attempt}/3)...")
             try:
-                model, _ = torch.hub.load(_SILERO_REPO, "silero_tts", language=lang,
+                model, _ = torch.hub.load(_SILERO_LOAD_SPEC, "silero_tts", language=lang,
                                           speaker="v4_ru" if lang == "ru" else "v3_en",
                                           trust_repo=True)
                 last_err = None
@@ -59,7 +67,7 @@ def get_silero(lang):
                 last_err = msg
                 if any(m in msg for m in _SILERO_FATAL_MARKERS):
                     raise RuntimeError(
-                        f"Silero {lang}: {_SILERO_REPO} недоступен или неверен. "
+                        f"Silero {lang}: {_SILERO_LOAD_SPEC} недоступен или неверен. "
                         f"Проверьте vars.SILERO_REPO. Причина: {msg}") from None
                 if attempt < 3:
                     time.sleep(5)

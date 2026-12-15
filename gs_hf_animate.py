@@ -68,9 +68,11 @@ import logging
 import os
 import shutil
 import time
+import urllib.error
 import urllib.request
 from collections import OrderedDict
 from typing import Optional
+from urllib.parse import urlparse
 
 import httpx
 
@@ -552,15 +554,58 @@ class GradioHttpClient:
 
 # ------------------------------------------------------------- download
 
+_ALLOWED_DOWNLOAD_SUFFIXES = (".hf.space", ".huggingface.co", ".hf.co")
+_ALLOWED_DOWNLOAD_HOSTS = ("huggingface.co", "hf.co")
+
+
+def _is_allowed_download_url(url: str) -> bool:
+    """Только https и только домены HF: ответ Space не должен уводить
+    запрос (вместе с HF_TOKEN) на произвольный хост или file://."""
+    try:
+        p = urlparse(url)
+    except Exception:
+        return False
+    if p.scheme != "https":
+        return False
+    host = (p.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return host in _ALLOWED_DOWNLOAD_HOSTS or any(
+        host.endswith(s) for s in _ALLOWED_DOWNLOAD_SUFFIXES)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не даёт редиректу увести Authorization на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_allowed_download_url(newurl):
+            raise urllib.error.HTTPError(
+                newurl, code, "redirect to disallowed host", headers, fp)
+        newreq = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if newreq is not None:
+            old_host = (urlparse(req.full_url).hostname or "").lower()
+            new_host = (urlparse(newurl).hostname or "").lower()
+            if old_host != new_host:
+                newreq.remove_header("Authorization")
+        return newreq
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
 def _download_video(url: str, dst: str, token: str, retries: int = 2) -> Optional[str]:
     """Скачать mp4 по HTTP URL."""
+    if not _is_allowed_download_url(url):
+        log.warning("HF: отклонён download URL недопустимого хоста: %s",
+                    str(url)[:200])
+        return None
     tmp = dst + ".part"
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url)
             if token:
                 req.add_header("Authorization", f"Bearer {token}")
-            with urllib.request.urlopen(req, timeout=120) as r, \
+            with _SAFE_OPENER.open(req, timeout=120) as r, \
                     open(tmp, "wb") as f:
                 shutil.copyfileobj(r, f, length=1 << 20)
             if not _is_valid_mp4(tmp):
@@ -636,17 +681,11 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
                         type(e).__name__, str(e)[:200])
             return None
 
-    # Локальный путь (Space расшарил файл на диск runner'а) — копируем.
-    if os.path.exists(video_ref):
-        shutil.copy(video_ref, final_dst)
-        if _is_valid_mp4(final_dst):
-            return final_dst
-        log.warning("HF: скопированный файл не похож на mp4: %s", final_dst)
-        try:
-            os.remove(final_dst)
-        except OSError:
-            pass
-        return None
+    # Локальный путь от удалённого Space — подозрительно (может указывать
+    # на любой файл runner'а), не копируем. Видео должно прийти по URL
+    # разрешённого HF-хоста или data:.
+    log.warning("HF: локальный path из Space отклонён: %s", str(video_ref)[:200])
+    return None
 
     log.warning("HF: непонятный video_ref: %s", str(video_ref)[:120])
     return None

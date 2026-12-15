@@ -123,7 +123,9 @@ MUSIC_VOLUME = 0.10
 XF = 0.25
 ZOOM_AMOUNT = 0.08
 POP_VOLUME = 0.35
-WHOOSH_VOLUME = 0.20
+# WHOOSH_VOLUME задаётся в GitHub Variables (0.20); раньше константа
+# игнорировала env. Clamp 0..1, чтобы битое значение не ломало ffmpeg.
+WHOOSH_VOLUME = max(0.0, min(1.0, _safe_float("WHOOSH_VOLUME", "0.20")))
 CAPTION_WORDS = 4
 MAX_SCENE_DUR = 14.0
 VIEW_W, VIEW_H = 1080, 1920

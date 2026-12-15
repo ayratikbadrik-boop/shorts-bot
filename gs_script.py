@@ -32,7 +32,7 @@ import random
 import re
 
 from gs_api import gpt
-from gs_config import PROMPT_LIMIT, STYLES, USED_MEMORY
+from gs_config import MAX_TOTAL_SEC, PROMPT_LIMIT, STYLES, USED_MEMORY
 from gs_topics import _daypart_msk, _pick_fallback_topic, looks_like_refusal
 from gs_utils import plain_text
 
@@ -42,7 +42,13 @@ from gs_utils import plain_text
 #   120 слов → ~48 с речи + 2.4 с хвостов ≈ 50 с — запас до 60 с Shorts ~10 с.
 # Раньше (140 слов) ролик держался только обрезкой TTS по MAX_SCENE_DUR —
 # теперь обрезки нет, поэтому бюджет ужат.
-TOTAL_WORDS_BUDGET = (70, 120)
+#
+# Потолок считается от MAX_TOTAL_SEC (сейчас 58 с), а не «на глаз»:
+# консервативно ~2.05 слова/с + 6.5 с запаса на паузы, хвосты сцен,
+# кроссфейды и хвост-петлю. При старых 120 словах и MAX_TOTAL_SEC=58
+# медленная озвучка уже могла выйти за лимит, и gs_render резал голос.
+_MAX_WORDS_SAFE = int(max(0.0, MAX_TOTAL_SEC - 6.5) * 2.05)
+TOTAL_WORDS_BUDGET = (70, max(70, min(120, _MAX_WORDS_SAFE)))
 
 # Сцена короче 24 слов не сокращается — ниже и так некуда (минимум 22).
 _SHORTEN_MIN_WORDS = 24
@@ -715,7 +721,7 @@ def make_scenes_en(scenes):
     prompt = f"""Here is a kids' educational short video script (JSON):
 {ru}
 Translate it into simple, lively English for kids aged 6-12.
-Keep translations compact: the total should stay within ~{TOTAL_WORDS_BUDGET[1] * 1.2:.0f} words so the voiceover fits the 60-second limit.
+Keep translations compact: the total should stay within {TOTAL_WORDS_BUDGET[1]} words so the voiceover fits the {MAX_TOTAL_SEC}-second limit.
 "text" — dialogue of two speakers: first line is a short question (8-16 words), second line is a clear answer (16-24 words). Exactly 2 lines per scene, separated by a newline. In the LAST scene CTA must be "Subscribe for more amazing facts!".
 Remove any "+" stress markers.
 "prompt" — leave unchanged.
@@ -753,6 +759,13 @@ Return ONLY a JSON array of {len(scenes)} objects."""
         if not all(isinstance(s, dict) and isinstance(s.get("text"), str)
                    and s["text"].strip() for s in out):
             last_reason = "сцены без текста"
+            print(f"  EN-перевод: попытка {attempt + 1} — {last_reason}")
+            out = None
+            continue
+        en_words = _words_count(out)
+        if en_words > TOTAL_WORDS_BUDGET[1]:
+            last_reason = (f"{en_words} слов > лимита "
+                           f"{TOTAL_WORDS_BUDGET[1]} — перевод не влезает в лимит")
             print(f"  EN-перевод: попытка {attempt + 1} — {last_reason}")
             out = None
             continue

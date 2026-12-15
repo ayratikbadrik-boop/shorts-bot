@@ -251,6 +251,7 @@ def _post_with_retry(
     max_attempts: int = 3,
     timeout_per_attempt: int = 120,
     url_fallbacks: Optional[List[str]] = None,
+    payload_builder: Optional[Callable[[str], dict]] = None,
 ) -> Any:
     """POST с повторами и автоматическим fallback между эндпоинтами."""
     _check_credentials()
@@ -262,6 +263,9 @@ def _post_with_retry(
     for url_idx, current_url in enumerate(all_urls):
         is_fallback = url_idx > 0
         attempts_for_url = max_attempts if not is_fallback else 1
+        # У разных эндпоинтов разный формат тела: ai.api (OpenAI-style)
+        # против foundationModels/v1/completion (modelUri/messages[].text).
+        request_payload = payload_builder(current_url) if payload_builder else payload
         if is_fallback:
             print(f"  {label}: переключаюсь на резервный эндпоинт {current_url}")
 
@@ -279,7 +283,7 @@ def _post_with_retry(
                 r = requests.post(
                     current_url,
                     headers=HEADERS,
-                    json=payload,
+                    json=request_payload,
                     timeout=min(timeout_per_attempt, remaining),
                 )
                 if r.status_code == 200:
@@ -294,7 +298,11 @@ def _post_with_retry(
                         )
                         return result
                 elif 400 <= r.status_code < 500 and r.status_code != 429:
-                    raise RuntimeError(f"{label} HTTP {r.status_code}: {r.text[:300]}")
+                    # 4xx (кроме 429) на этом URL повторять бессмысленно, но
+                    # резервный эндпоинт может быть работоспособен — идём к нему.
+                    last_err = f"HTTP {r.status_code}: {r.text[:300]}"
+                    print(f"  {label}: {current_url} отклонил запрос — {last_err}")
+                    break
                 else:
                     last_err = f"HTTP {r.status_code}: {r.text[:200]}"
             except requests.RequestException as e:
@@ -328,11 +336,30 @@ def _post_with_retry(
 def _parse_gpt_response(
     r: requests.Response, strict_truncation: bool = False
 ) -> str:
+    """Парсит ответ OpenAI-style (ai.api) или нативный YandexGPT."""
     try:
         j = r.json()
-        content = j["choices"][0]["message"]["content"]
-        finish = j["choices"][0].get("finish_reason")
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+    except ValueError:
+        raise ValueError("HTTP 200, но невалидный ответ API")
+    content = None
+    finish = None
+    if isinstance(j, dict) and "choices" in j:
+        try:
+            content = j["choices"][0]["message"]["content"]
+            finish = j["choices"][0].get("finish_reason")
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ValueError("HTTP 200, но невалидный ответ API")
+    elif isinstance(j, dict) and "result" in j:
+        # Нативный YandexGPT: result.alternatives[0].message.text
+        try:
+            alt = j["result"]["alternatives"][0]
+            content = alt["message"]["text"]
+            status = str(alt.get("status") or "").upper()
+            if "TRUNCATED" in status:
+                finish = "length"
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ValueError("HTTP 200, но невалидный ответ API")
+    else:
         raise ValueError("HTTP 200, но невалидный ответ API")
     if content is None:
         raise ValueError("пришёл пустой ответ (content=null)")
@@ -389,7 +416,9 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
         "Content-Type": "application/json",
     }
     r: Optional[requests.Response] = None
-    for attempt in range(1, 4):
+    attempt = 0
+    while attempt < 3:
+        attempt += 1
         try:
             r = requests.post(HF_ROUTER_URL, headers=headers, json=payload, timeout=120)
         except requests.RequestException as e:
@@ -428,6 +457,9 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
         if r.status_code == 400 and "thinking" in payload:
             print("  HF GPT: 400 — бэкенд не принял thinking, повтор без него")
             payload.pop("thinking", None)
+            # Повтор без thinking не должен тратить одну из 3 попыток:
+            # иначе 400 на третьей попытке завершал цикл без запроса.
+            attempt -= 1
             continue
         raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {r.text[:300]}")
     raise RuntimeError(f"HF GPT: попытки кончились — {r.text[:200] if r is not None else 'нет ответа'}")
@@ -451,6 +483,25 @@ def _yandex_gpt(
             {"role": "user", "content": prompt},
         ],
     }
+    native_payload = {
+        "modelUri": f"gpt://{FOLDER}/yandexgpt-5.1",
+        "completionOptions": {
+            "stream": False,
+            "temperature": temperature,
+            "maxTokens": str(max_tokens),
+        },
+        "messages": [
+            {"role": "system", "text": system},
+            {"role": "user", "text": prompt},
+        ],
+    }
+
+    def _payload_for(url: str) -> dict:
+        # foundationModels/v1/completion не принимает OpenAI-формат:
+        # ему нужны modelUri/completionOptions/messages[].text.
+        if "/foundationModels/" in url:
+            return native_payload
+        return payload
 
     def _parser(r: requests.Response) -> str:
         return _parse_gpt_response(r, strict_truncation=strict_truncation)
@@ -461,6 +512,7 @@ def _yandex_gpt(
         label="YandexGPT",
         parser=_parser,
         url_fallbacks=_GPT_URL_FALLBACKS,
+        payload_builder=_payload_for,
     )
 
 
@@ -477,8 +529,16 @@ def gpt(
     GEN_BACKEND=yandex — только Yandex, поведение прежнее.
     """
     if GEN_BACKEND == "yandex":
-        return _yandex_gpt(system, prompt, max_tokens, temperature,
-                           strict_truncation=strict_truncation)
+        try:
+            return _yandex_gpt(system, prompt, max_tokens, temperature,
+                               strict_truncation=strict_truncation)
+        except Exception as e:
+            if not HF_TOKEN:
+                raise
+            print(f"  GPT: YandexGPT не ответил ({type(e).__name__}: "
+                  f"{str(e)[:120]}) — последний шанс: HF")
+            return _hf_gpt(system, prompt, max_tokens, temperature,
+                           strict_truncation)
     try:
         out = _hf_gpt(system, prompt, max_tokens, temperature, strict_truncation)
         return out
@@ -645,4 +705,16 @@ def _flux_safe(
         except Exception as e:
             err = str(e)
             print(f"  {label or 'кадр'}: попытка {idx}/3 ({p[:60]}…) — {err[:300]}")
+
+    # GEN_BACKEND=yandex отключает HF как основной путь, но при полном
+    # отказе ART HF-картинка лучше, чем остановка/заглушка.
+    if GEN_BACKEND == "yandex" and HF_TOKEN:
+        try:
+            full = _compose_prompt(scene_clean, master_clean, style_clean)
+            data = _hf_image(full)
+            print(f"  {label or 'кадр'}: ART не ответил — fallback HF image OK")
+            return data
+        except Exception as e:
+            print(f"  {label or 'кадр'}: fallback HF image не удался "
+                  f"({type(e).__name__}: {str(e)[:120]})")
     return None

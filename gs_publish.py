@@ -512,7 +512,11 @@ def publish_vk(path, title, desc):
 
     last_err = None
     pid = None
-    debug_no_attach = False
+    if (os.environ.get("VK_DEBUG_NO_ATTACH") or "").strip().lower() in (
+            "1", "true", "yes"):
+        # Флаг остался в GitHub Variables, но публиковать пост без видео —
+        # значит терять ролик и засчитывать его как успешный. Игнорируем.
+        print("VK: VK_DEBUG_NO_ATTACH игнорируется — пост без вложения не публикуется")
     for attempt in range(3):
         if attempt:
             if isinstance(last_err, VkApiError) and str(last_err.code) == "10":
@@ -546,23 +550,9 @@ def publish_vk(path, title, desc):
             last_err = e
             print(f"VK: wall.post попытка {attempt + 1}/3 — {str(e)[:120]}")
     if pid is None:
-        # Одноразовая диагностика: пост БЕЗ вложения изолирует виновника.
-        # Включается переменной репозитория VK_DEBUG_NO_ATTACH=1 (Variables).
-        if (os.environ.get("VK_DEBUG_NO_ATTACH") or "").strip().lower() in ("1", "true", "yes"):
-            print("VK: VK_DEBUG_NO_ATTACH включён — пробую пост без вложения")
-            try:
-                pid = _post_once(COMMUNITY_TOKEN, 1, attach=None)
-                debug_no_attach = True
-                print("VK: пост без вложения ПРОШЁЛ — виновник найден: вложение видео")
-            except Exception as e:
-                print(f"VK: пост без вложения тоже не прошёл ({str(e)[:120]})")
-        if pid is None:
-            raise RuntimeError(f"VK: wall.post не удался после 3 попыток ({str(last_err)[:150]})")
+        raise RuntimeError(f"VK: wall.post не удался после 3 попыток ({str(last_err)[:150]})")
 
     time.sleep(3)
-    if debug_no_attach:
-        print("VK: диагностика — пост без вложения оставлен как есть")
-        return
     try:
         check = vk_api("wall.getById", wall_token, posts=f"-{GROUP}_{pid}")
         items = check.get("items") if isinstance(check, dict) else (check or [])
@@ -637,6 +627,7 @@ def publish_vk_manual(path, title, desc):
         raise
 
     print("VK manual: видео в разделе Видео группы — пост опубликуйте вручную")
+    return "manual"
 
 
 def _vk_web_token(user_token):

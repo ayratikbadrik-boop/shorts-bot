@@ -16,8 +16,23 @@ def _load() -> dict:
     if not STATE_PATH.exists():
         return _empty()
     try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except Exception:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("state.json не объект")
+        return data
+    except Exception as e:
+        # Раньше битый state молча превращался в пустой: терялись
+        # published/cooldown, и следующий прогон мог опубликовать дубль.
+        # Сохраняем повреждённый файл для разбора и громко пишем в лог.
+        backup = STATE_PATH.with_name(STATE_PATH.name + ".corrupt")
+        try:
+            if STATE_PATH.exists():
+                os.replace(STATE_PATH, backup)
+            print(f"state: файл повреждён ({type(e).__name__}: {str(e)[:80]}) — "
+                  f"сохранён как {backup.name}, состояние начинается заново")
+        except OSError:
+            print(f"state: файл повреждён ({type(e).__name__}) — "
+                  f"не удалось сохранить копию")
         return _empty()
 
 

@@ -255,30 +255,86 @@ def _animate_batch(items, tmp, t_pipeline):
         return None, t_pipeline
 
     use_hf = (os.getenv("USE_HF_ANIM", "on") or "on").lower() == "on"
-    use_kaggle = bool(USE_KAGGLE)
+    use_kaggle_var = bool(USE_KAGGLE)
+    kaggle_creds = bool(
+        (os.getenv("KAGGLE_USERNAME") or "").strip()
+        and (os.getenv("KAGGLE_KEY") or "").strip()
+    )
+    # USE_KAGGLE=off в Variables не должен превращать сбой HF в тихую
+    # статику: если Kaggle-секреты есть, пробуем Kaggle как последний
+    # шанс. Без секретов animate_scenes_batch сразу бросит KaggleSkipped.
+    kaggle_fallback = use_kaggle_var or (use_hf and kaggle_creds)
 
-    if not use_hf and not use_kaggle:
+    if not use_hf and not use_kaggle_var:
         print(
             "Оживление отключено (USE_HF_ANIM=off, USE_KAGGLE=off) — "
             "все сцены останутся статичными"
         )
         return None, t_pipeline
 
+    result = [None] * len(items)
+
+    def _run_kaggle(indices):
+        nonlocal t_pipeline
+        sub = [items[i] for i in indices]
+        t_k = time.time()
+        paths = kaggle_animate_scenes_batch(sub, tmp) or []
+        paths = _upscale_anim(paths)
+        for idx, p in zip(indices, paths):
+            if p:
+                result[idx] = p
+        elapsed = time.time() - t_k
+        t_pipeline += elapsed
+        print(
+            f"Kaggle-батч занял {elapsed / 60:.1f} мин — "
+            f"бюджет пайплайна компенсирован"
+        )
+
+    def _kaggle_attempt(indices):
+        if not kaggle_fallback:
+            return
+        if not use_kaggle_var:
+            print(
+                "USE_KAGGLE=off, но Kaggle-секреты заданы — "
+                "использую Kaggle как fallback"
+            )
+        try:
+            _run_kaggle(indices)
+        except KaggleSkipped as e:
+            print(f"Kaggle: пропущен ({e})")
+        except Exception as e:
+            print(
+                f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]})"
+            )
+
     # ── Основной путь: Hugging Face ──────────────────────────
     if use_hf:
         print(f"Оживление: HF Space на {len(items)} кадров")
         t_k = time.time()
         try:
-            anim_paths = hf_animate_scenes_batch(items, tmp)
-            if anim_paths and any(anim_paths):
+            anim_paths = hf_animate_scenes_batch(items, tmp) or []
+            if any(anim_paths):
                 anim_paths = _upscale_anim(anim_paths)
+                for i, p in enumerate(anim_paths[:len(items)]):
+                    if p:
+                        result[i] = p
                 elapsed = time.time() - t_k
                 t_pipeline += elapsed
                 print(
                     f"HF-оживление заняло {elapsed / 60:.1f} мин — "
                     f"бюджет пайплайна компенсирован"
                 )
-                return anim_paths, t_pipeline
+                missing = [i for i in range(len(items)) if not result[i]]
+                if not missing:
+                    return result, t_pipeline
+                print(
+                    f"HF: оживлено {len(items) - len(missing)}/{len(items)} "
+                    f"сцен — остальные пробую Kaggle (fallback)"
+                )
+                # HF-время не должно съедать окно Kaggle — как и раньше.
+                t_pipeline = time.time()
+                _kaggle_attempt(missing)
+                return (result if any(result) else None), t_pipeline
             print("HF не дал анимаций — пробую Kaggle (fallback)")
         except HFAnimSkipped as e:
             print(f"HF: пропущен ({e}) — пробую Kaggle (fallback)")
@@ -292,30 +348,13 @@ def _animate_batch(items, tmp, t_pipeline):
         t_pipeline = time.time()
 
     # ── Fallback: Kaggle ─────────────────────────────────────
-    if use_kaggle:
+    if kaggle_fallback:
         print(
             f"Оживление: Kaggle-батч (fallback) на {len(items)} кадров — "
             f"один запуск ядра"
         )
-        t_k = time.time()
-        try:
-            anim_paths = kaggle_animate_scenes_batch(items, tmp)
-            if anim_paths and any(anim_paths):
-                anim_paths = _upscale_anim(anim_paths)
-                elapsed = time.time() - t_k
-                t_pipeline += elapsed
-                print(
-                    f"Kaggle-батч занял {elapsed / 60:.1f} мин — "
-                    f"бюджет пайплайна компенсирован"
-                )
-                return anim_paths, t_pipeline
-        except KaggleSkipped as e:
-            print(f"Kaggle: пропущен ({e})")
-        except Exception as e:
-            print(
-                f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]})"
-            )
-        return None, time.time()
+        _kaggle_attempt(list(range(len(items))))
+        return (result if any(result) else None), time.time()
 
     print(
         "Оживление: ни HF, ни Kaggle не дали анимаций — "
@@ -442,7 +481,8 @@ def main(dry_run: bool = False, stage: str = "all"):
         if topic is None:
             # 3 попытки не дали свежей темы — берём резервный список, чтобы
             # слот расписания не пропал. Редкий случай.
-            topic = candidate or _pick_fallback_topic(used)
+            # НЕ candidate: это мог быть повтор/шаблон/тема на кулдауне.
+            topic = _pick_fallback_topic(used) or candidate
             print("Тема: свежих вариантов нет за 3 попытки — беру резервную")
         print("Тема:", topic)
 
@@ -807,7 +847,16 @@ def main(dry_run: bool = False, stage: str = "all"):
 
         def _try_publish(name, fn, *args, **kwargs):
             try:
-                fn(*args, **kwargs)
+                res = fn(*args, **kwargs)
+                if res == "manual":
+                    # Видео загружено, но VK не принял shortVideo.* / wallpost:
+                    # публикация не завершена автоматически. Не пишем «OK»,
+                    # чтобы в логе и уведомлении не было ложного «всё вышло».
+                    print(
+                        f"{name}: ВРУЧНУЮ — видео загружено, но публикацию "
+                        f"нужно завершить в VK вручную"
+                    )
+                    return True
                 print(f"{name}: OK")
                 return True
             except PublishSkipped as e:
@@ -888,7 +937,10 @@ def main(dry_run: bool = False, stage: str = "all"):
         print(f"КРИТИЧНО: пайплайн упал — {type(e).__name__}: {e}")
         crashed = True
         mark_failed(run_id, current_stage, str(e))
-        notify_failure(run_id, current_stage, str(e))
+        try:
+            notify_failure(run_id, current_stage, str(e))
+        except Exception as ne:
+            log.exception("notify_failure упал: %s", ne)
     finally:
         for c in clips + clips_en:
             try:

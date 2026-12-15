@@ -405,6 +405,12 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
                 print(f"  кадр {i}: Alice ART отказал — рисую заглушку")
                 if not _placeholder_image(img_prompt, img_path):
                     Image.new("RGB", (PRE_CROP_W, PRE_CROP_H), (30, 40, 90)).save(img_path)
+                # Заглушка с текстом промта в готовом ролике — брак.
+                # Лучше упасть, чем публиковать такое.
+                raise RuntimeError(
+                    f"Кадр {i}: не удалось сгенерировать изображение "
+                    f"(ART/HF) — публиковать заглушку нельзя"
+                )
 
     with Image.open(img_path) as im:
         pil = im.convert("RGB")
@@ -449,11 +455,9 @@ def _prepare_audio(scene, i, tmp, lang):
             print(f"Сцена {i}: озвучка {raw_dur:.1f} с — сцена продлена до "
                   f"{dur:.1f} с под речь (без обрезки)")
     except Exception as e:
-        # КРИТИЧНО: сцена уходит в финал БЕЗ голоса (только музыка) —
-        # _wav_path=None, в аудио-микс сцена не попадёт. Прогон останется
-        # зелёным. Печатаем громко, чтобы при разборе лога сразу видеть.
-        print(f"!!! Сцена {i}: TTS упал ({type(e).__name__}: {str(e)[:100]}) — "
-              f"плейсхолдер 2.5 с ТИШИНЫ, сцена уйдёт в финал БЕЗ ГОЛОСА")
+        # Раньше здесь был плейсхолдер 2.5 с тишины, и ролик всё равно
+        # публиковался без голоса. Теперь это фатальная ошибка качества:
+        # оба TTS-бэкенда (Yandex → Silero) должны были отказать.
         if audio is not None:
             try: audio.close()
             except Exception: pass
@@ -461,10 +465,10 @@ def _prepare_audio(scene, i, tmp, lang):
             if p:
                 try: os.remove(p)
                 except Exception: pass
-        audio = AudioClip(lambda t: 0, duration=2.5, fps=44100)
-        timing_path = None
-        wav_path = None
-        dur = 2.5
+        raise RuntimeError(
+            f"Сцена {i}: TTS не удался ({type(e).__name__}: {str(e)[:100]}) — "
+            f"публиковать ролик без голоса нельзя"
+        ) from e
     return audio, wav_path, timing_path, dur
 
 

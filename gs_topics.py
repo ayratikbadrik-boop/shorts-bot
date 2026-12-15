@@ -92,7 +92,9 @@ def holiday_seed():
             except ValueError:
                 continue
         days = (dt - today).days
-        if days <= 0:
+        # HOLIDAY_WINDOW=1 должно включать и сам праздник (days == 0),
+        # иначе тема «вокруг праздника» в день праздника не выбирается.
+        if days < 0:
             continue
         if days > HOLIDAY_WINDOW:
             continue

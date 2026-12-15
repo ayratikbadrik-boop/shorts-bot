@@ -451,11 +451,17 @@ def assemble_and_render(clips, tmp, out_path):
         if MAX_TOTAL_SEC >= base_total:
             print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
                   f"отрезаю хвост петли")
+            total = MAX_TOTAL_SEC
         else:
-            print(f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} — "
-                  f"жёсткая обрезка (последняя сцена режется по "
-                  f"{MAX_TOTAL_SEC:.0f}-й секунде)")
-        total = MAX_TOTAL_SEC
+            # Раньше здесь молча обрезалась последняя сцена вместе с CTA и
+            # голосом. Обрезка голоса — брак: лучше остановить прогон, чем
+            # опубликовать ролик с оборванной речью.
+            raise RuntimeError(
+                f"Хронометраж {total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} с "
+                f"(сцены {base_total:.1f} с): голос и CTA не влезают без "
+                f"обрезки. Сократите сценарий — публиковать обрезанный "
+                f"ролик нельзя"
+            )
 
     music_path = os.path.join(tmp, "music.wav")
     make_music(total + 0.5, music_path)
