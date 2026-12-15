@@ -12,7 +12,7 @@
 
 import os, shutil, subprocess, time
 from PIL import Image
-from gs_clips import _cover_crop
+from gs_imaging import cover_crop
 from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
                        AUDIO_LOWPASS_HZ, LOOP_TAIL, MAX_TOTAL_SEC, MUSIC_DUCK,
                        MUSIC_VOLUME, POP_VOLUME, PROGRESS_HEIGHT, PROGRESS_MARGIN,
@@ -449,7 +449,7 @@ def assemble_and_render(clips, tmp, out_path):
                 with Image.open(first_img) as im:
                     pil0 = im.convert("RGB")
                 if pil0.size != (VIEW_W, VIEW_H):
-                    pil0 = _cover_crop(pil0, VIEW_W, VIEW_H)
+                    pil0 = cover_crop(pil0, VIEW_W, VIEW_H)
                 pil0.save(os.path.join(tmp, "loop_tail.png"))
                 tail_file, tail_fade = _make_tail(tmp)
                 print(f"Петля финала: кроссфейд в первый кадр (+{LOOP_TAIL:.1f} с)")

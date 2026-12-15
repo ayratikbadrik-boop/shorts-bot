@@ -20,6 +20,8 @@
 """
 import time
 
+from gs_redact import redact
+
 TOTAL_STEPS = 9
 
 _LINE = "─" * 60
@@ -115,5 +117,5 @@ class stage:
             ok(self.n, self.name, self.total, self.t0)
         else:
             fail(self.n, self.name, self.total,
-                 f"{exc_type.__name__}: {str(exc)[:150]}")
+                 redact(f"{exc_type.__name__}: {exc}")[:150])
         return False   # не глотаем исключение

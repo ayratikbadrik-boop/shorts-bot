@@ -47,8 +47,9 @@ except ImportError:
     print("still-motion не установлен — Ken Burns останется на ffmpeg zoompan")
 
 from gs_api import _flux_safe
-from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_captions,
+from gs_captions import (cta_overlay, hook_overlay, tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
+from gs_imaging import cover_crop as _cover_crop
 from gs_config import (ANSWER_TEASE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
                        PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN,
                        RENDER_FPS, VIEW_H, VIEW_W, ZOOM_AMOUNT)
@@ -197,17 +198,6 @@ def safe_videoclip(path, fallback_image=None, label="video"):
 
     clip.close = _safe_close
     return clip
-
-
-def _cover_crop(img, target_w, target_h):
-    scale = max(target_w / img.width, target_h / img.height)
-    new_w = max(target_w, int(round(img.width * scale)))
-    new_h = max(target_h, int(round(img.height * scale)))
-    if (new_w, new_h) != img.size:
-        img = img.resize((new_w, new_h), Image.LANCZOS)
-    left = (new_w - target_w) // 2
-    top = (new_h - target_h) // 2
-    return img.crop((left, top, left + target_w, top + target_h))
 
 
 def _zoompan_base_still_motion(img_path, dur, i, out_path):
@@ -510,7 +500,7 @@ def _tease_from_timing(timing_path, dur, tmp, lang, prefix):
         ratio = dur / ttotal
         t_start = traw[0] * ratio
         gap = (tpause + ttease) * ratio
-        return _tease_overlay(t_start, gap, tmp, lang, prefix), t_start, gap
+        return tease_overlay(t_start, gap, tmp, lang, prefix), t_start, gap
     except Exception as e:
         print(f"Тизер-плашка не собралась ({str(e)[:60]})")
         return None
@@ -545,12 +535,12 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
         overlays = _build_overlays(scene, i, tmp, dur, timing_path, lang, is_last)
         layers = [base, vignette_clip(dur, tmp)] + overlays
         if i == 0:
-            hook = _hook_overlay(scene["text"], dur, tmp, f"hook{i}",
+            hook = hook_overlay(scene["text"], dur, tmp, f"hook{i}",
                                  hook_text=scene.get("hook") if lang == "ru" else None)
             if hook:
                 layers.append(hook)
         if is_last:
-            cta = _cta_overlay(lang, dur, tmp)
+            cta = cta_overlay(lang, dur, tmp)
             if cta:
                 layers.append(cta)
         wm = watermark_clip(dur, tmp)
@@ -617,11 +607,11 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
                           f"{t_start:.2f}-{t_start + min(gap + 0.8, 2.2):.2f} с")
         layers = [anim, vignette_clip(dur, tmp)] + overlays
         if cap_index == 0:
-            hook = _hook_overlay(text, dur, tmp, hook_prefix, hook_text=hook_text)
+            hook = hook_overlay(text, dur, tmp, hook_prefix, hook_text=hook_text)
             if hook:
                 layers.append(hook)
         if is_last:
-            cta = _cta_overlay(lang, dur, tmp)
+            cta = cta_overlay(lang, dur, tmp)
             if cta:
                 layers.append(cta)
         wm = watermark_clip(dur, tmp)
@@ -636,22 +626,3 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
         if not ok:
             try: anim.close()
             except Exception: pass
-
-
-def make_progress_bar(dur, height=PROGRESS_HEIGHT, color=(255, 210, 0), margin=PROGRESS_MARGIN):
-    bottom = VIEW_H - height - margin
-
-    def make_rgb(t):
-        w = int(VIEW_W * min(1.0, max(0.0, t / max(0.001, dur))))
-        frame = np.zeros((height, VIEW_W, 3), dtype=np.uint8)
-        frame[:, :w] = color
-        return frame
-
-    def make_mask(t):
-        w = int(VIEW_W * min(1.0, max(0.0, t / max(0.001, dur))))
-        m = np.zeros((height, VIEW_W), dtype=np.float32)
-        m[:, :w] = 1.0
-        return m
-    return (VideoClip(make_rgb, duration=dur)
-            .set_mask(VideoClip(make_mask, ismask=True, duration=dur))
-            .set_position((0, bottom)))

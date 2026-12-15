@@ -4,6 +4,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from gs_redact import redact
+
 STATE_PATH = Path(os.getenv("STATE_PATH", "state.json"))
 TOPIC_COOLDOWN_DAYS = int(os.getenv("TOPIC_COOLDOWN_DAYS", "7"))
 
@@ -28,7 +30,7 @@ def _load() -> dict:
         try:
             if STATE_PATH.exists():
                 os.replace(STATE_PATH, backup)
-            print(f"state: файл повреждён ({type(e).__name__}: {str(e)[:80]}) — "
+            print(f"state: файл повреждён ({type(e).__name__}: {redact(str(e))[:80]}) — "
                   f"сохранён как {backup.name}, состояние начинается заново")
         except OSError:
             print(f"state: файл повреждён ({type(e).__name__}) — "
@@ -49,7 +51,7 @@ def _save(state: dict) -> None:
             os.fsync(f.fileno())
         os.replace(tmp, STATE_PATH)
     except OSError as e:
-        print(f"state: не удалось сохранить ({type(e).__name__}: {str(e)[:80]})")
+        print(f"state: не удалось сохранить ({type(e).__name__}: {redact(str(e))[:80]})")
         try:
             if tmp.exists():
                 tmp.unlink()
@@ -95,7 +97,7 @@ def mark_failed(run_id: str, stage: str, error: str) -> None:
     state.setdefault("failed", []).append({
         "run_id": run_id,
         "stage": stage,
-        "error": str(error)[:2000],
+        "error": redact(str(error))[:2000],
         "ts": datetime.now(timezone.utc).isoformat(),
     })
     state["failed"] = state["failed"][-200:]

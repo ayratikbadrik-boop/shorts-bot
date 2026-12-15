@@ -17,6 +17,8 @@
 import json, mimetypes, os, re, time
 import requests
 from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MADE_FOR_KIDS
+from gs_env import env_int
+from gs_redact import redact
 
 # Способ публикации в VK:
 # "wall"   — пост на стене (по умолчанию);
@@ -29,14 +31,10 @@ VK_MODE = (os.environ.get("VK_MODE") or "wall").strip().lower()
 def _env_int(name, default):
     # FIX: убраны кавычки/пробелы — как в gs_config._clean_env.
     # Раньше VK_PROCESSING_POLLS='"24"' парсился как дефолт с ложным WARN.
-    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        print(f"{name}={raw!r} не int — использую {default}")
-        return default
+    return env_int(
+        name, default,
+        on_invalid=lambda raw: print(f"{name}={raw!r} не int — использую {default}"),
+    )
 
 
 class VkApiError(RuntimeError):
@@ -156,7 +154,7 @@ def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
                 media_body=MediaFileUpload(thumb_path, mimetype=mime)).execute(num_retries=3)
             print("YouTube: обложка установлена")
         except Exception as e:
-            print(f"YouTube: обложка не установилась ({str(e)[:140]})")
+            print(f"YouTube: обложка не установилась ({redact(str(e))[:140]})")
 
 
 def vk_api(method, token, **p):
@@ -171,13 +169,13 @@ def vk_api(method, token, **p):
         j = r.json()
     except ValueError:
         r.raise_for_status()
-        raise RuntimeError(f"VK {method}: ответ не JSON: {r.text[:200]}") from None
+        raise RuntimeError(f"VK {method}: ответ не JSON: {redact(r.text[:200])}") from None
     if "error" in j:
         err = j["error"]
         if isinstance(err, dict):
             raise VkApiError(method, err.get("error_code", "?"),
                              str(err.get("error_msg", ""))[:200])
-        raise RuntimeError(f"VK {method}: {str(err)[:200]}")
+        raise RuntimeError(f"VK {method}: {redact(str(err))[:200]}")
     if r.status_code >= 500:
         # 5xx без VK-ошибки — это LB/прокси, не наш метод
         r.raise_for_status()
@@ -227,17 +225,17 @@ def vk_refresh_user_token():
         r.raise_for_status()
         j = r.json()
     except (requests.RequestException, ValueError) as e:
-        print(f"VK: refresh токена не удался ({str(e)[:120]}) — используем VK_USER_TOKEN как есть")
+        print(f"VK: refresh токена не удался ({type(e).__name__}) — используем VK_USER_TOKEN как есть")
         return None
     if j.get("error"):
-        print(f"VK: refresh токена отклонён: {str(j.get('error_description') or j)[:200]}")
+        print(f"VK: refresh токена отклонён: {str(j.get('error_description'))[:200]}")
         # Запоминаем провал: второй вызов в этом прогоне повторять запрос
         # с тем же отвергнутым токеном не должен.
         _refresh_cache["failed"] = True
         return None
     new_access = j.get("access_token")
     if not new_access:
-        print(f"VK: в ответе refresh нет access_token: {str(j)[:200]}")
+        print(f"VK: в ответе refresh нет access_token; ключи ответа: {sorted(j.keys())}")
         return None
     print("VK: токен VK ID обновлён по refresh_token")
     _access_cache["token"] = new_access
@@ -258,7 +256,7 @@ def vk_refresh_user_token():
                   "секрет VK_USER_REFRESH. Если этот шаг не сработает — следующий "
                   "запуск потребует повторной авторизации VK ID.")
         except OSError as e:
-            print(f"!!! НОВЫЙ refresh_token записать не удалось ({str(e)[:80]}). "
+            print(f"!!! НОВЫЙ refresh_token записать не удалось ({redact(str(e))[:80]}). "
                   "Старый уже недействителен — следующий запуск потребует повторной авторизации.")
     return new_access
 
@@ -301,7 +299,7 @@ def publish_vk(path, title, desc):
                 # 5 — токен не принят, 15 — нет прав, 27 — метод недоступен
                 # с авторизацией сообщества. Все три не фатальны: пробуем
                 # следующий токен.
-                if str(e.code) in ("5", "15", "27"):
+                if str(e.code) in ("5", "15", "27", "1051"):
                     continue
                 break
             except requests.RequestException:
@@ -334,7 +332,7 @@ def publish_vk(path, title, desc):
             except VkApiError as e:
                 last_err = e
                 print(f"VK: wall.getById — error {e.code}: {e.msg[:80]}")
-                if str(e.code) in ("5", "15", "27"):
+                if str(e.code) in ("5", "15", "27", "1051"):
                     continue
                 break
             except requests.RequestException as e:
@@ -439,16 +437,16 @@ def publish_vk(path, title, desc):
             r.raise_for_status()
         except requests.HTTPError as e:
             raise RuntimeError(
-                f"VK: загрузка отклонена {r.status_code}: {r.text[:300]}") from e
+                f"VK: загрузка отклонена {r.status_code}: {redact(r.text[:300])}") from e
         try:
             j = r.json()
         except ValueError:
             raise VkAmbiguous("VK: загрузка вернула не JSON")
         if isinstance(j, dict) and j.get("error"):
-            raise VkAmbiguous(f"VK: загрузка не удалась: {str(j)[:300]}")
+            raise VkAmbiguous(f"VK: загрузка не удалась: {redact(str(j))[:300]}")
         video_id = save.get("video_id") or (j.get("video_id") if isinstance(j, dict) else None)
         if not video_id:
-            raise VkAmbiguous(f"VK: нет video_id: {str(j)[:300]}")
+            raise VkAmbiguous(f"VK: нет video_id: {redact(str(j))[:300]}")
         print(f"VK: видео загружено (video_id={video_id})")
         return video_id
 
@@ -475,11 +473,11 @@ def publish_vk(path, title, desc):
                     # Полная карточка видео на первом опросе: privacy, status,
                     # can_* — по ней видно, в каком состоянии VK считает ролик.
                     if poll == 0:
-                        try:
-                            dump = json.dumps(item, ensure_ascii=False, default=str)
-                            print(f"VK: видео (полная карточка): {dump[:900]}")
-                        except Exception:
-                            pass
+                        fields = ("id", "owner_id", "title", "processing",
+                                  "privacy", "duration")
+                        card = {k: item.get(k) for k in fields if k in item}
+                        print(f"VK: видео (карточка): "
+                              f"{json.dumps(card, ensure_ascii=False, default=str)[:500]}")
                     print(f"VK: видео на проверке #{poll + 1}/{max_polls}: "
                           f"processing={item.get('processing')} "
                           f"title={str(item.get('title') or '')[:60]}")
@@ -488,7 +486,7 @@ def publish_vk(path, title, desc):
             except VkApiError as e:
                 print(f"VK: проверка #{poll + 1}/{max_polls} — VkApiError {e.code}: {e.msg[:80]}")
             except requests.RequestException as e:
-                print(f"VK: проверка #{poll + 1}/{max_polls} — сеть: {str(e)[:80]}")
+                print(f"VK: проверка #{poll + 1}/{max_polls} — сеть: {redact(str(e))[:80]}")
             if poll + 1 < max_polls:
                 time.sleep(interval)
         print(f"VK: обработка не завершилась за {max_polls * interval} с")
@@ -527,7 +525,7 @@ def publish_vk(path, title, desc):
     except (RuntimeError, requests.RequestException) as e:
         if isinstance(e, requests.RequestException) and upload_started:
             raise VkAmbiguous("VK: сеть во время загрузки — статус неизвестен")
-        print(f"VK: wallpost=1 не удался ({str(e)[:120]}) — перехожу к ручной публикации")
+        print(f"VK: wallpost=1 не удался ({redact(str(e))[:120]}) — перехожу к ручной публикации")
 
     try:
         upload_started = False
@@ -590,7 +588,7 @@ def publish_vk(path, title, desc):
                 vk_api("wall.delete", tok, owner_id=f"-{GROUP}", post_id=pid)
                 return
             except Exception as e:
-                errors.append(f"{label}: {str(e)[:120]}")
+                errors.append(f"{label}: {redact(str(e))[:120]}")
         raise VkAmbiguous(
             f"VK: пост без видео не удалось удалить: {'; '.join(errors)[:300]}")
 
@@ -603,7 +601,9 @@ def publish_vk(path, title, desc):
         resp = vk_api("wall.post", tok, **p)
         pid = resp.get("post_id")
         if not pid:
-            raise RuntimeError(f"VK: wall.post не вернул post_id: {str(resp)[:200]}")
+            raise RuntimeError(
+                f"VK: wall.post не вернул post_id: {redact(str(resp))[:200]}"
+            )
         print("VK: видео опубликовано на стене группы")
         return pid
 
@@ -632,10 +632,10 @@ def publish_vk(path, title, desc):
                 except VkApiError as e:
                     if _denied15(e):
                         raise
-                    print(f"VK: wall.post [{label}] — {str(e)[:120]}")
+                    print(f"VK: wall.post [{label}] — {redact(str(e))[:120]}")
                     last_err = e
                 except requests.RequestException as e:
-                    print(f"VK: wall.post [{label}] — сеть: {str(e)[:80]}")
+                    print(f"VK: wall.post [{label}] — сеть: {redact(str(e))[:80]}")
                     last_err = e
             if pid:
                 break
@@ -645,7 +645,7 @@ def publish_vk(path, title, desc):
                     "VK: ни один токен не имеет права на пост (error 15). "
                     "Выдайте ключу сообщества право на стену") from None
             last_err = e
-            print(f"VK: wall.post попытка {attempt + 1}/3 — {str(e)[:120]}")
+            print(f"VK: wall.post попытка {attempt + 1}/3 — {redact(str(e))[:120]}")
     if pid is None:
         raise RuntimeError(f"VK: wall.post не удался после 3 попыток ({str(last_err)[:150]})")
 
@@ -669,7 +669,7 @@ def publish_vk(path, title, desc):
     try:
         new_pid = _post_once(COMMUNITY_TOKEN, 1, attachment)
     except Exception as e:
-        print(f"VK: перепост не удался ({str(e)[:120]}) — видео в разделе Видео")
+        print(f"VK: перепост не удался ({redact(str(e))[:120]}) — видео в разделе Видео")
         return "manual"
     time.sleep(3)
     items = _fetch_post(new_pid)
@@ -725,7 +725,10 @@ def publish_vk_manual(path, title, desc):
             j = {}
         vid = ((j.get("video_id") if isinstance(j, dict) else None) or vid)
         if not vid:
-            raise VkAmbiguous(f"VK manual: загрузка прошла, но video_id не найден: {str(j)[:200]}")
+            raise VkAmbiguous(
+                f"VK manual: загрузка прошла, но video_id не найден: "
+                f"{redact(str(j))[:200]}"
+            )
         print(f"VK manual: видео загружено (video_id={vid}) — https://vk.com/video-{GROUP}_{vid}")
     except VkAmbiguous:
         raise
@@ -765,10 +768,10 @@ def _vk_web_token(user_token):
         if tok:
             print("VK clip: веб-токен получен")
         else:
-            print(f"VK clip: веб-токен не получен: {r.text[:150]}")
+            print(f"VK clip: веб-токен не получен: {redact(r.text[:150])}")
         return tok or None
     except requests.RequestException as e:
-        print(f"VK clip: обмен на веб-токен упал ({type(e).__name__}: {str(e)[:100]})")
+        print(f"VK clip: обмен на веб-токен упал ({type(e).__name__}: {redact(str(e))[:100]})")
         return None
 
 
@@ -837,9 +840,14 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
         if not manual_fallback:
             # Видео уже загружено в рамках поста на стене (publish_vk).
             # Повторный video.save создал бы вторую копию ролика в группе.
+            # Это НЕ подтверждённая публикация клипа и НЕ ручной режим —
+            # отдельная загрузка просто не нужна. PublishSkipped в
+            # _try_publish даст "skipped" и не засчитает тему как
+            # опубликованную (важно, если пост на стене был ambiguous/manual).
             print("VK clip: ролик уже загружен для поста на стене — "
                   "вторую копию не загружаю; отдельная загрузка не требуется")
-            return "ok"
+            raise PublishSkipped(
+                "VK clip: ролик уже на стене — отдельная загрузка не требуется")
         return publish_vk_manual(path, title, desc)
 
     upload_url = s["upload_url"]
@@ -860,7 +868,10 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
             j = {}
         video_id = ((j.get("video_id") if isinstance(j, dict) else None) or video_id)
         if not video_id:
-            raise VkAmbiguous(f"VK clip: загрузка прошла, но video_id не найден: {str(j)[:200]}")
+            raise VkAmbiguous(
+                f"VK clip: загрузка прошла, но video_id не найден: "
+                f"{redact(str(j))[:200]}"
+            )
         print("VK clip: файл загружен")
     except VkAmbiguous:
         raise
@@ -878,7 +889,7 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
                 return fn()
             except Exception as e:
                 last = e
-                print(f"VK clip: попытка {i + 1}/{attempts} — {str(e)[:100]}")
+                print(f"VK clip: попытка {i + 1}/{attempts} — {redact(str(e))[:100]}")
                 if i + 1 < attempts:
                     time.sleep(delay)
         raise last
@@ -891,7 +902,7 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
         (ambiguous), тоже без повторной загрузки.
         """
         if isinstance(e, VkApiError):
-            print(f"VK clip: shortVideo.{stage} отклонён ({str(e)[:120]}) — "
+            print(f"VK clip: shortVideo.{stage} отклонён ({redact(str(e))[:120]}) — "
                   "видео загружено, публикацию завершите вручную")
             return "manual"
         raise VkAmbiguous(
@@ -974,4 +985,4 @@ def send_tg(path, caption):
         raise RuntimeError("Telegram: ответ не JSON")
     res = j.get("result") or {}
     if not j.get("ok") or not (res.get("video") or res.get("document")):
-        raise RuntimeError(f"Telegram: {str(j)[:300]}")
+        raise RuntimeError(f"Telegram: {redact(str(j))[:300]}")

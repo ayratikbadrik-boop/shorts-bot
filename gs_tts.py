@@ -9,6 +9,7 @@ from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        YANDEX_VOICE_EN, YANDEX_VOICE_EN2, YANDEX_VOICE_RU,
                        YANDEX_VOICE_RU2, _clean_env)
 from gs_utils import dialogue_lines
+from gs_redact import redact
 
 
 def slow_wav(path):
@@ -25,7 +26,7 @@ def slow_wav(path):
         else:
             print("Замедление речи не удалось")
     except Exception as e:
-        print(f"Замедление речи не удалось ({str(e)[:60]})")
+        print(f"Замедление речи не удалось ({redact(str(e))[:60]})")
 
 
 _SILERO_DEFAULT_REPO = "snakers4/silero-models"
@@ -60,6 +61,12 @@ def _resolve_silero_load_spec(repo_raw, sha_raw=""):
     if not _SILERO_REPO_RE.match(repo):
         return "", (f"SILERO_REPO={repo!r}: ожидается owner/name "
                     f"(или owner/name:<40 hex SHA>)")
+    if repo != _SILERO_DEFAULT_REPO:
+        # Runtime-allowlist: prefetch-шаг в workflow тоже разрешает только
+        # snakers4/silero-models. Иначе переменная Actions могла бы подсунуть
+        # произвольный torch.hub-репозиторий в job со всеми секретами.
+        return "", (f"SILERO_REPO={repo!r}: разрешён только "
+                    f"{_SILERO_DEFAULT_REPO} (пин {_SILERO_PINNED_SHA})")
     if repo == _SILERO_DEFAULT_REPO:
         if sha and sha != _SILERO_PINNED_SHA:
             return "", (f"SILERO_REPO={_SILERO_DEFAULT_REPO} запинен на "
@@ -302,7 +309,7 @@ def _yandex_synthesize(api_key, folder_id, text, voice, lang="ru", sample_rate=4
     }
     r = requests.post(url, headers=headers, data=data, timeout=60)
     if r.status_code != 200:
-        raise RuntimeError(f"SpeechKit HTTP {r.status_code}: {r.text[:300]}")
+        raise RuntimeError(f"SpeechKit HTTP {r.status_code}: {redact(r.text[:300])}")
     pcm = np.frombuffer(r.content, dtype=np.int16)
     if len(pcm) < 100:
         raise RuntimeError(f"SpeechKit вернул пустой/слишком короткий звук "
@@ -345,7 +352,7 @@ def _tts_yandex(text, path, timing_path=None, lang="ru"):
                 if attempt == 1:
                     return idx, None, e
                 print(f"SpeechKit: попытка {attempt + 1} не удалась "
-                      f"({str(e)[:80]}), retry через 1 с...")
+                      f"({redact(str(e))[:80]}), retry через 1 с...")
                 time.sleep(1)
         return idx, None, RuntimeError("SpeechKit: unreachable")
 
@@ -414,7 +421,7 @@ def tts(text, path, timing_path=None, lang="ru"):
             if idx + 1 >= len(order):
                 break
             print(f"TTS: {backend} не сработал ({type(e).__name__}: "
-                  f"{str(e)[:100]}) — переключаюсь на {order[idx + 1]}")
+                  f"{redact(str(e))[:100]}) — переключаюсь на {order[idx + 1]}")
             for p in (path, timing_path):
                 if p and os.path.exists(p):
                     try:
@@ -464,7 +471,7 @@ def trim_wav_edges(path, threshold=0.008, keep=0.06):
             w.writeframes(data[start:end].astype("<i2").tobytes())
         os.replace(out, path)
     except Exception as e:
-        print(f"Обрезка тишины не удалась ({str(e)[:60]})")
+        print(f"Обрезка тишины не удалась ({redact(str(e))[:60]})")
 
 
 # ---------- самопроверка (python gs_tts.py --self-test) ----------
@@ -483,8 +490,8 @@ def _self_test_silero_spec(verbose=True):
         (f"{_SILERO_DEFAULT_REPO}:{sha_a}", "", True, ""),
         (_SILERO_DEFAULT_REPO, sha_a, True, ""),
         ("owner/name", "", True, ""),
-        (f"owner/name:{sha_a}", "", False, f"owner/name:{sha_a}"),
-        ("owner/name", sha_a, False, f"owner/name:{sha_a}"),
+        (f"owner/name:{sha_a}", "", True, ""),
+        ("owner/name", sha_a, True, ""),
         ("owner/name", "abc123", True, ""),
         (f"owner/name:{sha_a}", sha_b, True, ""),
         ("owner/name:nothex", "", True, ""),

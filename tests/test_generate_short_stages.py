@@ -1,0 +1,915 @@
+# -*- coding: utf-8 -*-
+import contextlib
+import io
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from tests._stubs import install_moviepy_stub  # noqa: E402
+install_moviepy_stub()
+
+import generate_short  # noqa: E402
+
+
+class _FakeClip:
+    def __init__(self):
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+@contextlib.contextmanager
+def _patch_generate_short(attrs):
+    with contextlib.ExitStack() as stack:
+        patched = {}
+        for name, value in attrs.items():
+            if "." in name:
+                obj_name, attr = name.split(".", 1)
+                target = getattr(generate_short, obj_name)
+            else:
+                target = generate_short
+                attr = name
+            patched[name] = stack.enter_context(
+                mock.patch.object(target, attr, value)
+            )
+        yield patched
+
+
+@contextlib.contextmanager
+def _publish_patches(**overrides):
+    defaults = {
+        "publish_vk": mock.Mock(return_value="ok"),
+        "publish_vk_clip": mock.Mock(return_value="ok"),
+        "upload_youtube": mock.Mock(return_value="ok"),
+        "send_tg": mock.Mock(return_value="ok"),
+        "mark_published": mock.Mock(),
+        "notify_success": mock.Mock(),
+        "log": mock.MagicMock(),
+        "COMMUNITY_TOKEN": "community-token",
+        "USER_TOKEN": "user-token",
+        "TG": "bot-token",
+        "TG_CHAT": "chat-id",
+        "VK_MODE": "wall",
+    }
+    defaults.update(overrides)
+    with _patch_generate_short(defaults) as patched:
+        yield patched
+
+
+class TestCheckSecrets(unittest.TestCase):
+    def test_empty_secrets_raise(self):
+        with _patch_generate_short({
+            "YA_API_KEY": "",
+            "FOLDER": "",
+            "log": mock.MagicMock(),
+        }) as p:
+            with self.assertRaises(RuntimeError) as ctx:
+                generate_short._check_secrets()
+        self.assertEqual(
+            str(ctx.exception),
+            "не заданы секреты: YANDEX_API_KEY, YANDEX_FOLDER_ID",
+        )
+        p["log"].error.assert_called_once()
+
+    def test_only_missing_secret_is_reported(self):
+        with _patch_generate_short({
+            "YA_API_KEY": "key",
+            "FOLDER": "",
+            "log": mock.MagicMock(),
+        }):
+            with self.assertRaises(RuntimeError) as ctx:
+                generate_short._check_secrets()
+        self.assertEqual(str(ctx.exception), "не заданы секреты: YANDEX_FOLDER_ID")
+
+    def test_present_secrets_do_not_raise(self):
+        with _patch_generate_short({
+            "YA_API_KEY": "key",
+            "FOLDER": "folder",
+        }):
+            generate_short._check_secrets()
+
+
+class TestEarlyExitCode(unittest.TestCase):
+    def test_empty_scenes_exit_1_without_other_checks(self):
+        with _patch_generate_short({
+            "log": mock.MagicMock(),
+            "is_published": mock.Mock(),
+            "topic_on_cooldown": mock.Mock(),
+        }) as p:
+            code = generate_short._early_exit_code("run", "Тема", [], "all")
+        self.assertEqual(code, 1)
+        p["is_published"].assert_not_called()
+        p["topic_on_cooldown"].assert_not_called()
+        p["log"].error.assert_called_once_with(
+            "сценарий пуст — нечего рендерить"
+        )
+
+    def test_already_published_exit_0(self):
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=True),
+            "topic_on_cooldown": mock.Mock(),
+        }) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            code = generate_short._early_exit_code(
+                "run1", "Тема", [{"text": "a"}], "all"
+            )
+        self.assertEqual(code, 0)
+        p["topic_on_cooldown"].assert_not_called()
+        self.assertIn("[skip] run run1 уже опубликован", out.getvalue())
+
+    def test_cooldown_exit_0(self):
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=False),
+            "topic_on_cooldown": mock.Mock(return_value=True),
+        }), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = generate_short._early_exit_code(
+                "run2", "Тема", [{"text": "a"}], "all"
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("[skip] тема «Тема» была недавно", out.getvalue())
+
+    def test_script_stage_exit_0_with_banner(self):
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=False),
+            "topic_on_cooldown": mock.Mock(return_value=False),
+            "gs_progress": mock.MagicMock(),
+        }) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            code = generate_short._early_exit_code(
+                "run3", "Тема", [{"text": "a"}, {"text": "b"}], "script"
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("[stage=script] сценарий готов, выхожу", out.getvalue())
+        p["gs_progress"].banner.assert_called_once_with(
+            [
+                "СЦЕНАРИЙ ГОТОВ",
+                "Тема: Тема",
+                "Сцен: 2",
+                "stage=script — рендер и публикация пропущены",
+            ],
+            emoji="📝",
+        )
+
+    def test_render_stage_continues(self):
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=False),
+            "topic_on_cooldown": mock.Mock(return_value=False),
+        }):
+            code = generate_short._early_exit_code(
+                "run4", "Тема", [{"text": "a"}], "all"
+            )
+        self.assertIsNone(code)
+
+
+class TestPipelineBudget(unittest.TestCase):
+    def test_default_minimum_and_garbage(self):
+        cases = [
+            (None, 1800),
+            ("", 1800),
+            ("abc", 1800),
+            ("5", 120),
+            ("0", 120),
+            ("120", 120),
+            ("900", 900),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {}, clear=False):
+                if raw is None:
+                    os.environ.pop("PIPELINE_BUDGET_SEC", None)
+                else:
+                    os.environ["PIPELINE_BUDGET_SEC"] = raw
+                self.assertEqual(generate_short._pipeline_budget_sec(), expected)
+
+
+class TestTryPublish(unittest.TestCase):
+    def setUp(self):
+        self.st = generate_short._RunState(topic="Тема", run_id="run")
+        self.log_patch = mock.patch.object(
+            generate_short, "log", mock.MagicMock()
+        )
+        self.log = self.log_patch.start()
+        self.addCleanup(self.log_patch.stop)
+
+    def test_ok_passes_args_and_kwargs(self):
+        fn = mock.Mock(return_value="ok")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            status = generate_short._try_publish(
+                self.st, "VK", fn, "arg", flag=True
+            )
+        self.assertEqual(status, "ok")
+        fn.assert_called_once_with("arg", flag=True)
+        self.assertEqual(self.st.failures, [])
+        self.assertEqual(self.st.manual_publications, [])
+        self.assertEqual(self.st.ambiguous_publications, [])
+        self.assertIn("VK: OK", out.getvalue())
+
+    def test_non_manual_return_is_ok(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            status = generate_short._try_publish(
+                self.st, "VK", lambda: None
+            )
+        self.assertEqual(status, "ok")
+
+    def test_manual(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            status = generate_short._try_publish(
+                self.st, "VK", mock.Mock(return_value="manual")
+            )
+        self.assertEqual(status, "manual")
+        self.assertEqual(self.st.manual_publications, ["VK"])
+        self.assertEqual(self.st.failures, [])
+        self.assertIn("ВРУЧНУЮ", out.getvalue())
+
+    def test_ambiguous(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            status = generate_short._try_publish(
+                self.st, "VK",
+                mock.Mock(side_effect=generate_short.VkAmbiguous("таймаут")),
+            )
+        self.assertEqual(status, "ambiguous")
+        self.assertEqual(self.st.ambiguous_publications, ["VK"])
+        self.assertEqual(self.st.manual_publications, [])
+        self.assertEqual(self.st.failures, [])
+        self.assertIn("НЕЯСНО", out.getvalue())
+
+    def test_skipped(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            status = generate_short._try_publish(
+                self.st, "Telegram",
+                mock.Mock(side_effect=generate_short.PublishSkipped("нет токена")),
+            )
+        self.assertEqual(status, "skipped")
+        self.assertEqual(self.st.failures, [])
+        self.assertEqual(self.st.manual_publications, [])
+        self.assertEqual(self.st.ambiguous_publications, [])
+        self.assertIn("Telegram: пропущено — нет токена", out.getvalue())
+
+    def test_failed(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            status = generate_short._try_publish(
+                self.st, "VK", mock.Mock(side_effect=RuntimeError("boom"))
+            )
+        self.assertEqual(status, "failed")
+        self.assertEqual(self.st.failures, ["VK: boom"])
+        self.assertEqual(self.st.manual_publications, [])
+        self.assertEqual(self.st.ambiguous_publications, [])
+        self.log.exception.assert_called_once_with("%s: ОШИБКА", "VK")
+
+
+class TestStagePublish(unittest.TestCase):
+    def _state(self, **overrides):
+        values = dict(
+            topic="Тема",
+            run_id="run42",
+            title_ru="Заголовок",
+            desc="Описание",
+        )
+        values.update(overrides)
+        return generate_short._RunState(**values)
+
+    def test_dry_run_and_stage_script_do_not_publish(self):
+        for dry_run, stage in ((True, "all"), (False, "script")):
+            with self.subTest(dry_run=dry_run, stage=stage):
+                st = self._state(
+                    dry_run=dry_run,
+                    stage=stage,
+                    youtube_ready=True,
+                    tmp_en="/tmp/en",
+                    thumb_en="thumb_en.png",
+                )
+                plan = generate_short._PlatformPlan(
+                    yt_env=True,
+                    yt_ready=True,
+                    platforms={"youtube", "vk", "vk_clip", "telegram"},
+                    en_wanted=True,
+                )
+                with _publish_patches() as p, \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    generate_short._stage_publish(st, plan)
+                for name in ("upload_youtube", "publish_vk",
+                             "publish_vk_clip", "send_tg"):
+                    p[name].assert_not_called()
+                p["mark_published"].assert_not_called()
+                p["notify_success"].assert_not_called()
+                self.assertFalse(st.published_any)
+                self.assertFalse(st.vk_video_uploaded)
+                self.assertIn(
+                    "[dry-run / stage] публикация пропущена", out.getvalue()
+                )
+
+    def test_all_platforms_ok_sets_published_any(self):
+        st = self._state(
+            youtube_ready=True,
+            yt_video="short_en.mp4",
+            yt_title="EN title",
+            yt_desc="EN desc",
+            yt_tags="#en",
+            yt_lang="en",
+            thumb_en="thumb_en.png",
+        )
+        plan = generate_short._PlatformPlan(
+            yt_env=True,
+            yt_ready=True,
+            platforms={"youtube", "vk", "vk_clip", "telegram"},
+            en_wanted=True,
+        )
+        with _publish_patches() as p, contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        p["upload_youtube"].assert_called_once_with(
+            "short_en.mp4", "EN title", "EN desc", "#en", "en", "thumb_en.png"
+        )
+        p["publish_vk"].assert_called_once_with(
+            "short_ru.mp4", "Заголовок", "Описание"
+        )
+        p["publish_vk_clip"].assert_called_once_with(
+            "short_ru.mp4", "Заголовок", "Описание", manual_fallback=False
+        )
+        p["send_tg"].assert_called_once_with(
+            "short_ru.mp4", "Описание"
+        )
+        self.assertTrue(st.published_any)
+        self.assertTrue(st.vk_video_uploaded)
+        self.assertEqual(st.failures, [])
+        self.assertEqual(st.manual_publications, [])
+        self.assertEqual(st.ambiguous_publications, [])
+        p["mark_published"].assert_called_once_with("run42", "Тема")
+        p["notify_success"].assert_called_once_with(
+            "run42", "Тема", manual=None, ambiguous=None
+        )
+
+    def test_vk_clip_duplicate_when_vk_mode_clip(self):
+        st = self._state()
+        plan = generate_short._PlatformPlan(platforms={"vk", "vk_clip"})
+        with _publish_patches(VK_MODE="clip") as p, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            generate_short._stage_publish(st, plan)
+        p["publish_vk"].assert_called_once_with(
+            "short_ru.mp4", "Заголовок", "Описание"
+        )
+        p["publish_vk_clip"].assert_not_called()
+        self.assertIn("VK Clip: пропущен — VK_MODE=clip", out.getvalue())
+        self.assertTrue(st.published_any)
+        self.assertTrue(st.vk_video_uploaded)
+        p["mark_published"].assert_called_once_with("run42", "Тема")
+        p["notify_success"].assert_called_once()
+
+    def test_clip_manual_fallback_true_when_vk_not_attempted(self):
+        st = self._state()
+        plan = generate_short._PlatformPlan(platforms={"vk_clip"})
+        with _publish_patches() as p, contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        p["publish_vk"].assert_not_called()
+        p["publish_vk_clip"].assert_called_once_with(
+            "short_ru.mp4", "Заголовок", "Описание", manual_fallback=True
+        )
+        self.assertFalse(st.vk_video_uploaded)
+        self.assertTrue(st.published_any)
+        p["mark_published"].assert_called_once_with("run42", "Тема")
+
+    def test_clip_manual_fallback_true_when_vk_failed(self):
+        st = self._state()
+        plan = generate_short._PlatformPlan(platforms={"vk", "vk_clip"})
+        vk = mock.Mock(side_effect=RuntimeError("vk down"))
+        with _publish_patches(publish_vk=vk) as p, \
+                contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        p["publish_vk_clip"].assert_called_once_with(
+            "short_ru.mp4", "Заголовок", "Описание", manual_fallback=True
+        )
+        self.assertEqual(st.failures, ["VK: vk down"])
+        self.assertFalse(st.vk_video_uploaded)
+        self.assertTrue(st.published_any)
+
+    def test_clip_manual_fallback_false_when_vk_uploaded(self):
+        st = self._state()
+        plan = generate_short._PlatformPlan(platforms={"vk", "vk_clip"})
+        vk = mock.Mock(return_value="manual")
+        with _publish_patches(publish_vk=vk) as p, \
+                contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        p["publish_vk_clip"].assert_called_once_with(
+            "short_ru.mp4", "Заголовок", "Описание", manual_fallback=False
+        )
+        self.assertTrue(st.vk_video_uploaded)
+        self.assertEqual(st.manual_publications, ["VK"])
+        self.assertTrue(st.published_any)
+        p["notify_success"].assert_called_once_with(
+            "run42", "Тема", manual=["VK"], ambiguous=None
+        )
+
+    def test_only_unconfirmed_publications_do_not_mark_published(self):
+        st = self._state(
+            youtube_ready=True,
+            yt_video="short_en.mp4",
+            yt_title="EN title",
+            yt_desc="EN desc",
+            yt_tags="#en",
+        )
+        plan = generate_short._PlatformPlan(
+            platforms={"youtube", "vk", "vk_clip", "telegram"}
+        )
+        yt = mock.Mock(side_effect=generate_short.PublishSkipped("no quota"))
+        vk = mock.Mock(return_value="manual")
+        clip = mock.Mock(side_effect=generate_short.VkAmbiguous("timeout"))
+        tg = mock.Mock(side_effect=RuntimeError("tg down"))
+        with _publish_patches(
+                upload_youtube=yt, publish_vk=vk,
+                publish_vk_clip=clip, send_tg=tg) as p, \
+                contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        self.assertFalse(st.published_any)
+        self.assertTrue(st.vk_video_uploaded)
+        self.assertEqual(st.manual_publications, ["VK"])
+        self.assertEqual(st.ambiguous_publications, ["VK Clip"])
+        self.assertEqual(st.failures, ["Telegram: tg down"])
+        p["mark_published"].assert_not_called()
+        p["notify_success"].assert_not_called()
+
+
+class TestStageEnglish(unittest.TestCase):
+    def test_make_scenes_en_exception_is_swallowed(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", scenes=[{"text": "a"}],
+            t_pipeline=0.0, budget_sec=1800,
+        )
+        plan = generate_short._PlatformPlan(
+            platforms={"youtube"}, en_wanted=True
+        )
+        with _patch_generate_short({
+            "make_scenes_en": mock.Mock(side_effect=RuntimeError("boom")),
+            "log": mock.MagicMock(),
+            "tempfile": mock.MagicMock(),
+        }) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            generate_short._stage_english(st, plan)
+        self.assertFalse(st.youtube_ready)
+        self.assertIsNone(st.tmp_en)
+        p["tempfile"].mkdtemp.assert_not_called()
+        p["log"].exception.assert_called_once_with(
+            "EN-версия не собралась — YouTube пропущен"
+        )
+        self.assertIn("(RuntimeError: boom)", out.getvalue())
+
+    def test_budget_abort_closes_partial_en_clips(self):
+        clip = _FakeClip()
+        scenes_en = [{"text": "One"}, {"text": "Two"}]
+        st = generate_short._RunState(
+            topic="Тема", run_id="run",
+            scenes=[{"text": "a"}, {"text": "b"}],
+            tmp_ru="/fake/ru", t_pipeline=1000.0, budget_sec=120,
+            current_stage="render_ru",
+        )
+        plan = generate_short._PlatformPlan(
+            platforms={"youtube"}, en_wanted=True
+        )
+        with _patch_generate_short({
+            "make_scenes_en": mock.Mock(return_value=scenes_en),
+            "time.time": mock.Mock(side_effect=[1000.0, 1000.0, 5000.0]),
+            "tempfile": mock.MagicMock(),
+            "make_clip": mock.Mock(return_value=clip),
+            "log": mock.MagicMock(),
+        }) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            p["tempfile"].mkdtemp.return_value = "/fake/tmp_en"
+            generate_short._stage_english(st, plan)
+        self.assertEqual(st.tmp_en, "/fake/tmp_en")
+        self.assertEqual(st.clips_en, [])
+        self.assertEqual(clip.closed, 1)
+        self.assertFalse(st.youtube_ready)
+        self.assertEqual(st.current_stage, "render_ru")
+        p["make_clip"].assert_called_once()
+        self.assertIn(
+            "EN-версия: прервана по бюджету на сцене 2", out.getvalue()
+        )
+
+    def test_success_renders_en_and_builds_metadata(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run",
+            scenes=[{"text": "a"}], tmp_ru="/fake/ru",
+            t_pipeline=1000.0, budget_sec=1800,
+        )
+        plan = generate_short._PlatformPlan(
+            platforms={"youtube"}, en_wanted=True
+        )
+        en_clip = _FakeClip()
+        en_out = str(Path("/fake/runs") / "short_en.mp4")
+        with _patch_generate_short({
+            "make_scenes_en": mock.Mock(return_value=[{"text": "One"}]),
+            "time.time": mock.Mock(side_effect=[1000.0, 1000.0]),
+            "tempfile": mock.MagicMock(),
+            "make_clip": mock.Mock(return_value=en_clip),
+            "run_dir": mock.Mock(return_value=Path("/fake/runs")),
+            "stage_done": mock.Mock(return_value=False),
+            "assemble_and_render": mock.Mock(),
+            "shutil.copyfile": mock.Mock(),
+            "mark_stage": mock.Mock(),
+            "make_title_en": mock.Mock(return_value="EN title"),
+            "make_hashtags": mock.Mock(return_value="#en"),
+            "CHANNELS_EN": "CHEN",
+            "DONATE": "DON",
+            "PARTNERS": "PAR",
+            "log": mock.MagicMock(),
+        }) as p, contextlib.redirect_stdout(io.StringIO()):
+            p["tempfile"].mkdtemp.return_value = "/fake/tmp_en"
+            generate_short._stage_english(st, plan)
+        self.assertTrue(st.youtube_ready)
+        self.assertEqual(st.current_stage, "render_en")
+        self.assertEqual(st.tmp_en, "/fake/tmp_en")
+        self.assertEqual(st.clips_en, [en_clip])
+        self.assertEqual(st.yt_video, "short_en.mp4")
+        self.assertEqual(st.yt_lang, "en")
+        self.assertEqual(st.yt_title, "EN title")
+        self.assertEqual(st.yt_tags, "#en")
+        self.assertEqual(
+            st.yt_desc,
+            "EN title\n\nSubscribe for more amazing facts!\n\nCHEN"
+            "\n\nSupport: DON\n\nPAR\n\n#en",
+        )
+        p["assemble_and_render"].assert_called_once_with(
+            [en_clip], "/fake/tmp_en", "short_en.mp4"
+        )
+        p["shutil.copyfile"].assert_called_once_with(
+            "short_en.mp4", en_out
+        )
+        p["mark_stage"].assert_called_once_with("run", "render_en")
+
+
+class TestReportResult(unittest.TestCase):
+    def setUp(self):
+        self.log_patch = mock.patch.object(
+            generate_short, "log", mock.MagicMock()
+        )
+        self.log = self.log_patch.start()
+        self.addCleanup(self.log_patch.stop)
+
+    def _report(self, st, notify_failure_side_effect=None,
+                notify_manual_side_effect=None):
+        with _patch_generate_short({
+            "gs_progress": mock.MagicMock(),
+            "notify_failure": mock.Mock(
+                side_effect=notify_failure_side_effect
+            ),
+            "notify_manual": mock.Mock(
+                side_effect=notify_manual_side_effect
+            ),
+        }) as p:
+            rc = generate_short._report_result(st)
+        return rc, p["gs_progress"], p["notify_failure"], p["notify_manual"]
+
+    def test_crashed(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", crashed=True,
+            current_stage="clips", failures=["X: boom"],
+        )
+        rc, progress, nf, nm = self._report(st)
+        self.assertEqual(rc, 1)
+        nf.assert_not_called()
+        nm.assert_not_called()
+        details = progress.banner.call_args.args[0]
+        self.assertEqual(details[0], "ПУБЛИКАЦИЙ НЕТ")
+        self.assertEqual(progress.banner.call_args.kwargs["emoji"], "❌")
+        self.log.error.assert_called_once()
+
+    def test_not_published_notifies_failure_and_manual(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", current_stage="publish",
+            failures=["Telegram: boom"], manual_publications=["VK"],
+            ambiguous_publications=["VK Clip"],
+        )
+        rc, progress, nf, nm = self._report(st)
+        self.assertEqual(rc, 1)
+        nf.assert_called_once_with(
+            "run", "publish",
+            "нет успешных публикаций (failures=['Telegram: boom'])",
+        )
+        nm.assert_called_once_with(
+            "run", "Тема", manual=["VK"], ambiguous=["VK Clip"]
+        )
+        details = progress.banner.call_args.args[0]
+        self.assertEqual(
+            details[0],
+            "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ И ПРОВЕРИТЬ ВРУЧНУЮ",
+        )
+        self.assertIn("Завершить вручную: VK", details)
+        self.assertIn("Статус не подтверждён: VK Clip", details)
+        self.assertEqual(progress.banner.call_args.kwargs["emoji"], "❌")
+
+    def test_not_published_titles_manual_only_and_ambiguous_only(self):
+        for field, expected in (
+            ("manual_publications", "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ ВРУЧНУЮ"),
+            ("ambiguous_publications", "ПУБЛИКАЦИЙ НЕТ — СТАТУС НЕ ПОДТВЕРЖДЁН"),
+        ):
+            with self.subTest(field=field):
+                st = generate_short._RunState(topic="Тема", run_id="run")
+                setattr(st, field, ["VK"])
+                rc, progress, nf, nm = self._report(st)
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    progress.banner.call_args.args[0][0], expected
+                )
+                nf.assert_called_once()
+                nm.assert_called_once()
+
+    def test_published_with_failures(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", published_any=True,
+            failures=["Telegram: down"],
+        )
+        rc, progress, nf, nm = self._report(st)
+        self.assertEqual(rc, 0)
+        nf.assert_not_called()
+        nm.assert_not_called()
+        self.assertEqual(
+            progress.banner.call_args.args[0][0], "ГОТОВО, НО С ОШИБКАМИ"
+        )
+        self.assertEqual(progress.banner.call_args.kwargs["emoji"], "⚠️")
+        self.log.warning.assert_called_once()
+
+    def test_published_manual_only(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", published_any=True,
+            manual_publications=["VK"],
+        )
+        rc, progress, nf, nm = self._report(st)
+        self.assertEqual(rc, 0)
+        nf.assert_not_called()
+        nm.assert_not_called()
+        self.assertEqual(
+            progress.banner.call_args.args[0][0],
+            "ОПУБЛИКОВАНО, НО НУЖНО ВРУЧНУЮ",
+        )
+        self.assertEqual(progress.banner.call_args.kwargs["emoji"], "📝")
+
+    def test_published_ambiguous_only(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", published_any=True,
+            ambiguous_publications=["VK Clip"],
+        )
+        rc, progress, nf, nm = self._report(st)
+        self.assertEqual(rc, 0)
+        nf.assert_not_called()
+        nm.assert_not_called()
+        self.assertEqual(
+            progress.banner.call_args.args[0][0],
+            "ОПУБЛИКОВАНО, НО ЕСТЬ НЕЯСНЫЕ ПУБЛИКАЦИИ",
+        )
+        self.assertEqual(progress.banner.call_args.kwargs["emoji"], "⚠️")
+
+    def test_published_ok(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", published_any=True,
+        )
+        rc, progress, nf, nm = self._report(st)
+        self.assertEqual(rc, 0)
+        nf.assert_not_called()
+        nm.assert_not_called()
+        self.assertEqual(
+            progress.banner.call_args.args[0][0], "ВСЁ ОПУБЛИКОВАНО"
+        )
+        self.assertEqual(progress.banner.call_args.kwargs["emoji"], "🎉")
+        self.log.info.assert_called_once_with("всё опубликовано")
+
+    def test_notify_exceptions_are_logged(self):
+        st = generate_short._RunState(
+            topic="Тема", run_id="run", manual_publications=["VK"],
+            ambiguous_publications=["VK Clip"],
+        )
+        rc, progress, nf, nm = self._report(
+            st,
+            notify_failure_side_effect=RuntimeError("nf"),
+            notify_manual_side_effect=RuntimeError("nm"),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.log.exception.call_count, 2)
+
+
+class TestMainIntegration(unittest.TestCase):
+    def _base_patches(self, **overrides):
+        defaults = {
+            "_setup_logging": mock.Mock(),
+            "log": mock.MagicMock(),
+            "gs_progress": mock.MagicMock(TOTAL_STEPS=9),
+            "_check_secrets": mock.Mock(),
+            "read_used_topics": mock.Mock(return_value=[]),
+            "holiday_seed": mock.Mock(return_value=None),
+            "_choose_topic": mock.Mock(return_value="Тема"),
+            "make_video_prompt": mock.Mock(
+                return_value=("story", "master", "style", "char")
+            ),
+            "make_scenes": mock.Mock(return_value=[{"text": "Кадр"}]),
+            "is_published": mock.Mock(return_value=False),
+            "topic_on_cooldown": mock.Mock(return_value=False),
+            "tempfile": mock.MagicMock(),
+            "mark_failed": mock.Mock(),
+            "notify_failure": mock.Mock(),
+        }
+        defaults.update(overrides)
+        return _patch_generate_short(defaults)
+
+    def test_stage_script_returns_before_temp_or_render(self):
+        with self._base_patches() as p, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = generate_short.main(stage="script")
+        self.assertEqual(rc, 0)
+        p["_setup_logging"].assert_called_once()
+        p["_check_secrets"].assert_called_once()
+        p["make_video_prompt"].assert_called_once_with("Тема", None, None)
+        p["make_scenes"].assert_called_once_with(
+            "Тема", "story", "style", "char", None, None
+        )
+        p["is_published"].assert_called_once()
+        p["topic_on_cooldown"].assert_called_once()
+        p["tempfile"].mkdtemp.assert_not_called()
+        p["mark_failed"].assert_not_called()
+        p["notify_failure"].assert_not_called()
+        self.assertIn("[stage=script] сценарий готов, выхожу", out.getvalue())
+        p["gs_progress"].banner.assert_any_call(
+            [
+                "СЦЕНАРИЙ ГОТОВ",
+                "Тема: Тема",
+                "Сцен: 1",
+                "stage=script — рендер и публикация пропущены",
+            ],
+            emoji="📝",
+        )
+
+    def test_script_stage_exception_marks_failed_script(self):
+        with self._base_patches(
+                make_scenes=mock.Mock(side_effect=RuntimeError("boom"))
+        ) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = generate_short.main()
+        self.assertEqual(rc, 1)
+        p["mark_failed"].assert_called_once()
+        run_id, failed_stage, message = p["mark_failed"].call_args.args
+        self.assertEqual(failed_stage, "script")
+        self.assertEqual(message, "boom")
+        p["notify_failure"].assert_called_once_with(run_id, "script", "boom")
+        p["is_published"].assert_not_called()
+        p["topic_on_cooldown"].assert_not_called()
+        p["tempfile"].mkdtemp.assert_not_called()
+        p["log"].exception.assert_called_once_with("этап сценария упал")
+        self.assertIn(
+            "КРИТИЧНО: этап сценария упал — RuntimeError: boom",
+            out.getvalue(),
+        )
+
+    def test_empty_scenes_does_not_mark_failed(self):
+        with self._base_patches(
+                make_scenes=mock.Mock(return_value=[])
+        ) as p, contextlib.redirect_stdout(io.StringIO()):
+            rc = generate_short.main()
+        self.assertEqual(rc, 1)
+        p["mark_failed"].assert_not_called()
+        p["notify_failure"].assert_not_called()
+        p["is_published"].assert_not_called()
+        p["topic_on_cooldown"].assert_not_called()
+        p["tempfile"].mkdtemp.assert_not_called()
+        p["log"].error.assert_called_with("сценарий пуст — нечего рендерить")
+
+    def test_pipeline_failure_cleans_up_and_reports(self):
+        stage_images = mock.Mock(side_effect=RuntimeError("img fail"))
+        with self._base_patches(
+            tempfile=mock.MagicMock(),
+            **{
+                "_pipeline_budget_sec": mock.Mock(return_value=1800),
+                "time.time": mock.Mock(return_value=100.0),
+                "_stage_images": stage_images,
+                "_stage_animate": mock.Mock(),
+                "_stage_clips": mock.Mock(),
+                "_stage_render_ru": mock.Mock(),
+                "_cleanup_output_videos": mock.Mock(),
+                "shutil.rmtree": mock.Mock(),
+                "KEEP_TMP": False,
+                "notify_manual": mock.Mock(),
+                "save_used_topic": mock.Mock(),
+            }
+        ) as p, contextlib.redirect_stdout(io.StringIO()):
+            p["tempfile"].mkdtemp.return_value = "/fake/tmp_ru"
+            rc = generate_short.main()
+        self.assertEqual(rc, 1)
+        stage_images.assert_called_once()
+        st = stage_images.call_args.args[0]
+        self.assertEqual(st.topic, "Тема")
+        self.assertEqual(st.scenes, [{"text": "Кадр"}])
+        self.assertEqual(st.current_stage, "images")
+        self.assertEqual(st.tmp_ru, "/fake/tmp_ru")
+        self.assertEqual(st.budget_sec, 1800)
+        self.assertEqual(st.t_pipeline, 100.0)
+        p["mark_failed"].assert_called_once_with(
+            st.run_id, "images", "img fail"
+        )
+        p["notify_failure"].assert_called_once_with(
+            st.run_id, "images", "img fail"
+        )
+        p["notify_manual"].assert_not_called()
+        p["_stage_animate"].assert_not_called()
+        p["_stage_clips"].assert_not_called()
+        p["_stage_render_ru"].assert_not_called()
+        p["_cleanup_output_videos"].assert_called_once_with(keep=True)
+        p["shutil.rmtree"].assert_called_once_with(
+            "/fake/tmp_ru", ignore_errors=True
+        )
+        p["save_used_topic"].assert_not_called()
+        p["log"].exception.assert_called_once_with("пайплайн упал")
+        self.assertEqual(p["gs_progress"].banner.call_count, 2)
+        self.assertEqual(
+            p["gs_progress"].banner.call_args.kwargs["emoji"], "❌"
+        )
+        details = p["gs_progress"].banner.call_args.args[0]
+        self.assertEqual(details[0], "ПУБЛИКАЦИЙ НЕТ")
+
+    def test_success_closes_clips_cleans_tmp_and_saves_topic(self):
+        clip_ru = _FakeClip()
+        clip_en = _FakeClip()
+        holder = {}
+
+        def fake_images(st):
+            holder["st"] = st
+            st.items_ru = []
+
+        def fake_clips(st):
+            st.clips = [clip_ru]
+
+        def fake_english(st, plan):
+            st.tmp_en = "/fake/tmp_en"
+            st.clips_en = [clip_en]
+            st.youtube_ready = True
+            st.yt_video = "short_en.mp4"
+            st.yt_title = "EN title"
+            st.yt_desc = "EN desc"
+            st.yt_tags = "#en"
+
+        def fake_publish(st, plan):
+            st.published_any = True
+            holder["publish_plan"] = plan
+
+        plan = generate_short._PlatformPlan(
+            yt_env=True,
+            yt_ready=True,
+            platforms={"youtube", "vk"},
+            en_wanted=True,
+        )
+        with self._base_patches(
+            tempfile=mock.MagicMock(),
+            **{
+                "_pipeline_budget_sec": mock.Mock(return_value=1800),
+                "_stage_images": mock.Mock(side_effect=fake_images),
+                "_stage_animate": mock.Mock(),
+                "_stage_clips": mock.Mock(side_effect=fake_clips),
+                "_stage_render_ru": mock.Mock(),
+                "_plan_platforms": mock.Mock(return_value=plan),
+                "_stage_english": mock.Mock(side_effect=fake_english),
+                "_stage_thumbnails": mock.Mock(),
+                "_stage_publish": mock.Mock(side_effect=fake_publish),
+                "_cleanup_output_videos": mock.Mock(),
+                "shutil.rmtree": mock.Mock(),
+                "KEEP_TMP": False,
+                "notify_manual": mock.Mock(),
+                "save_used_topic": mock.Mock(),
+            }
+        ) as p, contextlib.redirect_stdout(io.StringIO()):
+            p["tempfile"].mkdtemp.return_value = "/fake/tmp_ru"
+            rc = generate_short.main()
+        self.assertEqual(rc, 0)
+        st = holder["st"]
+        self.assertIs(holder["publish_plan"], plan)
+        p["_stage_images"].assert_called_once_with(st)
+        p["_stage_animate"].assert_called_once_with(st)
+        p["_stage_clips"].assert_called_once_with(st)
+        p["_stage_render_ru"].assert_called_once_with(st)
+        p["_plan_platforms"].assert_called_once_with()
+        p["_stage_english"].assert_called_once_with(st, plan)
+        p["_stage_thumbnails"].assert_called_once_with(st)
+        p["_stage_publish"].assert_called_once_with(st, plan)
+        p["mark_failed"].assert_not_called()
+        p["notify_failure"].assert_not_called()
+        p["notify_manual"].assert_not_called()
+        self.assertEqual(clip_ru.closed, 1)
+        self.assertEqual(clip_en.closed, 1)
+        p["_cleanup_output_videos"].assert_called_once_with(keep=False)
+        p["shutil.rmtree"].assert_has_calls([
+            mock.call("/fake/tmp_ru", ignore_errors=True),
+            mock.call("/fake/tmp_en", ignore_errors=True),
+        ])
+        p["save_used_topic"].assert_called_once_with("Тема")
+        p["gs_progress"].ok.assert_any_call(
+            8, "Собираю английское видео (для YouTube)"
+        )
+        p["gs_progress"].ok.assert_any_call(9, "Публикую")
+        self.assertEqual(p["gs_progress"].banner.call_count, 2)
+        p["gs_progress"].banner.assert_called_with(
+            [
+                "ВСЁ ОПУБЛИКОВАНО",
+                "Тема: Тема",
+                f"run_id: {st.run_id}",
+                "Ролик вышел во все платформы",
+            ],
+            emoji="🎉",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,7 +26,7 @@ from gs_config import (CAPTION_ACTIVE, CAPTION_BG, CAPTION_IDLE, CAPTION_KEY, CA
                        TEASE_EN_LABEL, TEASE_RU_LABEL, TEASE_SIZE, TEASE_MAX_W, TEASE_Y,
                        THUMB_FONT, VIEW_H, VIEW_W, WATERMARK_OPACITY, WATERMARK_SIZE, XF,
                        RENDER_FPS)
-from gs_utils import _scene_hook
+from gs_utils import scene_hook
 
 _font_ready = False
 _font_attempted = False
@@ -245,8 +245,8 @@ def _badge_image(text, tmp, tag, size, fg, bg, stroke=(0, 0, 0, 0),
     return path
 
 
-def _hook_overlay(text, dur, tmp, tag="hook", hook_text=None):
-    text = ((hook_text or _scene_hook(text) or "")).strip().upper()
+def hook_overlay(text, dur, tmp, tag="hook", hook_text=None):
+    text = ((hook_text or scene_hook(text) or "")).strip().upper()
     if not text or dur < 0.6:
         return None
     try:
@@ -268,7 +268,7 @@ def _hook_overlay(text, dur, tmp, tag="hook", hook_text=None):
         return None
 
 
-def _cta_overlay(lang, dur, tmp):
+def cta_overlay(lang, dur, tmp):
     if dur < 1.0:
         return None
     label = "SUBSCRIBE!" if lang == "en" else "ПОДПИШИСЬ!"
@@ -285,7 +285,7 @@ def _cta_overlay(lang, dur, tmp):
         return None
 
 
-def _tease_overlay(start, gap, tmp, lang, tag="tease"):
+def tease_overlay(start, gap, tmp, lang, tag="tease"):
     if gap <= 0.05 or start < 0:
         return None
     label = TEASE_EN_LABEL if lang == "en" else TEASE_RU_LABEL
@@ -303,6 +303,13 @@ def _tease_overlay(start, gap, tmp, lang, tag="tease"):
     except Exception as e:
         print(f"Плашка тизера не собралась ({str(e)[:60]})")
         return None
+
+
+# Совместимость со старыми приватными именами (их используют gs_clips
+# и потенциальный внешний код).
+_hook_overlay = hook_overlay
+_cta_overlay = cta_overlay
+_tease_overlay = tease_overlay
 
 
 def load_segments(timing_path, dur):

@@ -1,0 +1,292 @@
+# -*- coding: utf-8 -*-
+# Текстовый LLM-слой проекта generate_short: HF Inference Providers
+# (OpenAI-совместимый роутер) с автоматическим откатом на YandexGPT.
+#
+# v13 (2026-12-14): DeepSeek-V4-Pro как текстовая модель HF по умолчанию.
+#   ВАЖНО: если в workflow env задан HF_TEXT_MODEL — значение там
+#   приоритетнее, менять надо там.
+# v15 (2026-12-14): дисциплинирование reasoning-модели: тег в конце
+#   user-сообщения и директива в system как второй слой.
+# v16 (2026-12-14): отключение thinking у DeepSeek штатным параметром
+#   "thinking": {"type": "disabled"}; при HTTP 400 — повтор без него.
+#
+# Перенесено из gs_api.py; имена для импорта сохранены (gpt, _hf_gpt,
+# _yandex_gpt, _parse_gpt_response).
+
+import os
+import time
+from typing import Optional
+
+import requests
+
+from gs_config import FOLDER, GPT_URL
+from gs_http import (
+    HARD_DEADLINE_SEC,
+    check_yandex_credentials,
+    post_with_retry,
+)
+from gs_redact import redact
+
+# ── Переключатель бэкенда генерации ──────────────────────────────
+# GEN_BACKEND: "hf" (по умолчанию) — HF с откатом на Yandex;
+#              "yandex" — только Yandex.
+GEN_BACKEND = (os.environ.get("GEN_BACKEND") or "hf").strip().lower()
+HF_TOKEN = (os.environ.get("HF_TOKEN") or "").strip()
+# v13: текстовая модель — DeepSeek-V4-Pro (reasoning, сильный русский).
+HF_TEXT_MODEL = (os.environ.get("HF_TEXT_MODEL")
+                 or "deepseek-ai/DeepSeek-V4-Pro").strip()
+HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
+
+# FIX: fallback-эндпоинты для GPT. GitHub Actions иногда не может
+# достучаться до ai.api.cloud.yandex.net (Network is unreachable).
+# llm.api.cloud.yandex.net — нативный эндпоинт YandexGPT, часто доступен
+# там, где первый заблокирован. Порядок: сначала GPT_URL из env/конфига,
+# потом резервные.
+_GPT_URL_FALLBACKS = [
+    "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
+]
+
+# v16: у DeepSeek V4 Pro thinking включён по умолчанию — размышления
+# расходуют тот же лимит max_tokens и на простых задачах съедают его
+# целиком (content=null, finish_reason=length, ~12k токенов и ~2 мин).
+# Отключаем штатным параметром API; если конкретный провайдер за роутером
+# поле не знает (HTTP 400), повторяем запрос без него — см. _hf_gpt.
+_THINK_DISABLED = {"type": "disabled"}
+
+# v15: тег в конце user-сообщения — штатный механизм DeepSeek,
+# отключающий генерацию размышлений; для моделей, которые тег не знают,
+# он безвреден — попадёт в текст как обычное слово. Директива в system
+# дублирует запрет — подстраховка. Оставлены как второй слой после
+# поля thinking.
+_NO_THINK_TAG = "\n"
+_NO_THINK_SYSTEM = (
+    " Отвечай сразу и по делу, без размышлений вслух и без пересказа "
+    "задания. Длина ответа — ровно столько, сколько требует задача."
+)
+
+
+# ── Парсинг ответа ───────────────────────────────────────────────
+
+def parse_gpt_response(
+    r: requests.Response, strict_truncation: bool = False
+) -> str:
+    """Парсит ответ OpenAI-style (ai.api) или нативный YandexGPT."""
+    try:
+        j = r.json()
+    except ValueError:
+        raise ValueError("HTTP 200, но невалидный ответ API")
+    content = None
+    finish = None
+    if isinstance(j, dict) and "choices" in j:
+        try:
+            content = j["choices"][0]["message"]["content"]
+            finish = j["choices"][0].get("finish_reason")
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ValueError("HTTP 200, но невалидный ответ API")
+    elif isinstance(j, dict) and "result" in j:
+        # Нативный YandexGPT: result.alternatives[0].message.text
+        try:
+            alt = j["result"]["alternatives"][0]
+            content = alt["message"]["text"]
+            status = str(alt.get("status") or "").upper()
+            if "TRUNCATED" in status:
+                finish = "length"
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ValueError("HTTP 200, но невалидный ответ API")
+    else:
+        raise ValueError("HTTP 200, но невалидный ответ API")
+    if content is None:
+        raise ValueError("пришёл пустой ответ (content=null)")
+    if not isinstance(content, str):
+        raise ValueError(f"неожиданный тип content: {type(content).__name__}")
+    if not content.strip():
+        raise ValueError("пришёл пустой ответ")
+    if finish == "length":
+        msg = f"ответ обрезан по лимиту токенов (finish_reason=length, {len(content)} симв.)"
+        if strict_truncation:
+            raise ValueError(msg)
+        print(f"  ВНИМАНИЕ: {msg}")
+    return content
+
+
+_parse_gpt_response = parse_gpt_response
+
+
+# ── HF: текст ────────────────────────────────────────────────────
+
+def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
+            strict_truncation: bool) -> str:
+    """Генерация текста через HF Inference Providers (кредиты Pro).
+
+    v13: DeepSeek-V4-Pro — reasoning-модель, размышления расходуют тот же
+    лимит max_tokens. Базовый лимит умножается на 4; при пустом content
+    (или обрезке при strict_truncation) — повтор с лимитом x2, максимум
+    3 попытки, дальше исключение и откат на YandexGPT.
+    v15: тег в user-сообщении и директива в system — дисциплинирующий
+    слой для моделей, которые поле thinking не поддерживают.
+    v16: thinking отключается штатным полем "thinking": {"type": "disabled"}
+    (DeepSeek API). Если бэкенд поле не знает (HTTP 400) — запрос
+    повторяется без него.
+    """
+    if not HF_TOKEN:
+        raise RuntimeError("HF_TOKEN не задан")
+    # Размышления reasoning-модели идут внутри того же лимита токенов:
+    # без запаса content приходит null (finish_reason=length). Запас и
+    # ретраи остаются как страховка на случай, если модель всё же «думает».
+    budget = max_tokens * 4
+    payload = {
+        "model": HF_TEXT_MODEL,
+        "temperature": temperature,
+        "max_tokens": budget,
+        "messages": [
+            {"role": "system", "content": system + _NO_THINK_SYSTEM},
+            {"role": "user", "content": prompt + _NO_THINK_TAG},
+        ],
+        "stream": False,
+        # v16: официальный выключатель размышлений DeepSeek. Без него
+        # V4 Pro тратит ~12k токенов на thinking даже на простых задачах
+        # и упирается в лимит до выдачи ответа.
+        "thinking": dict(_THINK_DISABLED),
+    }
+    headers = {
+        "Authorization": f"Bearer {HF_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    r: Optional[requests.Response] = None
+    attempt = 0
+    while attempt < 3:
+        attempt += 1
+        try:
+            r = requests.post(HF_ROUTER_URL, headers=headers, json=payload, timeout=120)
+        except requests.RequestException as e:
+            print(f"  HF GPT: попытка {attempt}/3 — сеть ({type(e).__name__})")
+            if attempt == 3:
+                raise
+            time.sleep(5)
+            continue
+        if r.status_code == 200:
+            try:
+                return parse_gpt_response(r, strict_truncation=strict_truncation)
+            except ValueError as e:
+                # Пустой content или обрезка: reasoning съел лимит —
+                # перезапрашиваем с удвоенным запасом.
+                if attempt < 3:
+                    budget *= 2
+                    payload["max_tokens"] = budget
+                    print(f"  HF GPT: {redact(str(e))[:100]} — повтор с "
+                          f"max_tokens={budget} (попытка {attempt + 1}/3)")
+                    time.sleep(2)
+                    continue
+                raise
+        if r.status_code == 429:
+            print(f"  HF GPT: 429 (лимит роутера), ждём 10 с... (попытка {attempt}/3)")
+            if attempt == 3:
+                raise RuntimeError(
+                    f"HF GPT: HTTP 429 после 3 попыток: {redact(r.text[:200])}"
+                )
+            time.sleep(10)
+            continue
+        if r.status_code >= 500:
+            print(f"  HF GPT: HTTP {r.status_code} (попытка {attempt}/3)")
+            if attempt == 3:
+                raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {redact(r.text[:200])}")
+            time.sleep(5)
+            continue
+        # 4xx — реальный отказ (модель недоступна, нет прав и т.п.).
+        # Исключение: бэкенд за роутером может не знать поле thinking —
+        # тогда повторяем запрос без него.
+        if r.status_code == 400 and "thinking" in payload:
+            print("  HF GPT: 400 — бэкенд не принял thinking, повтор без него")
+            payload.pop("thinking", None)
+            # Повтор без thinking не должен тратить одну из 3 попыток:
+            # иначе 400 на третьей попытке завершал цикл без запроса.
+            attempt -= 1
+            continue
+        raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {redact(r.text[:300])}")
+    raise RuntimeError(f"HF GPT: попытки кончились — {redact(r.text[:200]) if r is not None else 'нет ответа'}")
+
+
+def _yandex_gpt(
+    system: str,
+    prompt: str,
+    max_tokens: int = 1400,
+    temperature: float = 0.7,
+    *,
+    strict_truncation: bool = False,
+) -> str:
+    """Вызов YandexGPT с автоматическим fallback между эндпоинтами."""
+    payload = {
+        "model": f"gpt://{FOLDER}/yandexgpt-5.1",
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    native_payload = {
+        "modelUri": f"gpt://{FOLDER}/yandexgpt-5.1",
+        "completionOptions": {
+            "stream": False,
+            "temperature": temperature,
+            "maxTokens": str(max_tokens),
+        },
+        "messages": [
+            {"role": "system", "text": system},
+            {"role": "user", "text": prompt},
+        ],
+    }
+
+    def _payload_for(url: str) -> dict:
+        # foundationModels/v1/completion не принимает OpenAI-формат:
+        # ему нужны modelUri/completionOptions/messages[].text.
+        if "/foundationModels/" in url:
+            return native_payload
+        return payload
+
+    def _parser(r: requests.Response) -> str:
+        return parse_gpt_response(r, strict_truncation=strict_truncation)
+
+    return post_with_retry(
+        GPT_URL,
+        payload,
+        label="YandexGPT",
+        parser=_parser,
+        preflight=check_yandex_credentials,
+        deadline_sec=HARD_DEADLINE_SEC,
+        url_fallbacks=_GPT_URL_FALLBACKS,
+        payload_builder=_payload_for,
+    )
+
+
+def gpt(
+    system: str,
+    prompt: str,
+    max_tokens: int = 1400,
+    temperature: float = 0.7,
+    *,
+    strict_truncation: bool = False,
+) -> str:
+    """Генерация текста: HF (кредиты Pro) → при сбое YandexGPT.
+
+    GEN_BACKEND=yandex — только Yandex, поведение прежнее.
+    """
+    if GEN_BACKEND == "yandex":
+        try:
+            return _yandex_gpt(system, prompt, max_tokens, temperature,
+                               strict_truncation=strict_truncation)
+        except Exception as e:
+            if not HF_TOKEN:
+                raise
+            print(f"  GPT: YandexGPT не ответил ({type(e).__name__}: "
+                  f"{redact(str(e))[:120]}) — последний шанс: HF")
+            return _hf_gpt(system, prompt, max_tokens, temperature,
+                           strict_truncation)
+    try:
+        out = _hf_gpt(system, prompt, max_tokens, temperature, strict_truncation)
+        return out
+    except Exception as e:
+        print(f"  GPT: HF не ответил ({type(e).__name__}: {redact(str(e))[:120]}) — "
+              f"откат на YandexGPT")
+    return _yandex_gpt(system, prompt, max_tokens, temperature,
+                       strict_truncation=strict_truncation)

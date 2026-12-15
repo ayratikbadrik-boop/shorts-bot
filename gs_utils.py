@@ -104,7 +104,7 @@ def plain_text(text):
     return joined.replace("+", "").replace("*", "")
 
 
-def _scene_hook(text):
+def scene_hook(text):
     lines = [line for _, line in dialogue_lines(text or "") if line.strip()]
     first = lines[0] if lines else (text or "")
     words = re.sub(r"\s+", " ", first).strip().split()
@@ -118,3 +118,7 @@ def _scene_hook(text):
     if not hook:
         return ""
     return (hook + "?").upper()
+
+
+# Совместимость со старым приватным именем.
+_scene_hook = scene_hook

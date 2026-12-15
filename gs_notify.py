@@ -20,6 +20,7 @@
 import html
 import os
 import requests
+from gs_redact import redact
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN", "")
 # Статусы шлём в TG_STATUS_CHAT_ID, если он задан; иначе — в TG_CHAT_ID.
@@ -42,7 +43,7 @@ def _esc(value) -> str:
     # parse_mode=HTML — любые <,>,& в теме/ошибке ломают запрос 400,
     # и _send молча глотает исключение → уведомление теряется.
     # html.escape + str() гарантируют валидный текст.
-    return html.escape(str(value), quote=False)
+    return html.escape(redact(value), quote=False)
 
 
 def _send(text: str) -> None:
@@ -65,7 +66,7 @@ def _send(text: str) -> None:
             timeout=15,
         )
         if r.status_code != 200:
-            body = r.text[:200]
+            body = redact(r.text[:200])
             if TG_TOKEN:
                 body = body.replace(TG_TOKEN, "***")
             print(f"[notify] HTTP {r.status_code}: {body}")

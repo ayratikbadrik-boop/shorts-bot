@@ -42,7 +42,7 @@ import json
 import random
 import re
 
-from gs_api import gpt
+from gs_llm import gpt
 from gs_config import MAX_TOTAL_SEC, PROMPT_LIMIT, STYLES, USED_MEMORY
 from gs_topics import _daypart_msk, _pick_fallback_topic, looks_like_refusal
 from gs_utils import plain_text

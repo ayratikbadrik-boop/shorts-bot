@@ -65,12 +65,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import gs_progress
 
 from gs_cache import mark_stage, run_dir, stage_done
 from gs_clips import _prepare_image, build_anim_clip, make_clip
+from gs_redact import redact
 from gs_config import (
     CHANNELS,
     CHANNELS_EN,
@@ -154,19 +156,31 @@ def _setup_logging():
         msg = str(args[0])
         if any(msg.startswith(p) for p in _NOISE_PREFIXES):
             return
-        _orig_print(*args, **kwargs)
+        safe_args = tuple(
+            redact(a) if isinstance(a, str) else a for a in args
+        )
+        _orig_print(*safe_args, **kwargs)
 
     builtins.print = _clean_print
 
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
         handlers=[
             logging.FileHandler("run.log", encoding="utf-8"),
             logging.StreamHandler(),
         ],
         force=True,
     )
+    fmt = _RedactingFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(fmt)
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Маскирует секреты, включая traceback в exc_text."""
+
+    def format(self, record):
+        return redact(super().format(record))
 
 
 def _cleanup_output_videos(keep):
@@ -420,89 +434,121 @@ def _make_run_id(topic: str) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
 
 
-def main(dry_run: bool = False, stage: str = "all"):
-    _setup_logging()
+@dataclass
+class _RunState:
+    """Состояние одного прогона, разделяемое между этапами main()."""
 
-    gs_progress.banner(
-        [f"Запуск: {'DRY-RUN' if dry_run else stage}",
-         f"Всего этапов: {gs_progress.TOTAL_STEPS}",
-         f"HF: {(os.getenv('USE_HF_ANIM', 'on') or 'on').lower()}, "
-         f"Kaggle: {'on' if USE_KAGGLE else 'off'}"],
-        emoji="🚀",
-    )
+    topic: str = ""
+    run_id: str = ""
+    scenes: list = field(default_factory=list)
+    story: str = ""
+    master: str = ""
+    style: str = ""
+    char: str = ""
+    failures: list = field(default_factory=list)
+    manual_publications: list = field(default_factory=list)
+    ambiguous_publications: list = field(default_factory=list)
+    published_any: bool = False
+    vk_video_uploaded: bool = False
+    current_stage: str = "init"
+    tmp_ru: str = ""
+    tmp_en: str | None = None
+    clips: list = field(default_factory=list)
+    clips_en: list = field(default_factory=list)
+    anim_paths: list | None = None
+    items_ru: list = field(default_factory=list)
+    t_pipeline: float = 0.0
+    budget_sec: int = 1800
+    thumb_base: object = None
+    thumb_ru: object = None
+    thumb_en: object = None
+    title_ru: str = ""
+    tags_ru: str = ""
+    desc: str = ""
+    youtube_ready: bool = False
+    yt_video: str | None = None
+    yt_title: str | None = None
+    yt_desc: str | None = None
+    yt_tags: str | None = None
+    yt_lang: str = "en"
+    stage: str = "all"
+    dry_run: bool = False
+    crashed: bool = False
 
-    with gs_progress.stage(1, "Проверяю секреты", hint="Yandex API + окружение"):
-        missing = [
-            n
-            for n, v in (("YANDEX_API_KEY", YA_API_KEY), ("YANDEX_FOLDER_ID", FOLDER))
-            if not v
-        ]
-        if missing:
-            log.error("не заданы секреты: %s", ", ".join(missing))
-            raise RuntimeError(f"не заданы секреты: {', '.join(missing)}")
 
-    with gs_progress.stage(2, "Придумываю тему", hint="YandexGPT"):
-        used = read_used_topics()
-        holiday = holiday_seed()
-        if holiday:
-            print(
-                f"Праздничное окно: {holiday['name']} ({holiday['date']}, через "
-                f"{holiday['days_left']} дн.) — тема строится вокруг праздника"
-            )
-        # Антиповтор: журнал used_topics.txt + ретрай до 3 попыток.
-        # Вместо «скипа» прогона просим модель ещё раз — слоты расписания
-        # не теряются из-за повтора. v8: добавлен отсев шаблонных зачинов.
-        seen = {str(u).strip().lower() for u in used if u}
-        topic = None
-        candidate = None
-        for attempt in range(1, 4):
-            candidate = make_topic(used, None, holiday)
-            if not candidate:
-                print(f"Тема: модель вернула пусто — попытка {attempt}/3")
-                continue
-            if candidate.strip().lower() in seen:
-                print(f"Тема: «{candidate}» уже выходила дословно — "
-                      f"подбираю другую ({attempt}/3)")
-                continue
-            if _is_template_topic(candidate):
-                print(f"Тема: «{candidate}» — шаблонный зачин "
-                      f"(«а что, если» и подобные) — подбираю другую ({attempt}/3)")
-                continue
-            clash = _topics_similar(candidate, used)
-            if clash:
-                print(f"Тема: «{candidate}» похожа на «{clash}» — "
-                      f"подбираю другую ({attempt}/3)")
-                continue
-            if topic_on_cooldown(candidate):
-                print(f"Тема: «{candidate}» на кулдауне — подбираю другую "
-                      f"({attempt}/3)")
-                continue
-            topic = candidate
-            break
-        if topic is None:
-            # 3 попытки не дали свежей темы — берём резервный список, чтобы
-            # слот расписания не пропал. Редкий случай.
-            # НЕ candidate: это мог быть повтор/шаблон/тема на кулдауне.
-            topic = _pick_fallback_topic(used) or candidate
-            print("Тема: свежих вариантов нет за 3 попытки — беру резервную")
-        print("Тема:", topic)
+@dataclass
+class _PlatformPlan:
+    yt_env: bool = False
+    yt_ready: bool = False
+    platforms: set = field(default_factory=set)
+    en_wanted: bool = False
 
-    run_id = _make_run_id(topic)
-    try:
-        with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
-            story, master, style, char = make_video_prompt(topic, None, holiday)
-            scenes = make_scenes(topic, story, style, char, None, holiday)
-            print(f"Сценарий готов: {len(scenes)} сцен")
-    except Exception as e:
-        log.exception("этап сценария упал")
-        print(f"КРИТИЧНО: этап сценария упал — {type(e).__name__}: {e}")
-        mark_failed(run_id, "script", str(e))
-        try:
-            notify_failure(run_id, "script", str(e))
-        except Exception as ne:
-            log.exception("notify_failure упал: %s", ne)
-        return 1
 
+def _check_secrets():
+    missing = [
+        n
+        for n, v in (("YANDEX_API_KEY", YA_API_KEY), ("YANDEX_FOLDER_ID", FOLDER))
+        if not v
+    ]
+    if missing:
+        log.error("не заданы секреты: %s", ", ".join(missing))
+        raise RuntimeError(f"не заданы секреты: {', '.join(missing)}")
+
+
+def _choose_topic(used, holiday):
+    if holiday:
+        print(
+            f"Праздничное окно: {holiday['name']} ({holiday['date']}, через "
+            f"{holiday['days_left']} дн.) — тема строится вокруг праздника"
+        )
+    # Антиповтор: журнал used_topics.txt + ретрай до 3 попыток.
+    # Вместо «скипа» прогона просим модель ещё раз — слоты расписания
+    # не теряются из-за повтора. v8: добавлен отсев шаблонных зачинов.
+    seen = {str(u).strip().lower() for u in used if u}
+    topic = None
+    candidate = None
+    for attempt in range(1, 4):
+        candidate = make_topic(used, None, holiday)
+        if not candidate:
+            print(f"Тема: модель вернула пусто — попытка {attempt}/3")
+            continue
+        if candidate.strip().lower() in seen:
+            print(f"Тема: «{candidate}» уже выходила дословно — "
+                  f"подбираю другую ({attempt}/3)")
+            continue
+        if _is_template_topic(candidate):
+            print(f"Тема: «{candidate}» — шаблонный зачин "
+                  f"(«а что, если» и подобные) — подбираю другую ({attempt}/3)")
+            continue
+        clash = _topics_similar(candidate, used)
+        if clash:
+            print(f"Тема: «{candidate}» похожа на «{clash}» — "
+                  f"подбираю другую ({attempt}/3)")
+            continue
+        if topic_on_cooldown(candidate):
+            print(f"Тема: «{candidate}» на кулдауне — подбираю другую "
+                  f"({attempt}/3)")
+            continue
+        topic = candidate
+        break
+    if topic is None:
+        # 3 попытки не дали свежей темы — берём резервный список, чтобы
+        # слот расписания не пропал. Редкий случай.
+        # НЕ candidate: это мог быть повтор/шаблон/тема на кулдауне.
+        topic = _pick_fallback_topic(used) or candidate
+        print("Тема: свежих вариантов нет за 3 попытки — беру резервную")
+    print("Тема:", topic)
+    return topic
+
+
+def _write_script(topic, holiday):
+    story, master, style, char = make_video_prompt(topic, None, holiday)
+    scenes = make_scenes(topic, story, style, char, None, holiday)
+    print(f"Сценарий готов: {len(scenes)} сцен")
+    return scenes, story, master, style, char
+
+
+def _early_exit_code(run_id, topic, scenes, stage):
     if not scenes:
         log.error("сценарий пуст — нечего рендерить")
         return 1
@@ -525,207 +571,599 @@ def main(dry_run: bool = False, stage: str = "all"):
             emoji="📝",
         )
         return 0
+    return None
 
-    failures = []
-    tmp_ru = tempfile.mkdtemp()
-    tmp_en = None
-    crashed = False
-    published_any = False
-    manual_publications = []
-    ambiguous_publications = []
-    # Видео в VK уже загружено (publish_vk отработал хотя бы частично):
-    # нужно отдельно от подтверждённой публикации, чтобы clip-фолбэк
-    # не загрузил вторую копию ролика в группу.
-    vk_video_uploaded = False
-    anim_paths = None
-    clips = []
-    clips_en = []
-    current_stage = "init"
 
-    youtube_ready = False
-    yt_video = None
-    yt_title = None
-    yt_desc = None
-    yt_tags = None
-    yt_lang = "en"
-
+def _pipeline_budget_sec():
     try:
-        PIPELINE_BUDGET_SEC = max(
+        return max(
             120, int(os.getenv("PIPELINE_BUDGET_SEC") or "1800")
         )
     except (TypeError, ValueError):
-        PIPELINE_BUDGET_SEC = 1800
-    t_pipeline = time.time()
+        return 1800
+
+
+def _stage_images(st: _RunState):
+    st.items_ru = []
+    for i, s in enumerate(st.scenes):
+        if time.time() - st.t_pipeline > st.budget_sec:
+            log.warning(
+                "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
+                st.budget_sec,
+                i,
+                len(st.scenes) - 1,
+            )
+            print(
+                f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
+                f"сцены {i + 1}/{len(st.scenes)} не генерим"
+            )
+            break
+        reuse = None
+        if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
+            reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
+        img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse)
+        prompt = f"{s.get('prompt') or st.master}, {st.master}, {st.style}"
+        st.items_ru.append((img, prompt))
+
+
+def _stage_animate(st: _RunState):
+    st.anim_paths, st.t_pipeline = _animate_batch(
+        st.items_ru, st.tmp_ru, st.t_pipeline
+    )
+    if st.anim_paths:
+        print(f"Анимация: {sum(1 for p in st.anim_paths if p)} клипов")
+    else:
+        gs_progress.warn(
+            "Ни HF, ни Kaggle не дали анимаций — "
+            "все сцены останутся статичными"
+        )
+
+
+def _stage_clips(st: _RunState):
+    clips_by_idx = {}
+    for i, s in enumerate(st.scenes):
+        if time.time() - st.t_pipeline > st.budget_sec:
+            log.warning(
+                "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
+                st.budget_sec,
+                i,
+                len(st.scenes) - 1,
+            )
+            print(
+                f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
+                f"сцены {i + 1}/{len(st.scenes)} не генерим"
+            )
+            break
+        if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
+            reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
+        else:
+            reuse = None
+        clip = make_clip(
+            s,
+            i,
+            st.tmp_ru,
+            st.style,
+            st.master,
+            reuse_image=reuse,
+            is_last=(i == len(st.scenes) - 1),
+        )
+        clips_by_idx[i] = clip
+    clips = [clips_by_idx[i] for i in sorted(clips_by_idx)]
+    st.clips = clips
+    if not clips:
+        log.error("пайплайн: бюджет исчерпан до первой сцены — рендерить нечего")
+        raise RuntimeError("бюджет пайплайна исчерпан до первой сцены")
+
+    for i, ap in enumerate(st.anim_paths or []):
+        if not ap or i >= len(clips):
+            continue
+        old = clips[i]
+        try:
+            clips[i] = build_anim_clip(
+                ap,
+                st.scenes[i]["text"],
+                st.tmp_ru,
+                old,
+                hook_text=st.scenes[i].get("hook") if i == 0 else None,
+                cap_index=i,
+                is_last=(i == len(st.scenes) - 1),
+            )
+            try:
+                old.close()
+            except Exception:
+                pass
+            print(f"Сцена {i + 1}: анимация подменена")
+        except Exception as e:
+            print(f"Анимация сцены {i + 1} не собралась ({e}) — статика")
+
+
+def _stage_render_ru(st: _RunState):
+    ru_out = str(run_dir(st.run_id) / "short_ru.mp4")
+    if stage_done(st.run_id, "render_ru") and os.path.exists(ru_out):
+        print(f"[cache] render_ru уже готов — использую {ru_out}")
+        shutil.copyfile(ru_out, "short_ru.mp4")
+    else:
+        assemble_and_render(st.clips, st.tmp_ru, "short_ru.mp4")
+        shutil.copyfile("short_ru.mp4", ru_out)
+        mark_stage(st.run_id, "render_ru")
+    print("Русская версия готова: short_ru.mp4")
+
+    st.thumb_base = None
+    if THUMB_ON:
+        try:
+            st.thumb_base = make_thumbnail(
+                st.topic,
+                st.char,
+                st.master,
+                st.style,
+                st.tmp_ru,
+                fallback_image=os.path.join(st.tmp_ru, "img0.png"),
+            )
+        except Exception as e:
+            log.warning("обложка не собралась: %s", e)
+            print(f"Обложка не собралась ({str(e)[:80]})")
+
+    st.title_ru = make_title(st.topic)
+    st.tags_ru = make_hashtags(st.topic, "ru")
+    desc = (
+        f"{st.topic}\n\nПодпишись, чтобы не пропустить новые факты!\n\n{CHANNELS}"
+    )
+    if DONATE:
+        desc += f"\n\nПоддержать: {DONATE}"
+    if PARTNERS:
+        desc += f"\n\n{PARTNERS}"
+    desc += "\n\n" + st.tags_ru
+    st.desc = desc
+
+
+def _plan_platforms() -> _PlatformPlan:
+    yt_env = (os.getenv("YT_UPLOAD", "on") or "on").lower() == "on"
+    yt_ready = all(
+        (os.environ.get(k) or "").strip()
+        for k in ("YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET")
+    )
+    platforms = {
+        p.strip().lower()
+        for p in (os.getenv("PLATFORMS") or "vk,telegram,youtube").split(",")
+        if p.strip()
+    }
+
+    en_wanted = (
+        EN_YOUTUBE
+        and yt_env
+        and yt_ready
+        and "youtube" in platforms
+    )
+    return _PlatformPlan(
+        yt_env=yt_env,
+        yt_ready=yt_ready,
+        platforms=platforms,
+        en_wanted=en_wanted,
+    )
+
+
+def _stage_english(st: _RunState, plan: _PlatformPlan):
+    if plan.en_wanted:
+        try:
+            scenes_en = make_scenes_en(st.scenes)
+            if not scenes_en:
+                log.warning(
+                    "make_scenes_en вернул пусто — YouTube пропущен "
+                    "(русскую версию в YouTube не публикуем)"
+                )
+                print(
+                    "YouTube: пропущен — EN-перевод сцен не получен, "
+                    "русскую версию в YouTube не публикуем"
+                )
+            elif time.time() - st.t_pipeline > st.budget_sec:
+                log.warning("пайплайн: бюджет исчерпан — EN-версию пропускаем")
+                print(
+                    "YouTube: пропущен — бюджет пайплайна исчерпан до EN, "
+                    "русскую версию в YouTube не публикуем"
+                )
+            else:
+                st.tmp_en = tempfile.mkdtemp()
+                st.clips_en = []
+                en_aborted = False
+                for i, s in enumerate(scenes_en):
+                    if time.time() - st.t_pipeline > st.budget_sec:
+                        en_aborted = True
+                        log.warning(
+                            "пайплайн: бюджет исчерпан — EN прерываю на сцене %d", i
+                        )
+                        print(f"EN-версия: прервана по бюджету на сцене {i + 1}")
+                        break
+                    if i == len(scenes_en) - 1 and i > 0 and _is_cta(s):
+                        reuse_en = os.path.join(st.tmp_ru, f"img{i - 1}.png")
+                    else:
+                        reuse_en = os.path.join(st.tmp_ru, f"img{i}.png")
+                    st.clips_en.append(
+                        make_clip(
+                            s,
+                            i,
+                            st.tmp_en,
+                            st.style,
+                            st.master,
+                            reuse_image=reuse_en,
+                            lang="en",
+                            is_last=(i == len(scenes_en) - 1),
+                        )
+                    )
+                if en_aborted:
+                    for c in st.clips_en:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                    st.clips_en = []
+                    print(
+                        "YouTube: пропущен — EN-версия прервана по бюджету, "
+                        "русскую версию в YouTube не публикуем"
+                    )
+                else:
+                    for i, ap in enumerate(st.anim_paths or []):
+                        if not ap or i >= len(st.clips_en):
+                            continue
+                        old_en = st.clips_en[i]
+                        try:
+                            st.clips_en[i] = build_anim_clip(
+                                ap,
+                                scenes_en[i]["text"],
+                                st.tmp_en,
+                                old_en,
+                                cap_index=i,
+                                is_last=(i == len(scenes_en) - 1),
+                                lang="en",
+                            )
+                            try:
+                                old_en.close()
+                            except Exception:
+                                pass
+                        except Exception as e:
+                            print(
+                                f"EN: анимация сцены {i + 1} не собралась ({e}) — статика"
+                            )
+                    st.current_stage = "render_en"
+                    en_out = str(run_dir(st.run_id) / "short_en.mp4")
+                    if stage_done(st.run_id, "render_en") and os.path.exists(en_out):
+                        print(f"[cache] render_en уже готов — использую {en_out}")
+                        shutil.copyfile(en_out, "short_en.mp4")
+                    else:
+                        assemble_and_render(st.clips_en, st.tmp_en, "short_en.mp4")
+                        shutil.copyfile("short_en.mp4", en_out)
+                        mark_stage(st.run_id, "render_en")
+                    st.yt_video, st.yt_lang = "short_en.mp4", "en"
+                    st.yt_title = make_title_en(st.topic)
+                    st.yt_tags = make_hashtags(st.topic, "en")
+                    st.yt_desc = (
+                        f"{st.yt_title}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}"
+                    )
+                    if DONATE:
+                        st.yt_desc += f"\n\nSupport: {DONATE}"
+                    if PARTNERS:
+                        st.yt_desc += f"\n\n{PARTNERS}"
+                    st.yt_desc += "\n\n" + st.yt_tags
+                    st.youtube_ready = True
+                    print("Английская версия готова: short_en.mp4")
+        except Exception as e:
+            log.exception("EN-версия не собралась — YouTube пропущен")
+            print(
+                f"YouTube: пропущен — EN-версия не собралась "
+                f"({type(e).__name__}: {str(e)[:120]}), "
+                f"русскую версию в YouTube не публикуем"
+            )
+
+
+def _stage_thumbnails(st: _RunState):
+    st.thumb_ru = (
+        _add_thumb_caption(st.thumb_base, st.tmp_ru, st.title_ru, "ru")
+        if st.thumb_base
+        else None
+    )
+    st.thumb_en = None
+    if st.youtube_ready and st.thumb_base and st.tmp_en:
+        st.thumb_en = _add_thumb_caption(
+            st.thumb_base, st.tmp_en, st.yt_title, "en"
+        )
+
+
+def _try_publish(st: _RunState, name, fn, *args, **kwargs):
+    """Статус публикации: ok / manual / ambiguous / skipped / failed.
+
+    Успех (published_any/mark_published) даёт только подтверждённая
+    публикация ok. manual и ambiguous не считаются успехом и не
+    блокируют повтор.
+    """
+    try:
+        res = fn(*args, **kwargs)
+        if res == "manual":
+            # Видео загружено, но VK не принял shortVideo.* / wallpost:
+            # публикация не завершена автоматически. Не пишем «OK»,
+            # чтобы в логе и уведомлении не было ложного «всё вышло».
+            st.manual_publications.append(name)
+            print(
+                f"{name}: ВРУЧНУЮ — видео загружено, но публикацию "
+                f"нужно завершить вручную"
+            )
+            return "manual"
+        print(f"{name}: OK")
+        return "ok"
+    except PublishSkipped as e:
+        log.info("%s: пропущено — %s", name, e)
+        print(f"{name}: пропущено — {e}")
+        return "skipped"
+    except VkAmbiguous as e:
+        st.ambiguous_publications.append(name)
+        print(f"{name}: НЕЯСНО — {e} (публикация не подтверждена)")
+        return "ambiguous"
+    except Exception as e:
+        log.exception("%s: ОШИБКА", name)
+        st.failures.append(f"{name}: {redact(str(e))}")
+        return "failed"
+
+
+def _stage_publish(st: _RunState, plan: _PlatformPlan):
+    if st.stage in ("all", "publish") and not st.dry_run:
+        if st.youtube_ready:
+            yt_thumb = st.thumb_en
+            if _try_publish(
+                st,
+                "YouTube",
+                upload_youtube,
+                st.yt_video,
+                st.yt_title,
+                st.yt_desc,
+                st.yt_tags,
+                st.yt_lang,
+                yt_thumb,
+            ) == "ok":
+                st.published_any = True
+        elif "youtube" in plan.platforms:
+            print(
+                "YouTube: пропущен — нет готовой EN-версии "
+                "(русская версия в YouTube не публикуется)"
+            )
+
+        if "vk" in plan.platforms and COMMUNITY_TOKEN:
+            vk_status = _try_publish(
+                st, "VK", publish_vk, "short_ru.mp4", st.title_ru, st.desc)
+            if vk_status == "ok":
+                st.published_any = True
+            if vk_status in ("ok", "manual", "ambiguous"):
+                st.vk_video_uploaded = True
+        elif "vk" in plan.platforms:
+            print("VK: пропущен (нет VK_COMMUNITY_TOKEN)")
+
+        # VK_MODE=clip: publish_vk уже публикует Клип. Отдельный пункт
+        # vk_clip дал бы второй клип — пропускаем дубль.
+        vk_clip_duplicate = (
+            VK_MODE == "clip" and "vk" in plan.platforms and bool(COMMUNITY_TOKEN)
+        )
+        if "vk_clip" in plan.platforms:
+            if vk_clip_duplicate:
+                print("VK Clip: пропущен — VK_MODE=clip, клип уже "
+                      "публикуется через 'vk'")
+            elif USER_TOKEN:
+                if _try_publish(
+                    st,
+                    "VK Clip",
+                    publish_vk_clip,
+                    "short_ru.mp4",
+                    st.title_ru,
+                    st.desc,
+                    manual_fallback=not st.vk_video_uploaded,
+                ) == "ok":
+                    st.published_any = True
+            else:
+                print("VK Clip: пропущен (нет VK_USER_TOKEN)")
+
+        if "telegram" in plan.platforms and TG and TG_CHAT:
+            if _try_publish(st, "Telegram", send_tg, "short_ru.mp4", st.desc) == "ok":
+                st.published_any = True
+        elif "telegram" in plan.platforms:
+            print("Telegram: пропущен (нет TG_BOT_TOKEN / TG_CHAT_ID)")
+    else:
+        print("[dry-run / stage] публикация пропущена")
+
+    if st.published_any:
+        mark_published(st.run_id, st.topic)
+        notify_success(
+            st.run_id, st.topic,
+            manual=st.manual_publications or None,
+            ambiguous=st.ambiguous_publications or None,
+        )
+
+
+def _report_result(st: _RunState) -> int:
+    if st.crashed or not st.published_any:
+        log.error("успешных публикаций нет: failures=%s", st.failures)
+        title = "ПУБЛИКАЦИЙ НЕТ"
+        if st.manual_publications and st.ambiguous_publications:
+            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ И ПРОВЕРИТЬ ВРУЧНУЮ"
+        elif st.manual_publications:
+            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ ВРУЧНУЮ"
+        elif st.ambiguous_publications:
+            title = "ПУБЛИКАЦИЙ НЕТ — СТАТУС НЕ ПОДТВЕРЖДЁН"
+        details = [
+            title,
+            f"Тема: {st.topic}",
+            f"run_id: {st.run_id}",
+            f"Ошибки: {st.failures or 'см. лог выше'}",
+        ]
+        if st.manual_publications:
+            details.append(
+                f"Завершить вручную: {', '.join(st.manual_publications)}"
+            )
+        if st.ambiguous_publications:
+            details.append(
+                f"Статус не подтверждён: {', '.join(st.ambiguous_publications)}"
+            )
+        gs_progress.banner(details, emoji="❌")
+        if not st.crashed:
+            try:
+                notify_failure(
+                    st.run_id,
+                    st.current_stage,
+                    f"нет успешных публикаций (failures={st.failures})",
+                )
+            except Exception as e:
+                log.exception("notify_failure упал: %s", e)
+        if st.manual_publications or st.ambiguous_publications:
+            try:
+                notify_manual(
+                    st.run_id, st.topic,
+                    manual=st.manual_publications or None,
+                    ambiguous=st.ambiguous_publications or None,
+                )
+            except Exception as e:
+                log.exception("notify_manual упал: %s", e)
+        return 1
+    if st.failures:
+        log.warning("частичный успех: %s", st.failures)
+        details = [
+            "ГОТОВО, НО С ОШИБКАМИ",
+            f"Тема: {st.topic}",
+            f"run_id: {st.run_id}",
+            f"Ошибки: {st.failures}",
+        ]
+        if st.manual_publications:
+            details.append(
+                f"Завершить вручную: {', '.join(st.manual_publications)}"
+            )
+        if st.ambiguous_publications:
+            details.append(
+                f"Статус не подтверждён: {', '.join(st.ambiguous_publications)}"
+            )
+        gs_progress.banner(details, emoji="⚠️")
+    elif st.manual_publications or st.ambiguous_publications:
+        if st.ambiguous_publications:
+            title = "ОПУБЛИКОВАНО, НО ЕСТЬ НЕЯСНЫЕ ПУБЛИКАЦИИ"
+            emoji = "⚠️"
+        else:
+            title = "ОПУБЛИКОВАНО, НО НУЖНО ВРУЧНУЮ"
+            emoji = "📝"
+        log.info(
+            "опубликовано; требуется ручное завершение: manual=%s, ambiguous=%s",
+            st.manual_publications, st.ambiguous_publications,
+        )
+        details = [
+            title,
+            f"Тема: {st.topic}",
+            f"run_id: {st.run_id}",
+        ]
+        if st.manual_publications:
+            details.append(
+                f"Завершить вручную: {', '.join(st.manual_publications)}"
+            )
+        if st.ambiguous_publications:
+            details.append(
+                f"Статус не подтверждён: {', '.join(st.ambiguous_publications)}"
+            )
+        gs_progress.banner(details, emoji=emoji)
+    else:
+        log.info("всё опубликовано")
+        gs_progress.banner(
+            ["ВСЁ ОПУБЛИКОВАНО",
+             f"Тема: {st.topic}",
+             f"run_id: {st.run_id}",
+             "Ролик вышел во все платформы"],
+            emoji="🎉",
+        )
+    return 0
+
+
+def main(dry_run: bool = False, stage: str = "all"):
+    _setup_logging()
+
+    gs_progress.banner(
+        [f"Запуск: {'DRY-RUN' if dry_run else stage}",
+         f"Всего этапов: {gs_progress.TOTAL_STEPS}",
+         f"HF: {(os.getenv('USE_HF_ANIM', 'on') or 'on').lower()}, "
+         f"Kaggle: {'on' if USE_KAGGLE else 'off'}"],
+        emoji="🚀",
+    )
+
+    with gs_progress.stage(1, "Проверяю секреты", hint="Yandex API + окружение"):
+        _check_secrets()
+
+    with gs_progress.stage(2, "Придумываю тему", hint="YandexGPT"):
+        used = read_used_topics()
+        holiday = holiday_seed()
+        topic = _choose_topic(used, holiday)
+
+    run_id = _make_run_id(topic)
+    try:
+        with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
+            scenes, story, master, style, char = _write_script(topic, holiday)
+    except Exception as e:
+        log.exception("этап сценария упал")
+        print(f"КРИТИЧНО: этап сценария упал — {type(e).__name__}: {e}")
+        mark_failed(run_id, "script", str(e))
+        try:
+            notify_failure(run_id, "script", str(e))
+        except Exception as ne:
+            log.exception("notify_failure упал: %s", ne)
+        return 1
+
+    exit_code = _early_exit_code(run_id, topic, scenes, stage)
+    if exit_code is not None:
+        return exit_code
+
+    st = _RunState(
+        topic=topic,
+        run_id=run_id,
+        scenes=scenes,
+        story=story,
+        master=master,
+        style=style,
+        char=char,
+        stage=stage,
+        dry_run=dry_run,
+    )
+    st.tmp_ru = tempfile.mkdtemp()
+    st.budget_sec = _pipeline_budget_sec()
+    st.t_pipeline = time.time()
 
     try:
         # ── ЭТАП 4: картинки ─────────────────────────────────────
-        current_stage = "images"
-        items_ru = []
+        st.current_stage = "images"
         with gs_progress.stage(4, "Рисую картинки",
-                               hint=f"Alice AI: {len(scenes)} кадров, ~4 сек на кадр"):
-            for i, s in enumerate(scenes):
-                if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
-                    log.warning(
-                        "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
-                        PIPELINE_BUDGET_SEC,
-                        i,
-                        len(scenes) - 1,
-                    )
-                    print(
-                        f"Пайплайн: бюджет {PIPELINE_BUDGET_SEC} с исчерпан — "
-                        f"сцены {i + 1}/{len(scenes)} не генерим"
-                    )
-                    break
-                reuse = None
-                if i == len(scenes) - 1 and i > 0 and _is_cta(s):
-                    reuse = os.path.join(tmp_ru, f"img{i - 1}.png")
-                img = _prepare_image(s, i, tmp_ru, style, master, reuse)
-                prompt = f"{s.get('prompt') or master}, {master}, {style}"
-                items_ru.append((img, prompt))
+                               hint=f"Alice AI: {len(st.scenes)} кадров, ~4 сек на кадр"):
+            _stage_images(st)
 
         # ── ЭТАП 5: оживление (HF → Kaggle fallback) ─────────────
-        current_stage = "animate"
+        st.current_stage = "animate"
         with gs_progress.stage(5, "Оживляю (HF → Kaggle fallback)",
                                hint="HF Space: ~30–40 сек/сцену; Kaggle: ~30 мин если HF не сработал"):
-            anim_paths, t_pipeline = _animate_batch(items_ru, tmp_ru, t_pipeline)
-            if anim_paths:
-                print(f"Анимация: {sum(1 for p in anim_paths if p)} клипов")
-            else:
-                gs_progress.warn(
-                    "Ни HF, ни Kaggle не дали анимаций — "
-                    "все сцены останутся статичными"
-                )
+            _stage_animate(st)
 
         # ── ЭТАП 6: сборка клипов ────────────────────────────────
-        current_stage = "clips"
+        st.current_stage = "clips"
         with gs_progress.stage(6, "Собираю клипы",
                                hint="Ken Burns + субтитры + тизеры + анимации"):
-            clips_by_idx = {}
-            for i, s in enumerate(scenes):
-                if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
-                    log.warning(
-                        "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
-                        PIPELINE_BUDGET_SEC,
-                        i,
-                        len(scenes) - 1,
-                    )
-                    print(
-                        f"Пайплайн: бюджет {PIPELINE_BUDGET_SEC} с исчерпан — "
-                        f"сцены {i + 1}/{len(scenes)} не генерим"
-                    )
-                    break
-                if i == len(scenes) - 1 and i > 0 and _is_cta(s):
-                    reuse = os.path.join(tmp_ru, f"img{i - 1}.png")
-                else:
-                    reuse = None
-                clip = make_clip(
-                    s,
-                    i,
-                    tmp_ru,
-                    style,
-                    master,
-                    reuse_image=reuse,
-                    is_last=(i == len(scenes) - 1),
-                )
-                clips_by_idx[i] = clip
-            clips = [clips_by_idx[i] for i in sorted(clips_by_idx)]
-            if not clips:
-                log.error("пайплайн: бюджет исчерпан до первой сцены — рендерить нечего")
-                raise RuntimeError("бюджет пайплайна исчерпан до первой сцены")
-
-            for i, ap in enumerate(anim_paths or []):
-                if not ap or i >= len(clips):
-                    continue
-                old = clips[i]
-                try:
-                    clips[i] = build_anim_clip(
-                        ap,
-                        scenes[i]["text"],
-                        tmp_ru,
-                        old,
-                        hook_text=scenes[i].get("hook") if i == 0 else None,
-                        cap_index=i,
-                        is_last=(i == len(scenes) - 1),
-                    )
-                    try:
-                        old.close()
-                    except Exception:
-                        pass
-                    print(f"Сцена {i + 1}: анимация подменена")
-                except Exception as e:
-                    print(f"Анимация сцены {i + 1} не собралась ({e}) — статика")
+            _stage_clips(st)
 
         # ── ЭТАП 7: русское видео ────────────────────────────────
         with gs_progress.stage(7, "Собираю русское видео",
                                hint="ffmpeg: склейка + музыка + голос + обложка"):
-            current_stage = "render_ru"
-            ru_out = str(run_dir(run_id) / "short_ru.mp4")
-            if stage_done(run_id, "render_ru") and os.path.exists(ru_out):
-                print(f"[cache] render_ru уже готов — использую {ru_out}")
-                shutil.copyfile(ru_out, "short_ru.mp4")
-            else:
-                assemble_and_render(clips, tmp_ru, "short_ru.mp4")
-                shutil.copyfile("short_ru.mp4", ru_out)
-                mark_stage(run_id, "render_ru")
-            print("Русская версия готова: short_ru.mp4")
+            st.current_stage = "render_ru"
+            _stage_render_ru(st)
 
-            thumb_base = None
-            if THUMB_ON:
-                try:
-                    thumb_base = make_thumbnail(
-                        topic,
-                        char,
-                        master,
-                        style,
-                        tmp_ru,
-                        fallback_image=os.path.join(tmp_ru, "img0.png"),
-                    )
-                except Exception as e:
-                    log.warning("обложка не собралась: %s", e)
-                    print(f"Обложка не собралась ({str(e)[:80]})")
-
-            title_ru = make_title(topic)
-            tags_ru = make_hashtags(topic, "ru")
-            desc = (
-                f"{topic}\n\nПодпишись, чтобы не пропустить новые факты!\n\n{CHANNELS}"
-            )
-            if DONATE:
-                desc += f"\n\nПоддержать: {DONATE}"
-            if PARTNERS:
-                desc += f"\n\n{PARTNERS}"
-            desc += "\n\n" + tags_ru
-
-        yt_env = (os.getenv("YT_UPLOAD", "on") or "on").lower() == "on"
-        yt_ready = all(
-            (os.environ.get(k) or "").strip()
-            for k in ("YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET")
-        )
-        platforms = {
-            p.strip().lower()
-            for p in (os.getenv("PLATFORMS") or "vk,telegram,youtube").split(",")
-            if p.strip()
-        }
-
-        en_wanted = (
-            EN_YOUTUBE
-            and yt_env
-            and yt_ready
-            and "youtube" in platforms
-        )
+        plan = _plan_platforms()
 
         # ── ЭТАП 8: английское видео ─────────────────────────────
         gs_progress.step(8, "Собираю английское видео (для YouTube)",
                          hint="EN-перевод + рендер: нужно для YouTube")
 
-        if not en_wanted:
+        if not plan.en_wanted:
             reasons = []
             if not EN_YOUTUBE:
                 reasons.append("EN_YOUTUBE=off")
-            if not yt_env:
+            if not plan.yt_env:
                 reasons.append("YT_UPLOAD=off")
-            if not yt_ready:
+            if not plan.yt_ready:
                 reasons.append("нет YT_* токенов")
-            if "youtube" not in platforms:
+            if "youtube" not in plan.platforms:
                 reasons.append("'youtube' не в PLATFORMS")
             print(
                 "EN-версия: не собирается ("
@@ -733,248 +1171,37 @@ def main(dry_run: bool = False, stage: str = "all"):
                 + ") — YouTube будет пропущен, русская версия в YouTube не идёт"
             )
 
-        if en_wanted:
-            try:
-                scenes_en = make_scenes_en(scenes)
-                if not scenes_en:
-                    log.warning(
-                        "make_scenes_en вернул пусто — YouTube пропущен "
-                        "(русскую версию в YouTube не публикуем)"
-                    )
-                    print(
-                        "YouTube: пропущен — EN-перевод сцен не получен, "
-                        "русскую версию в YouTube не публикуем"
-                    )
-                elif time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
-                    log.warning("пайплайн: бюджет исчерпан — EN-версию пропускаем")
-                    print(
-                        "YouTube: пропущен — бюджет пайплайна исчерпан до EN, "
-                        "русскую версию в YouTube не публикуем"
-                    )
-                else:
-                    tmp_en = tempfile.mkdtemp()
-                    clips_en = []
-                    en_aborted = False
-                    for i, s in enumerate(scenes_en):
-                        if time.time() - t_pipeline > PIPELINE_BUDGET_SEC:
-                            en_aborted = True
-                            log.warning(
-                                "пайплайн: бюджет исчерпан — EN прерываю на сцене %d", i
-                            )
-                            print(f"EN-версия: прервана по бюджету на сцене {i + 1}")
-                            break
-                        if i == len(scenes_en) - 1 and i > 0 and _is_cta(s):
-                            reuse_en = os.path.join(tmp_ru, f"img{i - 1}.png")
-                        else:
-                            reuse_en = os.path.join(tmp_ru, f"img{i}.png")
-                        clips_en.append(
-                            make_clip(
-                                s,
-                                i,
-                                tmp_en,
-                                style,
-                                master,
-                                reuse_image=reuse_en,
-                                lang="en",
-                                is_last=(i == len(scenes_en) - 1),
-                            )
-                        )
-                    if en_aborted:
-                        for c in clips_en:
-                            try:
-                                c.close()
-                            except Exception:
-                                pass
-                        clips_en = []
-                        print(
-                            "YouTube: пропущен — EN-версия прервана по бюджету, "
-                            "русскую версию в YouTube не публикуем"
-                        )
-                    else:
-                        for i, ap in enumerate(anim_paths or []):
-                            if not ap or i >= len(clips_en):
-                                continue
-                            old_en = clips_en[i]
-                            try:
-                                clips_en[i] = build_anim_clip(
-                                    ap,
-                                    scenes_en[i]["text"],
-                                    tmp_en,
-                                    old_en,
-                                    cap_index=i,
-                                    is_last=(i == len(scenes_en) - 1),
-                                    lang="en",
-                                )
-                                try:
-                                    old_en.close()
-                                except Exception:
-                                    pass
-                            except Exception as e:
-                                print(
-                                    f"EN: анимация сцены {i + 1} не собралась ({e}) — статика"
-                                )
-                        current_stage = "render_en"
-                        en_out = str(run_dir(run_id) / "short_en.mp4")
-                        if stage_done(run_id, "render_en") and os.path.exists(en_out):
-                            print(f"[cache] render_en уже готов — использую {en_out}")
-                            shutil.copyfile(en_out, "short_en.mp4")
-                        else:
-                            assemble_and_render(clips_en, tmp_en, "short_en.mp4")
-                            shutil.copyfile("short_en.mp4", en_out)
-                            mark_stage(run_id, "render_en")
-                        yt_video, yt_lang = "short_en.mp4", "en"
-                        yt_title = make_title_en(topic)
-                        yt_tags = make_hashtags(topic, "en")
-                        yt_desc = (
-                            f"{yt_title}\n\nSubscribe for more amazing facts!\n\n{CHANNELS_EN}"
-                        )
-                        if DONATE:
-                            yt_desc += f"\n\nSupport: {DONATE}"
-                        if PARTNERS:
-                            yt_desc += f"\n\n{PARTNERS}"
-                        yt_desc += "\n\n" + yt_tags
-                        youtube_ready = True
-                        print("Английская версия готова: short_en.mp4")
-            except Exception as e:
-                log.exception("EN-версия не собралась — YouTube пропущен")
-                print(
-                    f"YouTube: пропущен — EN-версия не собралась "
-                    f"({type(e).__name__}: {str(e)[:120]}), "
-                    f"русскую версию в YouTube не публикуем"
-                )
+        _stage_english(st, plan)
 
-        if en_wanted and youtube_ready:
+        if plan.en_wanted and st.youtube_ready:
             gs_progress.ok(8, "Собираю английское видео (для YouTube)")
-        elif en_wanted and not youtube_ready:
+        elif plan.en_wanted and not st.youtube_ready:
             gs_progress.skip(8, "Собираю английское видео (для YouTube)",
                              reason="EN не собралось — YouTube пропущен")
         else:
             gs_progress.skip(8, "Собираю английское видео (для YouTube)",
                              reason="EN не требуется (EN_YOUTUBE=off / нет токенов / YouTube не в PLATFORMS)")
 
-        thumb_ru = (
-            _add_thumb_caption(thumb_base, tmp_ru, title_ru, "ru")
-            if thumb_base
-            else None
-        )
-        thumb_en = None
-        if youtube_ready and thumb_base and tmp_en:
-            thumb_en = _add_thumb_caption(thumb_base, tmp_en, yt_title, "en")
-
-        def _try_publish(name, fn, *args, **kwargs):
-            """Статус публикации: ok / manual / ambiguous / skipped / failed.
-
-            Успех (published_any/mark_published) даёт только подтверждённая
-            публикация ok. manual и ambiguous не считаются успехом и не
-            блокируют повтор.
-            """
-            try:
-                res = fn(*args, **kwargs)
-                if res == "manual":
-                    # Видео загружено, но VK не принял shortVideo.* / wallpost:
-                    # публикация не завершена автоматически. Не пишем «OK»,
-                    # чтобы в логе и уведомлении не было ложного «всё вышло».
-                    manual_publications.append(name)
-                    print(
-                        f"{name}: ВРУЧНУЮ — видео загружено, но публикацию "
-                        f"нужно завершить вручную"
-                    )
-                    return "manual"
-                print(f"{name}: OK")
-                return "ok"
-            except PublishSkipped as e:
-                log.info("%s: пропущено — %s", name, e)
-                print(f"{name}: пропущено — {e}")
-                return "skipped"
-            except VkAmbiguous as e:
-                ambiguous_publications.append(name)
-                print(f"{name}: НЕЯСНО — {e} (публикация не подтверждена)")
-                return "ambiguous"
-            except Exception as e:
-                log.exception("%s: ОШИБКА", name)
-                failures.append(f"{name}: {e}")
-                return "failed"
+        _stage_thumbnails(st)
 
         gs_progress.step(9, "Публикую",
-                         hint=f"платформы: {', '.join(sorted(platforms)) or 'нет'}")
+                         hint=f"платформы: {', '.join(sorted(plan.platforms)) or 'нет'}")
 
-        current_stage = "publish"
-        if stage in ("all", "publish") and not dry_run:
-            if youtube_ready:
-                yt_thumb = thumb_en
-                if _try_publish(
-                    "YouTube",
-                    upload_youtube,
-                    yt_video,
-                    yt_title,
-                    yt_desc,
-                    yt_tags,
-                    yt_lang,
-                    yt_thumb,
-                ) == "ok":
-                    published_any = True
-            elif "youtube" in platforms:
-                print(
-                    "YouTube: пропущен — нет готовой EN-версии "
-                    "(русская версия в YouTube не публикуется)"
-                )
-
-            if "vk" in platforms and COMMUNITY_TOKEN:
-                vk_status = _try_publish(
-                    "VK", publish_vk, "short_ru.mp4", title_ru, desc)
-                if vk_status == "ok":
-                    published_any = True
-                if vk_status in ("ok", "manual", "ambiguous"):
-                    vk_video_uploaded = True
-            elif "vk" in platforms:
-                print("VK: пропущен (нет VK_COMMUNITY_TOKEN)")
-
-            # VK_MODE=clip: publish_vk уже публикует Клип. Отдельный пункт
-            # vk_clip дал бы второй клип — пропускаем дубль.
-            vk_clip_duplicate = (
-                VK_MODE == "clip" and "vk" in platforms and bool(COMMUNITY_TOKEN)
-            )
-            if "vk_clip" in platforms:
-                if vk_clip_duplicate:
-                    print("VK Clip: пропущен — VK_MODE=clip, клип уже "
-                          "публикуется через 'vk'")
-                elif USER_TOKEN:
-                    if _try_publish(
-                        "VK Clip", publish_vk_clip, "short_ru.mp4", title_ru, desc,
-                        manual_fallback=not vk_video_uploaded,
-                    ) == "ok":
-                        published_any = True
-                else:
-                    print("VK Clip: пропущен (нет VK_USER_TOKEN)")
-
-            if "telegram" in platforms and TG and TG_CHAT:
-                if _try_publish("Telegram", send_tg, "short_ru.mp4", desc) == "ok":
-                    published_any = True
-            elif "telegram" in platforms:
-                print("Telegram: пропущен (нет TG_BOT_TOKEN / TG_CHAT_ID)")
-        else:
-            print("[dry-run / stage] публикация пропущена")
-
-        if published_any:
-            mark_published(run_id, topic)
-            notify_success(
-                run_id, topic,
-                manual=manual_publications or None,
-                ambiguous=ambiguous_publications or None,
-            )
+        st.current_stage = "publish"
+        _stage_publish(st, plan)
 
         if stage in ("all", "publish") and not dry_run:
-            if published_any:
+            if st.published_any:
                 gs_progress.ok(9, "Публикую")
-            elif failures:
+            elif st.failures:
                 gs_progress.fail(9, "Публикую",
-                                 err="; ".join(str(f)[:100] for f in failures))
-            elif manual_publications or ambiguous_publications:
+                                 err="; ".join(str(f)[:100] for f in st.failures))
+            elif st.manual_publications or st.ambiguous_publications:
                 parts = []
-                if manual_publications:
-                    parts.append("вручную: " + ", ".join(manual_publications))
-                if ambiguous_publications:
-                    parts.append("не подтверждено: " + ", ".join(ambiguous_publications))
+                if st.manual_publications:
+                    parts.append("вручную: " + ", ".join(st.manual_publications))
+                if st.ambiguous_publications:
+                    parts.append("не подтверждено: " + ", ".join(st.ambiguous_publications))
                 gs_progress.fail(
                     9, "Публикую",
                     err="нет подтверждённых публикаций; " + "; ".join(parts),
@@ -987,116 +1214,34 @@ def main(dry_run: bool = False, stage: str = "all"):
     except Exception as e:
         log.exception("пайплайн упал")
         print(f"КРИТИЧНО: пайплайн упал — {type(e).__name__}: {e}")
-        crashed = True
-        mark_failed(run_id, current_stage, str(e))
+        st.crashed = True
+        mark_failed(st.run_id, st.current_stage, str(e))
         try:
-            notify_failure(run_id, current_stage, str(e))
+            notify_failure(st.run_id, st.current_stage, str(e))
         except Exception as ne:
             log.exception("notify_failure упал: %s", ne)
     finally:
-        for c in clips + clips_en:
+        for c in st.clips + st.clips_en:
             try:
                 c.close()
             except Exception:
                 pass
         _cleanup_output_videos(
-            keep=(not published_any) or bool(failures)
-            or bool(manual_publications) or bool(ambiguous_publications)
+            keep=(not st.published_any) or bool(st.failures)
+            or bool(st.manual_publications) or bool(st.ambiguous_publications)
         )
         if not KEEP_TMP:
-            shutil.rmtree(tmp_ru, ignore_errors=True)
-            if tmp_en:
-                shutil.rmtree(tmp_en, ignore_errors=True)
-        if published_any:
+            shutil.rmtree(st.tmp_ru, ignore_errors=True)
+            if st.tmp_en:
+                shutil.rmtree(st.tmp_en, ignore_errors=True)
+        if st.published_any:
             try:
-                save_used_topic(topic)
+                save_used_topic(st.topic)
             except Exception as e:
                 log.exception("save_used_topic упал: %s", e)
                 print(f"Журнал тем: не удалось сохранить ({type(e).__name__}: {e})")
 
-    if crashed or not published_any:
-        log.error("успешных публикаций нет: failures=%s", failures)
-        title = "ПУБЛИКАЦИЙ НЕТ"
-        if manual_publications and ambiguous_publications:
-            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ И ПРОВЕРИТЬ ВРУЧНУЮ"
-        elif manual_publications:
-            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ ВРУЧНУЮ"
-        elif ambiguous_publications:
-            title = "ПУБЛИКАЦИЙ НЕТ — СТАТУС НЕ ПОДТВЕРЖДЁН"
-        details = [
-            title,
-            f"Тема: {topic}",
-            f"run_id: {run_id}",
-            f"Ошибки: {failures or 'см. лог выше'}",
-        ]
-        if manual_publications:
-            details.append(f"Завершить вручную: {', '.join(manual_publications)}")
-        if ambiguous_publications:
-            details.append(f"Статус не подтверждён: {', '.join(ambiguous_publications)}")
-        gs_progress.banner(details, emoji="❌")
-        if not crashed:
-            try:
-                notify_failure(
-                    run_id,
-                    current_stage,
-                    f"нет успешных публикаций (failures={failures})",
-                )
-            except Exception as e:
-                log.exception("notify_failure упал: %s", e)
-        if manual_publications or ambiguous_publications:
-            try:
-                notify_manual(
-                    run_id, topic,
-                    manual=manual_publications or None,
-                    ambiguous=ambiguous_publications or None,
-                )
-            except Exception as e:
-                log.exception("notify_manual упал: %s", e)
-        return 1
-    if failures:
-        log.warning("частичный успех: %s", failures)
-        details = [
-            "ГОТОВО, НО С ОШИБКАМИ",
-            f"Тема: {topic}",
-            f"run_id: {run_id}",
-            f"Ошибки: {failures}",
-        ]
-        if manual_publications:
-            details.append(f"Завершить вручную: {', '.join(manual_publications)}")
-        if ambiguous_publications:
-            details.append(f"Статус не подтверждён: {', '.join(ambiguous_publications)}")
-        gs_progress.banner(details, emoji="⚠️")
-    elif manual_publications or ambiguous_publications:
-        if ambiguous_publications:
-            title = "ОПУБЛИКОВАНО, НО ЕСТЬ НЕЯСНЫЕ ПУБЛИКАЦИИ"
-            emoji = "⚠️"
-        else:
-            title = "ОПУБЛИКОВАНО, НО НУЖНО ВРУЧНУЮ"
-            emoji = "📝"
-        log.info(
-            "опубликовано; требуется ручное завершение: manual=%s, ambiguous=%s",
-            manual_publications, ambiguous_publications,
-        )
-        details = [
-            title,
-            f"Тема: {topic}",
-            f"run_id: {run_id}",
-        ]
-        if manual_publications:
-            details.append(f"Завершить вручную: {', '.join(manual_publications)}")
-        if ambiguous_publications:
-            details.append(f"Статус не подтверждён: {', '.join(ambiguous_publications)}")
-        gs_progress.banner(details, emoji=emoji)
-    else:
-        log.info("всё опубликовано")
-        gs_progress.banner(
-            ["ВСЁ ОПУБЛИКОВАНО",
-             f"Тема: {topic}",
-             f"run_id: {run_id}",
-             "Ролик вышел во все платформы"],
-            emoji="🎉",
-        )
-    return 0
+    return _report_result(st)
 
 
 if __name__ == "__main__":

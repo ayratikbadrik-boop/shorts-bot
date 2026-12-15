@@ -9,6 +9,9 @@ env/
 # Кэш и временные данные
 .cache/
 *.tmp
+tests/tmp*/
+tests/.state-test-*
+tests/.write-probe-*
 *.log
 tmp_ru/
 tmp_en/
@@ -18,6 +21,10 @@ state.json
 roadmap_excel/
 variables.png
 *.corrupt
+
+# Локальные DSH-плагины (github-mcp с .exe и node_modules) — не должны
+# попадать в репозиторий бота.
+dsh-plugins/
 
 # Сгенерированные артефакты
 short_ru.mp4

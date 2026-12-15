@@ -5,7 +5,7 @@ import os, re
 from PIL import Image, ImageDraw, ImageEnhance
 from gs_api import _flux_safe
 from gs_captions import load_thumb_font, wrap_words
-from gs_clips import _cover_crop
+from gs_imaging import cover_crop
 from gs_config import THUMB_H, THUMB_MAX_BYTES, THUMB_ON, THUMB_TEXT, THUMB_W
 
 
@@ -69,7 +69,7 @@ def make_thumbnail(topic, char, master, style, tmp, fallback_image=None):
                 f.write(data)
             with Image.open(raw_path) as im:
                 img = im.convert("RGB")
-            img = _cover_crop(img, THUMB_W, THUMB_H)
+            img = cover_crop(img, THUMB_W, THUMB_H)
             img = ImageEnhance.Contrast(img).enhance(1.08)
             rgb = img.convert("RGB")
             rgb.save(path, "JPEG", quality=90, optimize=True)

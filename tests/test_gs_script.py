@@ -1,0 +1,132 @@
+# -*- coding: utf-8 -*-
+import os
+import sys
+import unittest
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from tests._stubs import install_moviepy_stub  # noqa: E402
+install_moviepy_stub()
+
+import gs_script  # noqa: E402
+
+
+class TestWordBudget(unittest.TestCase):
+    def test_formula(self):
+        expected = int(max(0.0, gs_script.MAX_TOTAL_SEC - 6.5) * 2.05)
+        self.assertEqual(gs_script._MAX_WORDS_SAFE, expected)
+
+    def test_budget_shape(self):
+        lo, hi = gs_script.TOTAL_WORDS_BUDGET
+        self.assertEqual(lo, 70)
+        self.assertEqual(hi, max(70, min(120, gs_script._MAX_WORDS_SAFE)))
+
+
+class TestWordsCount(unittest.TestCase):
+    def test_simple(self):
+        self.assertEqual(gs_script._words_count([{"text": "a b c"}, {"text": "d e"}]), 5)
+
+    def test_stress_markers_removed(self):
+        # plain_text вырезает "+" — маркеры акцента не должны считаться словами.
+        self.assertEqual(gs_script._words_count([{"text": "при+вет ми+р"}]), 2)
+
+    def test_speaker_prefix_stripped(self):
+        # "Факт: ..." — структурный ярлык, а не слово.
+        self.assertEqual(gs_script._words_count([{"text": "Факт: кит дышит"}]), 2)
+
+
+class TestParseSceneArray(unittest.TestCase):
+    def test_plain_array(self):
+        out = gs_script._parse_scene_array('[{"text": "Привет", "prompt": "к"}]')
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["text"], "Привет")
+
+    def test_fenced_json(self):
+        out = gs_script._parse_scene_array('```json\n[{"text": "x"}]\n```')
+        self.assertEqual(len(out), 1)
+
+    def test_scenes_key(self):
+        out = gs_script._parse_scene_array('{"scenes": [{"text": "x"}, {"text": "y"}]}')
+        self.assertEqual(len(out), 2)
+
+    def test_single_key_dict(self):
+        out = gs_script._parse_scene_array('{"data": [{"text": "x"}]}')
+        self.assertEqual(len(out), 1)
+
+    def test_string_items(self):
+        raw = '[{"text": "x"}, "{\\"text\\": \\"y\\"}"]'
+        out = gs_script._parse_scene_array(raw)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[1]["text"], "y")
+
+    def test_not_json(self):
+        self.assertIsNone(gs_script._parse_scene_array("не json"))
+
+    def test_empty_list(self):
+        self.assertIsNone(gs_script._parse_scene_array("[]"))
+
+    def test_dict_input(self):
+        # dict без ключа "text" сериализуется в JSON и парсится как массив сцен.
+        out = gs_script._parse_scene_array({"scenes": [{"text": "x"}]})
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["text"], "x")
+
+    def test_list_input_none(self):
+        # list — не сырой ответ модели, а уже распарсенный массив: функция его не принимает.
+        self.assertIsNone(gs_script._parse_scene_array([{"text": "x"}]))
+
+
+class TestDedupe(unittest.TestCase):
+    def test_duplicates(self):
+        scenes = [{"text": "Привет"}, {"text": " привет "}, {"text": "Другой"}]
+        out = gs_script._dedupe_scenes(scenes)
+        self.assertEqual(len(out), 2)
+
+
+class TestCta(unittest.TestCase):
+    def test_is_cta(self):
+        self.assertTrue(gs_script._is_cta({"text": "Подписывайся — дальше ещё интереснее!"}))
+        self.assertTrue(gs_script._is_cta({"text": "поставь лайк"}))
+        self.assertFalse(gs_script._is_cta({"text": "Кит дышит через дыхало"}))
+        self.assertFalse(gs_script._is_cta("not a dict"))
+
+
+class TestAsQuestion(unittest.TestCase):
+    def test_adds_question(self):
+        self.assertEqual(gs_script._as_question("Почему кит"), "Почему кит?")
+
+    def test_keeps_question(self):
+        self.assertEqual(gs_script._as_question("Почему кит?"), "Почему кит?")
+
+    def test_empty(self):
+        self.assertEqual(gs_script._as_question(""), "О чём этот ролик?")
+
+
+class TestStripListMarker(unittest.TestCase):
+    def test_markers(self):
+        self.assertEqual(gs_script._strip_list_marker("1. Заголовок"), "Заголовок")
+        self.assertEqual(gs_script._strip_list_marker("2) Заголовок"), "Заголовок")
+        self.assertEqual(gs_script._strip_list_marker("- Заголовок"), "Заголовок")
+        self.assertEqual(gs_script._strip_list_marker("• Заголовок"), "Заголовок")
+
+
+class TestTopicAboutHoliday(unittest.TestCase):
+    def test_match(self):
+        self.assertTrue(gs_script._topic_about_holiday("Новый год", {"name": "Новый год"}))
+
+    def test_no_match(self):
+        self.assertFalse(gs_script._topic_about_holiday("Космос", {"name": "Новый год"}))
+
+
+class TestFallbackScenes(unittest.TestCase):
+    def test_six_scenes_cta_last(self):
+        scenes = gs_script.fallback_scenes("Почему кит", "", "зверёк")
+        self.assertEqual(len(scenes), 6)
+        self.assertTrue(gs_script._is_cta(scenes[-1]))
+        self.assertIn("hook", scenes[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

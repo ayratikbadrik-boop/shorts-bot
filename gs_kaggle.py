@@ -66,6 +66,8 @@
 import base64, glob, io, json, os, re, shutil, sys, tempfile, time
 from PIL import Image
 
+from gs_redact import redact
+
 # ---------- Конфиг ядра ----------
 
 WAN_MODEL_TYPE = "ltx2_22B_distilled"
@@ -99,14 +101,11 @@ class KaggleSkipped(Exception):
 
 
 def _env_int(name, default):
-    raw = (os.getenv(name) or "").strip().strip('"').strip("'").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        print(f"{name}={raw!r} не число — использую {default}")
-        return default
+    from gs_env import env_int
+    return env_int(
+        name, default,
+        on_invalid=lambda raw: print(f"{name}={raw!r} не число — использую {default}"),
+    )
 
 
 def _sanitize_slug(raw):
@@ -606,9 +605,9 @@ def _dump_kernel_log(api, user, slug, tail_chars=3000):
                     if fails:
                         print("Kaggle: ошибки клипов из batch_result.json:")
                         for r in fails:
-                            print(f"  i={r.get('i')}: {r.get('err')}")
+                            print(f"  i={r.get('i')}: {redact(r.get('err'))}")
                 except Exception as e:
-                    print(f"Kaggle: batch_result.json не прочитался ({e})")
+                    print(f"Kaggle: batch_result.json не прочитался ({redact(e)})")
     except Exception as e:
         print(f"Kaggle: лог ядра вытянуть не удалось "
               f"({type(e).__name__}: {str(e)[:120]})")
@@ -818,10 +817,13 @@ def animate_scenes_batch(items, out_dir):
                 with open(br_candidates[0], encoding="utf-8") as f:
                     res = json.load(f)
             except Exception as e:
-                print(f"Kaggle: batch_result.json не прочитался ({e})")
+                print(f"Kaggle: batch_result.json не прочитался ({redact(e)})")
         for r in res.get("results", []):
             if not r.get("ok"):
-                print(f"Kaggle: клип {r.get('i')} не удался в ядре: {r.get('err')}")
+                print(
+                    f"Kaggle: клип {r.get('i')} не удался в ядре: "
+                    f"{redact(r.get('err'))}"
+                )
 
         ok = sum(1 for p in out_paths if p)
         if ok == 0:
@@ -830,13 +832,3 @@ def animate_scenes_batch(items, out_dir):
             raise RuntimeError("Kaggle: ни одного клипа в output — ядро отработало пусто")
         print(f"Kaggle: получено клипов {ok} из {len(items)}")
         return out_paths
-
-
-def animate_kaggle(image_path, prompt, out):
-    out_dir = os.path.dirname(out) or "."
-    res = animate_scenes_batch([(image_path, prompt)], out_dir)
-    if res and res[0]:
-        if os.path.abspath(res[0]) != os.path.abspath(out):
-            shutil.copy(res[0], out)
-        return out
-    return None

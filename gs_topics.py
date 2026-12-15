@@ -1,12 +1,9 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
-# FIX (2026-12-13, v3): источник фактов переключён на ИИ. wiki_seed()
-# теперь сначала просит YandexGPT придумать ОДИН удивительный реальный
-# факт по случайной категории (12 штук), с явным запретом повторять
-# темы из журнала USED_TOPICS_FILE. Википедия — только запасной вариант
-# (если LLM недоступна или вернула отказ/бред). Формат возврата прежний:
-# {"title": ..., "extract": ...} — make_topic/make_video_prompt не меняются.
+# FIX (2026-12-15): мёртвый вики-фолбэк (wiki_seed/_llm_seed/_is_person_fact)
+# удалён — источник фактов теперь только ИИ. WIKI_BLACKLIST + _is_bad_fact
+# остаются и фильтруют готовые темы.
 #
 # FIX (2026-12-13): добавлен WIKI_BLACKLIST + _is_bad_fact. Раньше из Википедии
 # могла прийти статья вроде «Порнография» — и YandexGPT заражал этой темой
@@ -16,14 +13,10 @@
 #
 # FIX (2026-12-13, v2): религия ДОБАВЛЕНА в чёрный список.
 
-import json
-import os, random, re, time, urllib.request
+import os, random, re
 from datetime import date, datetime, timedelta, timezone
-from urllib.parse import quote
 
-import requests
-
-from gs_config import HOLIDAY_WINDOW, USED_MEMORY, USED_TOPICS_FILE, WIKI_API, WIKI_HEADERS
+from gs_config import HOLIDAY_WINDOW, USED_MEMORY, USED_TOPICS_FILE
 
 HOLIDAYS = [
     (1, 1, "Новый год", "подарки и сюрпризы, как встречают Новый год в разных странах, салюты"),
@@ -146,7 +139,9 @@ def looks_like_refusal(text):
     head = t.lstrip('"«\'—- ')
     for w in _LEADING_FILLERS:
         if head.startswith(w):
-            head = head[len(w):]
+            # FIX: после среза филлера «к сожалению,» остаётся пробел —
+            # « не могу помочь» не матчится стартером «не могу помочь».
+            head = head[len(w):].lstrip()
             break
     head = head[:80]
     return any(head.startswith(p) for p in _REFUSAL_STARTERS)
@@ -175,32 +170,6 @@ def _pick_fallback_topic(used=None):
     order = {u.strip().lower(): i for i, u in enumerate(used)}
     print("Все fallback-темы уже использованы — беру самую давнюю")
     return min(_FALLBACK_TOPICS, key=lambda t: order.get(t.lower(), -1))
-
-
-# --- Фильтр персоналий ---
-
-_PERSON_MARKERS = [
-    "актриса", "актёр", "актер", "певец", "певица", "политик",
-    "футболист", "хоккеист", "шахматист", "писатель", "поэт", "учёный",
-    "композитор", "режиссёр", "режиссер", "художник", "президент",
-    "премьер", "гимнастка", "фигуристка", "теннисист", "боксёр", "боксер",
-    "государственный деятель", "маршал", "полководец", "царь", "император",
-    "чемпион мира", "олимпийский чемпион", "нобелевский лауреат",
-]
-_PERSON_YEARS_RE = re.compile(
-    r"\(\s*(?:18|19|20)\d\d(?:\s*[—–-]\s*(?:18|19|20)\d\d)?\s*\)"
-    r"|\(\s*род\.?\s", re.IGNORECASE)
-
-
-def _is_person_fact(title, extract=""):
-    t = (title or "")
-    if "," in t:
-        return True
-    text = (extract or "")
-    if _PERSON_YEARS_RE.search(text):
-        return True
-    low = text.lower()
-    return any(m in low for m in _PERSON_MARKERS)
 
 
 # --- FIX (2026-12-13): фильтр «плохого» ---
@@ -484,184 +453,6 @@ def _self_test_blacklist(verbose=True):
         for text, expected, got in failures:
             print(f"  FAIL: {text!r}: ожидалось {expected}, получено {got}")
     return not failures
-
-
-# ============================================================
-# НОВОЕ (2026-12-13, v3): LLM-сид фактов
-# ============================================================
-
-# Категории фактов. Расширить легко — просто добавить строку.
-_FACT_CATEGORIES = [
-    "океан и его обитатели",
-    "космос и планеты",
-    "животные-рекордсмены",
-    "история повседневных вещей",
-    "древние изобретения",
-    "языки и необычные слова",
-    "тело человека",
-    "еда и её происхождение",
-    "технологии и механизмы",
-    "природные явления",
-    "города и страны",
-    "растения и грибы",
-]
-
-_LLM_SEED_PROMPT = (
-    "Придумай ОДИН удивительный, но РЕАЛЬНЫЙ факт из области «{cat}», "
-    "о котором мало кто знает. Тема станет основой короткого видео для "
-    "YouTube Shorts: нужен конкретный, визуальный факт с интригой.\n"
-    "Правила: без политиков, войн, религии, болезней и катастроф; без "
-    "выдумок и псевдонауки; факты с числами и деталями приветствуются.\n"
-    "Не повторяй эти темы (уже были): {used}\n"
-    "Ответь строго в формате:\n"
-    "ТЕМА: <короткое название темы одной фразой>\n"
-    "ФАКТ: <3-4 предложения: что происходит, почему, любопытная деталь>"
-)
-
-
-def _llm_call(prompt, max_tokens="600", temperature=0.9, timeout=40):
-    """Вызов YandexGPT (тот же механизм, что и в gs_script/gs_kaggle).
-
-    Возвращает текст или None (нет секретов / ошибка / отказ).
-    """
-    api_key = (os.getenv("YANDEX_API_KEY") or "").strip()
-    folder = (os.getenv("YANDEX_FOLDER_ID") or "").strip()
-    if not api_key or not folder:
-        return None
-    try:
-        body = {
-            "modelUri": f"gpt://{folder}/yandexgpt-lite",
-            "completionOptions": {"temperature": temperature,
-                                  "maxTokens": max_tokens},
-            "messages": [{"role": "user", "text": prompt}],
-        }
-        req = urllib.request.Request(
-            "https://llm.api.cloud.yandex.net/foundationModels/v1/completion",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Authorization": f"Api-Key {api_key}",
-                     "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
-        out = (data["result"]["alternatives"][0]["message"]["text"] or "").strip()
-        return out or None
-    except Exception as e:
-        print(f"LLM-сид: вызов не удался ({type(e).__name__}: {str(e)[:80]})")
-        return None
-
-
-def _norm_topic_key(s):
-    """Нормализация темы для сравнения повторов: без пунктуации, в нижнем регистре."""
-    s = (s or "").strip().lower()
-    s = re.sub(r"[^\w\s]", " ", s, flags=re.UNICODE)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
-
-
-def _llm_seed():
-    """Один факт от ИИ. Возвращает {"title", "extract"} или None."""
-    cat = random.choice(_FACT_CATEGORIES)
-    used = read_used_topics()
-    used_keys = {_norm_topic_key(u) for u in used}
-    used_str = "; ".join(used[-30:]) or "нет"
-
-    prompt = _LLM_SEED_PROMPT.format(cat=cat, used=used_str)
-    raw = _llm_call(prompt, temperature=random.uniform(0.8, 1.1))
-    if not raw:
-        return None
-    if looks_like_refusal(raw):
-        print("LLM-сид: модель отказалась — пробую Википедию")
-        return None
-
-    # Разбор формата «ТЕМА:/ФАКТ:»
-    m_t = re.search(r"ТЕМА\s*[:\-]\s*(.+)", raw, flags=re.IGNORECASE)
-    m_f = re.search(r"ФАКТ\s*[:\-]\s*(.+)", raw, flags=re.IGNORECASE | re.DOTALL)
-    title = (m_t.group(1) if m_t else "").strip().strip('"«»')
-    extract = (m_f.group(1) if m_f else "").strip()
-
-    if not title or not extract:
-        # Модель проигнорировала формат — берём весь текст как факт,
-        # первой строкой как тему.
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        if not lines:
-            return None
-        title = lines[0].strip('"«»')[:80]
-        extract = " ".join(lines[1:]) or lines[0]
-        print("LLM-сид: ответ без формата ТЕМА/ФАКТ — разобрал как смог")
-
-    # Чистка: обрезаем, проверяем фильтры и повторы
-    title = title[:120]
-    extract = extract[:400]
-    if looks_like_refusal(title) or looks_like_refusal(extract):
-        print("LLM-сид: результат похож на отказ — отбраковка")
-        return None
-    if _is_bad_fact(title, extract):
-        print(f"LLM-сид: «плохой» факт отбракован («{title}»)")
-        return None
-    if len(extract) < 80:
-        print("LLM-сид: факт слишком короткий — отбраковка")
-        return None
-
-    t_key = _norm_topic_key(title)
-    if t_key in used_keys or any(t_key and (t_key in k or k in t_key) for k in used_keys):
-        print(f"LLM-сид: тема «{title}» уже была — отбраковка")
-        return None
-
-    print(f"LLM-сид: категория «{cat}» → «{title}»")
-    return {"title": title, "extract": extract}
-
-
-def wiki_seed():
-    # Приоритет: ИИ придумывает факт сам, Википедия — запасной вариант.
-    for attempt in range(2):
-        fact = _llm_seed()
-        if fact:
-            return fact
-        if attempt == 0:
-            print("LLM-сид: вторая попытка через 3 с...")
-            time.sleep(3)
-
-    def _get(url, timeout=20):
-        return requests.get(url, headers=WIKI_HEADERS, timeout=timeout)
-    titles = []
-    try:
-        t = _msk_now().timetuple()
-        feed = _get(f"{WIKI_API}/feed/featured/{t.tm_year:04d}/{t.tm_mon:02d}/{t.tm_mday:02d}")
-        if feed.status_code == 200:
-            data = feed.json()
-            tfa = (data.get("tfa") or {}).get("title")
-            if tfa and not _is_person_fact(tfa) and not _is_bad_fact(tfa):
-                titles.append(tfa)
-            for a in (data.get("mostread") or {}).get("articles") or []:
-                tt = a.get("title") or ""
-                if (tt and tt != "Главная страница"
-                        and not tt.startswith("Служебная")
-                        and not _is_person_fact(tt)
-                        and not _is_bad_fact(tt)):
-                    titles.append(tt)
-    except Exception as e:
-        print(f"Википедия: лента дня недоступна ({str(e)[:80]})")
-    random.shuffle(titles)
-    for title in titles[:8]:
-        try:
-            s = _get(f"{WIKI_API}/page/summary/{quote(title)}")
-            if s.status_code != 200:
-                continue
-            j = s.json()
-            extract = (j.get("extract") or "").strip()
-            if len(extract) < 120:
-                continue
-            full_title = j.get("title") or title
-            if _is_person_fact(full_title, extract):
-                print(f"Википедия: факт про персону пропущен («{title}»)")
-                continue
-            if _is_bad_fact(full_title, extract):
-                print(f"Википедия: «плохой» факт пропущен («{title}»)")
-                continue
-            return {"title": full_title, "extract": extract[:400]}
-        except Exception:
-            continue
-    print("Википедия: подходящий факт не подобрался — тема без заземления")
-    return None
 
 
 def _compact_used_topics_if_needed():

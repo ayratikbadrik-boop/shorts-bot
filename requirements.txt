@@ -11,13 +11,12 @@
 # ВАЖНО: Pillow обновлён до 13.0.0 (закрывает 70+ CVE).
 # MoviePy 1.0.3 использует Image.ANTIALIAS, удалённый в Pillow 10+, —
 # совместимость обеспечивает gs_pil_compat.py, импортируемый до moviepy
-# в gs_captions/gs_clips/gs_quality/gs_utils.
+# в gs_captions/gs_clips/gs_utils.
 
-# PyTorch CPU — специфичная сборка +cpu есть только на PyTorch-индексе.
-# --extra-index-url ищет torch там, остальные пакеты — на PyPI. В логах
-# будет предупреждение "dependency confusion" для torch==...+cpu — норма
-# (PEP 440: локальные версии +cpu считаются «новее» опубликованных на PyPI).
---extra-index-url https://download.pytorch.org/whl/cpu
+# PyTorch CPU ставится отдельным шагом workflow с --index-url
+# https://download.pytorch.org/whl/cpu (см. shorts.yml). Здесь torch
+# остаётся для фиксации версии; --extra-index-url убран, чтобы не
+# смешивать индексы PyPI и PyTorch.
 
 # --- Runtime ядра ---
 requests==2.33.0
@@ -29,7 +28,8 @@ moviepy==1.0.3
 # 2.38.2: снят верхний предел pillow<10.1.0 (в 2.31.6 он конфликтует
 # с pillow 13). Требует Python >=3.11 — совпадает с workflow.
 imageio==2.38.2
-imageio-ffmpeg==0.4.9
+# 0.5.1 — актуальный патч бинарного ffmpeg-враппера imageio.
+imageio-ffmpeg==0.5.1
 proglog==0.1.10
 # decorator 4.4.2 — moviepy 1.0.3 пинит decorator<5.0, с 5.x pip упадёт
 # на ResolutionImpossible. Это единственная версия, которая работает.
@@ -63,8 +63,9 @@ google-api-core==2.30.3
 httpx>=0.27,<1.0
 
 # huggingface_hub остаётся: используется в gs_kaggle.py / других модулях
-# для работы с HF API (не для вызова Space). Пин <1.0 — как было.
-huggingface_hub>=0.20.3,<1.0
+# для работы с HF API (не для вызова Space). >=0.23.0 — минимум для свежих
+# исправлений; пин <1.0 — как было.
+huggingface_hub>=0.23.0,<1.0
 
 # gradio_client удалён: его единственный импорт был в мёртвом legacy-пути
 # gs_clips.py (удалён вместе с _try_space_anim); Space вызывается через httpx.
@@ -107,11 +108,6 @@ still-motion>=0.1.2,<1.0
 pyyaml>=6.0
 python-dotenv>=1.0
 
-# --- CI: ротация VK_USER_REFRESH (шаг "Rotate VK refresh token") ---
-# Нужен для шифрования нового refresh-токена под публичный ключ репозитория
-# (libsodium sealed box) через GitHub API. Без пакета шаг ротации упадёт
-# на ImportError — и VK_USER_REFRESH останется старым. Через ~30 дней
-# он истечёт, и автопостинг в VK начнёт падать (YouTube/Telegram уцелеют).
-# 1.6.2 — закрывает PYSEC-2026-1448/3002, wheels под cp310/cp311/cp312 есть.
-# Проверяется в шаге "Check critical deps" как модуль `nacl`.
-pynacl==1.6.2
+# pynacl (nacl) убран из requirements.txt: ротация VK refresh-токена вынесена
+# в отдельный job `rotate-token` в shorts.yml, который сам ставит pynacl.
+# В коде проекта pynacl не используется.

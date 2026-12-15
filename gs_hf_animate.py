@@ -75,14 +75,15 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
+from gs_redact import redact
 
 log = logging.getLogger(__name__)
 
 try:
-    from gs_api import gpt
-except Exception as e:  # gs_api может отсутствовать в тестовом окружении
+    from gs_llm import gpt
+except Exception as e:  # gs_llm может отсутствовать в тестовом окружении
     gpt = None
-    log.warning("gs_api не импортировался (%s) — промты пойдут без перевода", e)
+    log.warning("gs_llm не импортировался (%s) — промты пойдут без перевода", e)
 
 _DEFAULT_SPACES = "multimodalart/Hunyuan-Video-1-5"
 _DEFAULT_DEADLINE = 300.0
@@ -176,44 +177,37 @@ def _en_prompt(prompt: str) -> str:
         log.warning("HF: перевод промта странный (%d симв.) — шлю оригинал", len(en))
     except Exception as e:
         log.warning("HF: перевод промта не удался (%s: %s) — шлю оригинал",
-                    type(e).__name__, str(e)[:80])
+                    type(e).__name__, redact(str(e))[:80])
     return p
 
 
 # ---------------------------------------------------------------- env
 
 def _env_float(name, default):
-    raw = (os.getenv(name) or "").strip().strip('"').strip("'")
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        log.warning("%s=%r не число — использую %s", name, raw, default)
-        return default
+    from gs_env import env_float
+    return env_float(
+        name, default,
+        on_invalid=lambda raw: log.warning(
+            "%s=%r не число — использую %s", name, raw, default),
+    )
 
 
 def _env_int(name, default):
-    raw = (os.getenv(name) or "").strip().strip('"').strip("'")
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        log.warning("%s=%r не число — использую %s", name, raw, default)
-        return default
+    from gs_env import env_int
+    return env_int(
+        name, default,
+        on_invalid=lambda raw: log.warning(
+            "%s=%r не число — использую %s", name, raw, default),
+    )
 
 
 def _env_bool(name, default=False):
-    raw = (os.getenv(name) or "").strip().strip('"').strip("'").lower()
-    if not raw:
-        return default
-    if raw in ("1", "on", "yes", "true"):
-        return True
-    if raw in ("0", "off", "no", "false"):
-        return False
-    log.warning("%s=%r не bool — использую %s", name, raw, default)
-    return default
+    from gs_env import env_bool
+    return env_bool(
+        name, default,
+        on_invalid=lambda raw: log.warning(
+            "%s=%r не bool — использую %s", name, raw, default),
+    )
 
 
 def _clamp(v, lo, hi):
@@ -408,7 +402,7 @@ class GradioHttpClient:
             payload = r.json()
         except json.JSONDecodeError as e:
             raise RuntimeError(
-                f"upload: не JSON в ответе ({r.status_code}): {r.text[:200]}"
+                f"upload: не JSON в ответе ({r.status_code}): {redact(r.text[:200])}"
             ) from e
         if not isinstance(payload, list) or not payload:
             raise RuntimeError(f"upload: неожиданный ответ: {payload!r}")
@@ -480,7 +474,7 @@ class GradioHttpClient:
             resp_json = r.json()
         except json.JSONDecodeError as e:
             raise RuntimeError(
-                f"POST {url}: не JSON в ответе: {r.text[:200]}"
+                f"POST {url}: не JSON в ответе: {redact(r.text[:200])}"
             ) from e
 
         event_id = resp_json.get("event_id")
@@ -711,7 +705,7 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
             return None
         except Exception as e:
             log.warning("HF: data:-видео не декодировалось (%s: %s)",
-                        type(e).__name__, str(e)[:200])
+                        type(e).__name__, redact(str(e))[:200])
             return None
 
     # Локальный путь от удалённого Space — подозрительно (может указывать

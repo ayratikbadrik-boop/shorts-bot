@@ -3,9 +3,7 @@
 
 import os, re
 
-
-def _clean_env(name):
-    return (os.environ.get(name) or "").strip().strip('"').strip("'").strip()
+from gs_env import clean_env as _clean_env
 
 
 def _safe_float(name, default):
