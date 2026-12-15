@@ -14,6 +14,10 @@ tmp_ru/
 tmp_en/
 runs/
 state.json
+ЛОГИ/
+roadmap_excel/
+variables.png
+*.corrupt
 
 # Сгенерированные артефакты
 short_ru.mp4
@@ -29,8 +33,3 @@ used_topics.txt
 vk_tokens.json
 vk_new_refresh.txt
 kaggle.json
-runs/
-state.json
-.env
-*.key
-*.pem
