@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
+# v11.1: фикс «перекрестия» при мёртвом refresh-токене — провал refresh
+# запоминается в _refresh_cache, повторные запросы VK в том же прогоне
+# не выполняются (publish_vk_clip больше не дёргает VK вторым запросом
+# с тем же отвергнутым токеном). В нормальном прогоне поведение прежнее.
 # v11: добавлен import re; publish_vk_clip переписан — обмен основного
 # VK ID-токена на веб-токен через login.vk.com (shortVideo.* принимает
 # только веб-токен), загрузка файла POST с полем 'file', в publish
@@ -50,8 +54,10 @@ class PublishSkipped(RuntimeError):
 
 # Кэш на один запуск процесса: refresh-токен VK ID одноразовый, и два
 # refresh подряд (RU и EN публикации) убивают сессию целиком.
+# failed — флаг «refresh в этом прогоне уже отклонён»: после него
+# повторные запросы VK с тем же мёртвым токеном не выполняются.
 _access_cache = {"token": None}
-_refresh_cache = {"token": None}
+_refresh_cache = {"token": None, "failed": False}
 
 
 def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
@@ -191,9 +197,19 @@ def vk_refresh_user_token():
 
     Файл пишется с правами 0600: refresh одноразовый, утечка = захват
     VK ID-сессии, а на локальной/shared-машине umask по умолчанию даёт 0644.
+
+    FIX (v11.1): провал refresh запоминается в _refresh_cache["failed"].
+    Если refresh в этом прогоне уже отклонён VK — повторные вызовы этой
+    функции (например, из publish_vk_clip) не дёргают VK второй раз с
+    тем же мёртвым токеном: тот же запрос даст тот же отказ, а VK видит
+    лишние попытки входа («перекрестие» из двух «отклонён» в логе).
     """
     if _access_cache["token"]:
         return _access_cache["token"]
+    if _refresh_cache.get("failed"):
+        # Refresh в этом прогоне уже провалился — повторный запрос с тем
+        # же мёртвым токеном даст тот же отказ, а VK видит лишнюю попытку.
+        return None
     rt = _refresh_cache["token"] or (os.environ.get("VK_USER_REFRESH") or "").strip()
     if not rt:
         print("VK: VK_USER_REFRESH не задан — используем VK_USER_TOKEN как есть")
@@ -212,6 +228,9 @@ def vk_refresh_user_token():
         return None
     if j.get("error"):
         print(f"VK: refresh токена отклонён: {str(j.get('error_description') or j)[:200]}")
+        # Запоминаем провал: второй вызов в этом прогоне повторять запрос
+        # с тем же отвергнутым токеном не должен.
+        _refresh_cache["failed"] = True
         return None
     new_access = j.get("access_token")
     if not new_access:
