@@ -369,7 +369,7 @@ jobs:
           git push origin HEAD:main || echo "push не удался — не блокируем job"
 
   # Advisory-аудит зависимостей: падение шага не ломает workflow
-  # (известные осознанные риски вроде pillow 9.5.0 будут отмечены в логе).
+  # (известные осознанные риски вроде torch 2.2.2+cpu будут отмечены в логе).
   dependency-audit:
     runs-on: ubuntu-latest
     permissions:
@@ -391,4 +391,13 @@ jobs:
 
       - name: Audit dependencies (advisory)
         continue-on-error: true
-        run: pip-audit -r requirements.txt
+        run: |
+          # Advisory: пишем предупреждение и не валим job, даже если
+          # pip-audit нашёл уязвимости (полный список остаётся в логе).
+          set +e
+          pip-audit -r requirements.txt
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::pip-audit завершился с кодом $rc (advisory, workflow не блокируется)"
+          fi
+          exit 0
