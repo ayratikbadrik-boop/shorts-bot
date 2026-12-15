@@ -298,7 +298,10 @@ def publish_vk(path, title, desc):
                 vk_api(test_method, tok, **test_p)
                 return tok
             except VkApiError as e:
-                if str(e.code) in ("5", "15"):
+                # 5 — токен не принят, 15 — нет прав, 27 — метод недоступен
+                # с авторизацией сообщества. Все три не фатальны: пробуем
+                # следующий токен.
+                if str(e.code) in ("5", "15", "27"):
                     continue
                 break
             except requests.RequestException:
@@ -311,6 +314,48 @@ def publish_vk(path, title, desc):
     video_token = _pick_token("video.get", owner_id=f"-{GROUP}", count=1)
     print(f"VK: стена — {'ключ сообщества' if wall_token == COMMUNITY_TOKEN else 'пользовательский токен'}, "
           f"видео — {'ключ сообщества' if video_token == COMMUNITY_TOKEN else 'пользовательский токен'}")
+
+    def _fetch_post(pid):
+        """wall.getById с перебором токенов.
+
+        Возвращает items (пустой список, если пост не найден ни одним
+        токеном). Если метод не подтвердился из-за ошибки/сети — поднимает
+        VkAmbiguous: вызывающий код не должен выдавать это за успех.
+        """
+        tokens = []
+        for tok in (wall_token, user_token, COMMUNITY_TOKEN):
+            if tok and tok not in tokens:
+                tokens.append(tok)
+        last_err = None
+        any_ok = False
+        for tok in tokens:
+            try:
+                check = vk_api("wall.getById", tok, posts=f"-{GROUP}_{pid}")
+            except VkApiError as e:
+                last_err = e
+                print(f"VK: wall.getById — error {e.code}: {e.msg[:80]}")
+                if str(e.code) in ("5", "15", "27"):
+                    continue
+                break
+            except requests.RequestException as e:
+                last_err = e
+                print(f"VK: wall.getById — сеть ({type(e).__name__})")
+                break
+            except RuntimeError as e:
+                last_err = e
+                print(f"VK: wall.getById — ошибка ({type(e).__name__})")
+                break
+            any_ok = True
+            items = check.get("items") if isinstance(check, dict) else (check or [])
+            if items:
+                return items
+            # Пустой ответ одним токеном — пробуем остальные: другой токен
+            # может видеть пост, который этот не видит.
+        if any_ok:
+            return []
+        raise VkAmbiguous(
+            f"VK: wall.getById не подтвердил пост {pid} "
+            f"({str(last_err)[:150] if last_err else 'нет ответа'})")
 
     def _save(wallpost):
         """video.save: ключ сообщества права video не имеет в принципе,
@@ -434,26 +479,21 @@ def publish_vk(path, title, desc):
             # В manual-режиме этой проверки нет by design: там пост публикует
             # человек, и проверять нечего.
             time.sleep(5)
-            try:
-                check = vk_api("wall.getById", wall_token, posts=f"-{GROUP}_{pid}")
-                items = check.get("items") if isinstance(check, dict) else (check or [])
-                if not items:
-                    raise VkAmbiguous(
-                        f"VK: post_id={pid} есть в ответе video.save, "
-                        f"но wall.getById его не нашёл")
-                print("VK: пост подтверждён через wall.getById")
-            except VkApiError as e:
-                print(f"VK: wall.getById — error {e.code}: {e.msg[:80]} — считаем успех")
-            except requests.RequestException as e:
-                print(f"VK: wall.getById — сеть {str(e)[:80]} — считаем успех")
+            items = _fetch_post(pid)
+            if not items:
+                raise VkAmbiguous(
+                    f"VK: post_id={pid} есть в ответе video.save, "
+                    f"но wall.getById его не нашёл")
+            print("VK: пост подтверждён через wall.getById")
             return
         else:
-            # post_id не вернулся — VK создаст пост асинхронно после обработки
-            # видео. Проверить сразу нечем (нет якоря), поэтому доверяем
-            # поведению wallpost=1. Если пост не появится — увидим по
-            # пустой стене и по отсутствию публикаций в следующих прогонах.
-            print("VK: wallpost=1 принят — пост VK создаст автоматически")
-        return
+            # post_id не вернулся — подтвердить пост нечем. Раньше это
+            # считалось успехом, но «ВСЁ ОПУБЛИКОВАНО» при пустой стене
+            # хуже, чем честный неясный статус: state не помечается,
+            # повтор не блокируется.
+            raise VkAmbiguous(
+                "VK: wallpost=1 принят, но post_id не вернулся — "
+                "пост не подтверждён")
     except VkAmbiguous:
         raise
     except (RuntimeError, requests.RequestException) as e:
@@ -553,24 +593,36 @@ def publish_vk(path, title, desc):
         raise RuntimeError(f"VK: wall.post не удался после 3 попыток ({str(last_err)[:150]})")
 
     time.sleep(3)
+    items = _fetch_post(pid)
+    if not items:
+        raise VkAmbiguous(
+            f"VK: wall.post вернул post_id={pid}, но wall.getById пост не нашёл")
+    atts = (items[0].get("attachments") if items else None) or []
+    if any((a.get("type") == "video") for a in atts):
+        return
+    print("VK: пост без плеера — ждём обработку и перепощиваем")
     try:
-        check = vk_api("wall.getById", wall_token, posts=f"-{GROUP}_{pid}")
-        items = check.get("items") if isinstance(check, dict) else (check or [])
-        atts = (items[0].get("attachments") if items else None) or []
-        if any((a.get("type") == "video") for a in atts):
-            return
-        print("VK: пост без плеера — ждём обработку и перепощиваем")
         vk_api("wall.delete", wall_token, owner_id=f"-{GROUP}", post_id=pid)
     except Exception as e:
-        print(f"VK: проверка поста ({str(e)[:100]}) — считаем успех")
-        return
-    if _wait_processed(video_id, max_polls=12, interval=5):
-        try:
-            _post_once(COMMUNITY_TOKEN, 1, attachment)
-        except Exception as e:
-            print(f"VK: перепост не удался ({str(e)[:120]}) — видео в разделе Видео")
-    else:
+        print(f"VK: удалить пост без плеера не удалось ({str(e)[:120]})")
+        raise VkAmbiguous(
+            f"VK: пост без видео не удалось удалить: {str(e)[:150]}") from None
+    if not _wait_processed(video_id, max_polls=12, interval=5):
         print("VK: обработка не завершилась — видео останется в разделе Видео")
+        return "manual"
+    try:
+        new_pid = _post_once(COMMUNITY_TOKEN, 1, attachment)
+    except Exception as e:
+        print(f"VK: перепост не удался ({str(e)[:120]}) — видео в разделе Видео")
+        return "manual"
+    time.sleep(3)
+    items = _fetch_post(new_pid)
+    atts = (items[0].get("attachments") if items else None) or []
+    if any((a.get("type") == "video") for a in atts):
+        print(f"VK: пост подтверждён после перепоста (post_id={new_pid})")
+        return
+    print("VK: после перепоста видео в посте не найдено")
+    return "manual"
 
 
 def publish_vk_manual(path, title, desc):
@@ -695,6 +747,13 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
         except VkApiError as e:
             print(f"VK clip: shortVideo.create [{label}] — error {e.code}: {e.msg[:100]}")
             return None
+        except (requests.RequestException, RuntimeError) as e:
+            # Сеть/неясный ответ: shortVideo.create — неидемпотентный POST,
+            # клип мог быть создан. Пробовать другой токен или грузить
+            # вручную нельзя — это создало бы дубль. Статус неизвестен.
+            raise VkAmbiguous(
+                f"VK clip: shortVideo.create [{label}] — сеть/неясный ответ "
+                f"({type(e).__name__}) — статус неизвестен") from None
         if not isinstance(s, dict) or not s.get("upload_url"):
             print(f"VK clip: shortVideo.create [{label}] — нет upload_url: {str(s)[:150]}")
             return None
@@ -768,20 +827,41 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
                     time.sleep(delay)
         raise last
 
-    _retry(lambda: vk_api("shortVideo.edit", used,
-                          owner_id=owner_id, video_id=video_id,
-                          title=title[:120], description=desc[:9000],
-                          privacy_view="all", privacy_comment="all",
-                          publish_date=0, v="5.231"))
+    def _finish_failed(stage, e):
+        """edit/publish после загрузки: повторно грузить нельзя (дубль).
+
+        VkApiError — определённый отказ: видео уже в группе, публикацию
+        завершает человек (manual). Сеть/иной сбой — статус неизвестен
+        (ambiguous), тоже без повторной загрузки.
+        """
+        if isinstance(e, VkApiError):
+            print(f"VK clip: shortVideo.{stage} отклонён ({str(e)[:120]}) — "
+                  "видео загружено, публикацию завершите вручную")
+            return "manual"
+        raise VkAmbiguous(
+            f"VK clip: shortVideo.{stage} — сеть/неясный статус "
+            f"({type(e).__name__}) — видео загружено, статус не подтверждён")
+
+    try:
+        _retry(lambda: vk_api("shortVideo.edit", used,
+                              owner_id=owner_id, video_id=video_id,
+                              title=title[:120], description=desc[:9000],
+                              privacy_view="all", privacy_comment="all",
+                              publish_date=0, v="5.231"))
+    except Exception as e:
+        return _finish_failed("edit", e)
 
     # Пост на стене из клипа нужен только если VK_MODE=clip — тогда
     # отдельного поста publish_vk не будет. При VK_MODE=wall пост на
     # стене уже делает publish_vk, и wallpost=1 даёт ДУБЛЬ поста.
     clip_wallpost = 0 if VK_MODE == "wall" else 1
-    _retry(lambda: vk_api("shortVideo.publish", used,
-                          owner_id=owner_id, video_id=video_id,
-                          license_agree=1, publish_date=0,
-                          wallpost=clip_wallpost, ref="clips_viewer", v="5.231"))
+    try:
+        _retry(lambda: vk_api("shortVideo.publish", used,
+                              owner_id=owner_id, video_id=video_id,
+                              license_agree=1, publish_date=0,
+                              wallpost=clip_wallpost, ref="clips_viewer", v="5.231"))
+    except Exception as e:
+        return _finish_failed("publish", e)
     if clip_wallpost:
         print(f"VK clip: клип опубликован в Клипах, пост на стене: "
               f"https://vk.com/wall-{GROUP}_{video_id}")

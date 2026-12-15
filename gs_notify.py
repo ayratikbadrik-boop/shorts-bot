@@ -12,6 +12,11 @@
   4. В workflow в шаг "Run generator" добавь:
        TG_STATUS_CHAT_ID: ${{ secrets.TG_STATUS_CHAT_ID }}
      (если не задан — статусы пойдут в TG_CHAT_ID, как раньше).
+
+Исключение: уведомления о ручном завершении/неясном статусе публикации
+через notify_manual()/notify_success(manual=..., ambiguous=...) отправляются
+всегда при наличии TG_BOT_TOKEN и TG_CHAT_ID/TG_STATUS_CHAT_ID, даже при
+TG_NOTIFY_STATUSES=off.
 """
 import html
 import os
@@ -41,8 +46,8 @@ def _esc(value) -> str:
     return html.escape(str(value), quote=False)
 
 
-def _send(text: str) -> None:
-    if not NOTIFY_ENABLED:
+def _send(text: str, force: bool = False) -> None:
+    if not NOTIFY_ENABLED and not force:
         # Статусные уведомления отключены — не шлём ничего.
         # Это НЕ влияет на отправку видео (send_tg в gs_publish.py).
         return
@@ -61,23 +66,55 @@ def _send(text: str) -> None:
             timeout=15,
         )
         if r.status_code != 200:
-            print(f"[notify] HTTP {r.status_code}: {r.text[:200]}")
+            body = r.text[:200]
+            if TG_TOKEN:
+                body = body.replace(TG_TOKEN, "***")
+            print(f"[notify] HTTP {r.status_code}: {body}")
     except Exception as e:
-        print(f"[notify] не удалось отправить: {e}")
+        # Не логируем str(e): requests кладёт в текст исключения полный URL
+        # с TG_TOKEN. Достаточно типа ошибки.
+        print(f"[notify] не удалось отправить: {type(e).__name__}")
 
 
-def notify_success(run_id: str, topic: str, url: str = "", manual=None) -> None:
+def notify_success(run_id: str, topic: str, url: str = "", manual=None,
+                   ambiguous=None) -> None:
     link = ""
     if url and url.startswith(("http://", "https://")):
         link = f'\n<a href="{html.escape(url, quote=True)}">смотреть</a>'
     manual_line = ""
     if manual:
         manual_line = f"\n⚠️ Вручную завершить: {_esc(', '.join(manual))}"
+    if ambiguous:
+        manual_line += f"\n⚠️ Статус не подтверждён: {_esc(', '.join(ambiguous))}"
     _send(
         f"✅ <b>Опубликовано</b>\n"
         f"run: <code>{_esc(run_id)}</code>\n"
-        f"топик: {_esc(topic)}{manual_line}{link}"
+        f"топик: {_esc(topic)}{manual_line}{link}",
+        # Ручное завершение/неясный статус — не просто статус, а действие,
+        # поэтому шлём даже при TG_NOTIFY_STATUSES=off.
+        force=bool(manual or ambiguous),
     )
+
+
+def notify_manual(run_id: str, topic: str, manual=None, ambiguous=None,
+                  url: str = "") -> None:
+    """Уведомление о публикациях, которые надо завершить/проверить вручную.
+
+    Шлётся даже при выключенных статусных уведомлениях (TG_NOTIFY_STATUSES=off),
+    если заданы TG_BOT_TOKEN и TG_CHAT_ID/TG_STATUS_CHAT_ID.
+    """
+    lines = [
+        "⚠️ <b>Требуется ручное завершение</b>",
+        f"run: <code>{_esc(run_id)}</code>",
+        f"топик: {_esc(topic)}",
+    ]
+    if manual:
+        lines.append(f"Завершить вручную: {_esc(', '.join(manual))}")
+    if ambiguous:
+        lines.append(f"Статус не подтверждён: {_esc(', '.join(ambiguous))}")
+    if url and url.startswith(("http://", "https://")):
+        lines.append(f'<a href="{html.escape(url, quote=True)}">смотреть</a>')
+    _send("\n".join(lines), force=True)
 
 
 def notify_failure(run_id: str, stage: str, error: str) -> None:

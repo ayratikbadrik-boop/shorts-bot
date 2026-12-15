@@ -1,6 +1,16 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 #
+# Правки этого прохода (v13, 2026-12-15):
+# 1. Бюджет слов согласован с промптом и хронометражем: при MAX_TOTAL_SEC=50
+#    потолок 89 слов, при 58 — 105. Промпт больше не требует 22 слов на сцену
+#    (6×22=132 > любого потолка): реплики 5-7 + 7-10 слов, минимум 12 слов
+#    на сцену (CTA-сцена — от 10), суммарно 70-hi. _SHORTEN_MIN_WORDS и пол
+#    сокращения снижены до 12.
+# 2. Если после сокращений сценарий всё ещё выше hi — make_scenes падает
+#    RuntimeError (fail-fast до картинок/TTS), а не отдаёт заведомо длинный
+#    сценарий в рендер.
+#
 # Правки этого прохода (v12, 2026-12-14):
 # 1. make_topic: формат «загадка-вопрос «а что если…»» удалён из fmts —
 #    он выбирался всегда первой попыткой (fmts[attempt % len(fmts)])
@@ -22,6 +32,7 @@
 #    120 слов ≈ 48 с речи (SpeechKit ~2.5 слова/с) + 2.4 с хвостов ≈ 50 с.
 # 2. Реплики в промте make_scenes короче: вопрос 8-12 слов, ответ 14-18
 #    (было 8-14 и 16-22). Минимум 22 слова на сцену сохранён.
+#    [v13: заменено на 5-7 / 7-10 и минимум 12 — см. выше.]
 # 3. Добавлена гарантия бюджета: если после перезапроса сценарий всё ещё
 #    выше hi — самые длинные не-CTA сцены сокращаются по одной отдельным
 #    запросом (смысл и факт сохраняются, CTA не трогаем). Голос не
@@ -36,22 +47,24 @@ from gs_config import MAX_TOTAL_SEC, PROMPT_LIMIT, STYLES, USED_MEMORY
 from gs_topics import _daypart_msk, _pick_fallback_topic, looks_like_refusal
 from gs_utils import plain_text
 
-# Бюджет слов на весь сценарий (6 сцен × 2 реплики). SpeechKit ~2.5 слова/с:
-# 70 слов ≈ 28 с речи, 120 слов ≈ 48 с. Сцена длится речь + 0.4 с хвоста
-# (SCENE_TAIL_SEC в gs_clips.py), голос НЕ обрезается, поэтому:
-#   120 слов → ~48 с речи + 2.4 с хвостов ≈ 50 с — запас до 60 с Shorts ~10 с.
-# Раньше (140 слов) ролик держался только обрезкой TTS по MAX_SCENE_DUR —
-# теперь обрезки нет, поэтому бюджет ужат.
+# Бюджет слов на весь сценарий (6 сцен × 2 реплики). Реальная скорость
+# SpeechKit/Silero на диалоге ~1.8-2.05 слова/с (в логе 6 сцен ≈ 45 с при
+# ~80 словах), поэтому потолок считается консервативно:
+#   _MAX_WORDS_SAFE = (MAX_TOTAL_SEC - 6.5) * 2.05
+# При MAX_TOTAL_SEC=50 это 89 слов, при 58 — 105. Запас 6.5 с покрывает
+# хвосты сцен (SCENE_TAIL_SEC), кроссфейды, паузы между репликами и
+# хвост-петлю. Голос НЕ обрезается — лимит держится текстом.
 #
-# Потолок считается от MAX_TOTAL_SEC (сейчас 58 с), а не «на глаз»:
-# консервативно ~2.05 слова/с + 6.5 с запаса на паузы, хвосты сцен,
-# кроссфейды и хвост-петлю. При старых 120 словах и MAX_TOTAL_SEC=58
-# медленная озвучка уже могла выйти за лимит, и gs_render резал голос.
+# Промпт make_scenes согласован с этим потолком: 5-7 + 7-10 слов на сцену
+# (минимум 12), CTA-сцена от 10 слов. Минимум 6 сцен:
+# 5×12 + 10 = 70 слов; типичный сценарий ~80-85 — внутри 89 при 50 с.
+# Старый минимум 22 слова давал 6×22=132 > любого потолка.
 _MAX_WORDS_SAFE = int(max(0.0, MAX_TOTAL_SEC - 6.5) * 2.05)
 TOTAL_WORDS_BUDGET = (70, max(70, min(120, _MAX_WORDS_SAFE)))
 
-# Сцена короче 24 слов не сокращается — ниже и так некуда (минимум 22).
-_SHORTEN_MIN_WORDS = 24
+# Сцена короче 12 слов не сокращается — это минимум промпта (CTA-сцену
+# _enforce_word_budget не трогает; она может быть от 10 слов).
+_SHORTEN_MIN_WORDS = 12
 
 # Признаки «action»-темы. Для них допустим режим «погоня/спасение» в
 # story_mode. Для спокойных познавательных тем (небо, сон, шоколад)
@@ -522,6 +535,7 @@ def _parse_scene_array(txt):
 
 
 def _build_scenes_prompt(topic, story, style, char, wiki, holiday, word_hint=""):
+    lo, hi = TOTAL_WORDS_BUDGET
     wiki_line = ""
     if wiki:
         wiki_line = (f"\nФАКТ-ОСНОВА: «{wiki['title']}»: {wiki['extract']}\n"
@@ -543,13 +557,14 @@ def _build_scenes_prompt(topic, story, style, char, wiki, holiday, word_hint="")
 
 Сценарий шортса 35-45 секунд, 6 сцен, познавательный ДИАЛОГ двух собеседников (без имён).
 Верни JSON-массив из 6 объектов:
-"text" — ЦЕЛЬНЫЙ диалог на русском: ровно 2 реплики, разделённые переносом строки. Первая строка — вопрос или удивление (8-12 слов), вторая — ответ с фактом (14-18 слов). Диалог сквозной. Никаких имён. В первой сцене — сильный вопрос-крючок, в последней — призыв подписаться (3-5 слов).
-МИНИМУМ 22 СЛОВА НА СЦЕНУ. Сцена из двух коротких реплик (16-18 слов) — брак.
+"text" — ЦЕЛЬНЫЙ диалог на русском: ровно 2 реплики, разделённые переносом строки. Первая строка — вопрос или удивление (5-7 слов), вторая — ответ с фактом (7-10 слов). Диалог сквозной. Никаких имён. В первой сцене — сильный вопрос-крючок, в последней — первая реплика 6-8 слов и призыв подписаться (3-5 слов).
+МИНИМУМ 12 СЛОВ НА СЦЕНУ, в последней сцене с призывом — от 10 слов. Обычная сцена из 10-11 слов — брак.
+СУММАРНО по всем 6 сценам — от {lo} до {hi} слов (жёсткий бюджет при MAX_TOTAL_SEC={MAX_TOTAL_SEC:.0f} с).
 УДАРЕНИЯ: после ударной гласной сложных слов ставь +.
-ЖИВАЯ ПУНКТУАЦИЯ: разбивай ответ на короткие фразы по 4-7 слов. Вопрос + ответ за 9-13 секунд.
+ЖИВАЯ ПУНКТУАЦИЯ: разбивай ответ на короткие фразы по 4-6 слов. Вопрос + ответ за 7-10 секунд.
 "prompt" — ГОТОВЫЙ ПРОМТ ДЛЯ ГЕНЕРАЦИИ КАРТИНКИ на русском 20-25 слов. Промт должен иллюстрировать ИМЕННО ВТОРУЮ РЕПЛИКУ этой сцены (ответ с фактом), а не первую и не соседние сцены. Что происходит в кадре, что делает герой, окружение, освещение, ракурс. Внешность героя и стиль НЕ описывай — они уже зафиксированы в МАСТЕР и СТИЛЬ.
 РАКУРСЫ: чередуй планы — 1) крупный, 2) общий, 3) макро, 4) средний, 5) реакция крупным, 6) общий.
-Пример: [{{"text": "Почему кит не задыхается?\\nОн дышит через дыхало, — и запасает кислород!", "prompt": "огромный синий кит всплывает к поверхности, фонтан брызг, золотистое утро"}}]
+Пример: [{{"text": "Почему кит не задыхается в океане?\\nОн дышит через дыхало и запасает много кислорода!", "prompt": "огромный синий кит всплывает к поверхности, фонтан брызг, золотистое утро"}}]
 Только JSON, без пояснений."""
 
 
@@ -563,7 +578,7 @@ def _shorten_scene(text, max_words):
     sys_msg = ("Ты — редактор сценариев детских познавательных видео. "
                "Пиши только на русском. Отвечай только текстом диалога, без пояснений.")
     prompt = (f"Сократи этот диалог двух собеседников до {max_words} слов суммарно "
-              f"(сейчас больше), сохрани смысл и факт полностью, живую подачу и "
+              f"(сейчас больше, минимум 12 слов), сохрани смысл и факт полностью, живую подачу и "
               f"ударения «+» в сложных словах. Ровно 2 реплики, каждая с новой строки, "
               f"без имён:\n\n{text}")
     try:
@@ -588,9 +603,11 @@ def _enforce_word_budget(scenes, hi):
     """Сокращает самые длинные не-CTA сцены, пока сумма не войдёт в бюджет.
 
     CTA не трогаем (призыв подписаться должен остаться). Каждая сцена —
-    не ниже 22 слов (МИНИМУМ 22 из промта) и не короче _SHORTEN_MIN_WORDS.
+    не ниже 12 слов (_SHORTEN_MIN_WORDS — новый минимум промпта), поэтому пол
+    не блокирует сокращение до hi. Принимаем только реально более короткий
+    вариант, иначе крутим раунды без прогресса.
     """
-    for _ in range(3):  # не более 3 сокращений за прогон
+    for _ in range(6):  # с запасом: каждая сцена уменьшается минимум на слово
         wc = _words_count(scenes)
         if wc <= hi:
             return
@@ -606,12 +623,16 @@ def _enforce_word_budget(scenes, hi):
             cur = len(plain_text(s.get("text") or "").split())
             if cur <= _SHORTEN_MIN_WORDS:
                 continue
-            new_text = _shorten_scene(s["text"], max(22, cur - 8))
-            if new_text:
-                s["text"] = new_text
-                shortened = True
-                print(f"  Сцена сокращена: {cur} → "
-                      f"{len(plain_text(new_text).split())} слов")
+            target = max(_SHORTEN_MIN_WORDS, cur - 8)
+            new_text = _shorten_scene(s["text"], target)
+            if not new_text:
+                continue
+            new_words = len(plain_text(new_text).split())
+            if new_words >= cur:
+                continue
+            s["text"] = new_text
+            shortened = True
+            print(f"  Сцена сокращена: {cur} → {new_words} слов")
         if not shortened:
             break
 
@@ -674,18 +695,6 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
         except Exception as e:
             print(f"  Сценарий: перезапрос по бюджету не удался — {str(e)[:80]}")
 
-    # Гарантия бюджета: если модель всё равно выше потолка — сокращаем
-    # самые длинные сцены по одной. Голос не режется никогда: лимит 60 с
-    # держится коротким текстом, а не обрезкой TTS.
-    if _words_count(good) > hi:
-        _enforce_word_budget(good, hi)
-    wc = _words_count(good)
-    if wc > hi:
-        print(f"!!! Сценарий: {wc} слов выше бюджета {hi} даже после сокращений — "
-              f"ролик может выйти длиннее обычного, голос НЕ обрезается")
-    elif wc < lo:
-        print(f"Сценарий: {wc} слов ниже бюджета {lo} — ролик будет коротким")
-
     cta = next((s for s in good if _is_cta(s)), None)
     non_cta = [s for s in good if not _is_cta(s)]
     if len(non_cta) < 5:
@@ -698,6 +707,24 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
         print("Сценарий: non_cta пуст — добавляю филлер")
         non_cta = _filler_scenes(topic, char, 5, [])
     scenes = non_cta + [cta or _cta_scene(char)]
+
+    # Гарантия бюджета на ФИНАЛЬНЫХ 6 сценах (после добора филлеров и
+    # нормализации): сокращаем самые длинные не-CTA сцены. Голос не режется
+    # никогда — лимит держится коротким текстом. Если даже после сокращений
+    # сумма выше hi, останавливаем прогон ДО картинок/TTS: заведомо длинный
+    # сценарий не должен доходить до gs_render и падать там по хронометражу.
+    if _words_count(scenes) > hi:
+        _enforce_word_budget(scenes, hi)
+    wc = _words_count(scenes)
+    if wc > hi:
+        raise RuntimeError(
+            f"Сценарий: {wc} слов выше бюджета {hi} при MAX_TOTAL_SEC="
+            f"{MAX_TOTAL_SEC:.0f} с даже после сокращений — голос и CTA не "
+            f"влезают в лимит без обрезки, публиковать такой ролик нельзя"
+        )
+    if wc < lo:
+        print(f"Сценарий: {wc} слов ниже бюджета {lo} — ролик будет коротким")
+
     for s in scenes:
         if not (isinstance(s.get("prompt"), str) and s["prompt"].strip()):
             s["prompt"] = f"{char} в центре событий на тему «{topic}»"
@@ -721,8 +748,8 @@ def make_scenes_en(scenes):
     prompt = f"""Here is a kids' educational short video script (JSON):
 {ru}
 Translate it into simple, lively English for kids aged 6-12.
-Keep translations compact: the total should stay within {TOTAL_WORDS_BUDGET[1]} words so the voiceover fits the {MAX_TOTAL_SEC}-second limit.
-"text" — dialogue of two speakers: first line is a short question (8-16 words), second line is a clear answer (16-24 words). Exactly 2 lines per scene, separated by a newline. In the LAST scene CTA must be "Subscribe for more amazing facts!".
+Keep translations compact: the total should stay within {TOTAL_WORDS_BUDGET[0]}-{TOTAL_WORDS_BUDGET[1]} words so the voiceover fits the {MAX_TOTAL_SEC}-second limit.
+"text" — dialogue of two speakers: first line is a short question (5-7 words), second line is a clear answer (7-10 words); in the LAST scene the second line must be the CTA "Subscribe for more amazing facts!" (5 words). Exactly 2 lines per scene, separated by a newline.
 Remove any "+" stress markers.
 "prompt" — leave unchanged.
 Return ONLY a JSON array of {len(scenes)} objects."""

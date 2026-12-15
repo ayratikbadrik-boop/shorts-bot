@@ -264,18 +264,26 @@ sys.stderr = _patch_stream(sys.stderr)
 WAN_DIR = "/kaggle/working/WanGP"
 OUT_DIR = "/kaggle/working/outputs"
 TMP_DIR = "/kaggle/temp"
+# Зафиксированный commit WanGP (main на 2026-12-15). Обновлять осознанно:
+# сначала проверить прогон на этом SHA, потом менять константу.
+_WAN_GP_REPO = "https://github.com/deepbeepmeep/WanGP.git"
+_WAN_GP_COMMIT = "8be5af0560d7b72d4fb7e4677f5629ef0ed5666d"
 
 if not os.path.isdir(WAN_DIR):
-    log("Клонирую WanGP...")
-    r = subprocess.run(
-        ["git", "clone", "--depth", "1",
-         "https://github.com/deepbeepmeep/WanGP.git", WAN_DIR],
-        capture_output=True, text=True, timeout=600,
-    )
-    if r.returncode != 0:
-        log(f"git clone failed: {r.stderr[-500:]}")
-        sys.exit(1)
-    log("WanGP склонирован")
+    log(f"Клонирую WanGP @ {_WAN_GP_COMMIT[:12]}...")
+    for cmd, timeout in (
+        (["git", "init", WAN_DIR], 60),
+        (["git", "-C", WAN_DIR, "remote", "add", "origin", _WAN_GP_REPO], 60),
+        (["git", "-C", WAN_DIR, "fetch", "--depth", "1", "origin",
+          _WAN_GP_COMMIT], 600),
+        (["git", "-C", WAN_DIR, "checkout", "--detach", "--quiet",
+          _WAN_GP_COMMIT], 120),
+    ):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            log(f"WanGP setup failed: {' '.join(cmd[:4])}: {r.stderr[-500:]}")
+            sys.exit(1)
+    log("WanGP склонирован на закреплённый commit")
 else:
     log("WanGP уже склонирован")
 

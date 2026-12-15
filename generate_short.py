@@ -2,7 +2,7 @@
 # Часть проекта generate_short (разбивка из одного файла)
 #
 # Оживление: HF Space (основной) → Kaggle (fallback).
-# HF: Space через gradio_client (пространство задаётся HF_I2V_SPACE).
+# HF: Space через httpx REST API (пространство задаётся HF_I2V_SPACE).
 # Kaggle: Wan2GP v21.21 + LTX 2.3 22B distilled INT8 (батч-режим, как раньше).
 #
 # Переключатели (Settings → Variables):
@@ -90,10 +90,11 @@ from gs_config import (
 )
 from gs_hf_animate import HFAnimSkipped, hf_animate_scenes_batch
 from gs_kaggle import KaggleSkipped, animate_scenes_batch as kaggle_animate_scenes_batch
-from gs_notify import notify_failure, notify_success
+from gs_notify import notify_failure, notify_manual, notify_success
 from gs_publish import (
     PublishSkipped,
     VkAmbiguous,
+    VK_MODE,
     publish_vk,
     publish_vk_clip,
     send_tg,
@@ -486,16 +487,25 @@ def main(dry_run: bool = False, stage: str = "all"):
             print("Тема: свежих вариантов нет за 3 попытки — беру резервную")
         print("Тема:", topic)
 
-    with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
-        story, master, style, char = make_video_prompt(topic, None, holiday)
-        scenes = make_scenes(topic, story, style, char, None, holiday)
-        print(f"Сценарий готов: {len(scenes)} сцен")
+    run_id = _make_run_id(topic)
+    try:
+        with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
+            story, master, style, char = make_video_prompt(topic, None, holiday)
+            scenes = make_scenes(topic, story, style, char, None, holiday)
+            print(f"Сценарий готов: {len(scenes)} сцен")
+    except Exception as e:
+        log.exception("этап сценария упал")
+        print(f"КРИТИЧНО: этап сценария упал — {type(e).__name__}: {e}")
+        mark_failed(run_id, "script", str(e))
+        try:
+            notify_failure(run_id, "script", str(e))
+        except Exception as ne:
+            log.exception("notify_failure упал: %s", ne)
+        return 1
 
     if not scenes:
         log.error("сценарий пуст — нечего рендерить")
         return 1
-
-    run_id = _make_run_id(topic)
 
     if is_published(run_id):
         print(f"[skip] run {run_id} уже опубликован (topic={topic})")
@@ -522,7 +532,11 @@ def main(dry_run: bool = False, stage: str = "all"):
     crashed = False
     published_any = False
     manual_publications = []
-    vk_wall_published = False
+    ambiguous_publications = []
+    # Видео в VK уже загружено (publish_vk отработал хотя бы частично):
+    # нужно отдельно от подтверждённой публикации, чтобы clip-фолбэк
+    # не загрузил вторую копию ролика в группу.
+    vk_video_uploaded = False
     anim_paths = None
     clips = []
     clips_en = []
@@ -848,6 +862,12 @@ def main(dry_run: bool = False, stage: str = "all"):
             thumb_en = _add_thumb_caption(thumb_base, tmp_en, yt_title, "en")
 
         def _try_publish(name, fn, *args, **kwargs):
+            """Статус публикации: ok / manual / ambiguous / skipped / failed.
+
+            Успех (published_any/mark_published) даёт только подтверждённая
+            публикация ok. manual и ambiguous не считаются успехом и не
+            блокируют повтор.
+            """
             try:
                 res = fn(*args, **kwargs)
                 if res == "manual":
@@ -857,22 +877,23 @@ def main(dry_run: bool = False, stage: str = "all"):
                     manual_publications.append(name)
                     print(
                         f"{name}: ВРУЧНУЮ — видео загружено, но публикацию "
-                        f"нужно завершить в VK вручную"
+                        f"нужно завершить вручную"
                     )
-                    return True
+                    return "manual"
                 print(f"{name}: OK")
-                return True
+                return "ok"
             except PublishSkipped as e:
                 log.info("%s: пропущено — %s", name, e)
                 print(f"{name}: пропущено — {e}")
-                return False
+                return "skipped"
             except VkAmbiguous as e:
-                print(f"{name}: НЕЯСНО — {e} (считаем как успех)")
-                return True
+                ambiguous_publications.append(name)
+                print(f"{name}: НЕЯСНО — {e} (публикация не подтверждена)")
+                return "ambiguous"
             except Exception as e:
                 log.exception("%s: ОШИБКА", name)
                 failures.append(f"{name}: {e}")
-                return False
+                return "failed"
 
         gs_progress.step(9, "Публикую",
                          hint=f"платформы: {', '.join(sorted(platforms)) or 'нет'}")
@@ -890,7 +911,7 @@ def main(dry_run: bool = False, stage: str = "all"):
                     yt_tags,
                     yt_lang,
                     yt_thumb,
-                ):
+                ) == "ok":
                     published_any = True
             elif "youtube" in platforms:
                 print(
@@ -899,23 +920,35 @@ def main(dry_run: bool = False, stage: str = "all"):
                 )
 
             if "vk" in platforms and COMMUNITY_TOKEN:
-                if _try_publish("VK", publish_vk, "short_ru.mp4", title_ru, desc):
+                vk_status = _try_publish(
+                    "VK", publish_vk, "short_ru.mp4", title_ru, desc)
+                if vk_status == "ok":
                     published_any = True
-                    vk_wall_published = True
+                if vk_status in ("ok", "manual", "ambiguous"):
+                    vk_video_uploaded = True
             elif "vk" in platforms:
                 print("VK: пропущен (нет VK_COMMUNITY_TOKEN)")
 
-            if "vk_clip" in platforms and USER_TOKEN:
-                if _try_publish(
-                    "VK Clip", publish_vk_clip, "short_ru.mp4", title_ru, desc,
-                    manual_fallback=not vk_wall_published,
-                ):
-                    published_any = True
-            elif "vk_clip" in platforms:
-                print("VK Clip: пропущен (нет VK_USER_TOKEN)")
+            # VK_MODE=clip: publish_vk уже публикует Клип. Отдельный пункт
+            # vk_clip дал бы второй клип — пропускаем дубль.
+            vk_clip_duplicate = (
+                VK_MODE == "clip" and "vk" in platforms and bool(COMMUNITY_TOKEN)
+            )
+            if "vk_clip" in platforms:
+                if vk_clip_duplicate:
+                    print("VK Clip: пропущен — VK_MODE=clip, клип уже "
+                          "публикуется через 'vk'")
+                elif USER_TOKEN:
+                    if _try_publish(
+                        "VK Clip", publish_vk_clip, "short_ru.mp4", title_ru, desc,
+                        manual_fallback=not vk_video_uploaded,
+                    ) == "ok":
+                        published_any = True
+                else:
+                    print("VK Clip: пропущен (нет VK_USER_TOKEN)")
 
             if "telegram" in platforms and TG and TG_CHAT:
-                if _try_publish("Telegram", send_tg, "short_ru.mp4", desc):
+                if _try_publish("Telegram", send_tg, "short_ru.mp4", desc) == "ok":
                     published_any = True
             elif "telegram" in platforms:
                 print("Telegram: пропущен (нет TG_BOT_TOKEN / TG_CHAT_ID)")
@@ -924,7 +957,11 @@ def main(dry_run: bool = False, stage: str = "all"):
 
         if published_any:
             mark_published(run_id, topic)
-            notify_success(run_id, topic, manual=manual_publications)
+            notify_success(
+                run_id, topic,
+                manual=manual_publications or None,
+                ambiguous=ambiguous_publications or None,
+            )
 
         if stage in ("all", "publish") and not dry_run:
             if published_any:
@@ -932,6 +969,16 @@ def main(dry_run: bool = False, stage: str = "all"):
             elif failures:
                 gs_progress.fail(9, "Публикую",
                                  err="; ".join(str(f)[:100] for f in failures))
+            elif manual_publications or ambiguous_publications:
+                parts = []
+                if manual_publications:
+                    parts.append("вручную: " + ", ".join(manual_publications))
+                if ambiguous_publications:
+                    parts.append("не подтверждено: " + ", ".join(ambiguous_publications))
+                gs_progress.fail(
+                    9, "Публикую",
+                    err="нет подтверждённых публикаций; " + "; ".join(parts),
+                )
             else:
                 gs_progress.skip(9, "Публикую", reason="все платформы пропущены")
         else:
@@ -952,7 +999,10 @@ def main(dry_run: bool = False, stage: str = "all"):
                 c.close()
             except Exception:
                 pass
-        _cleanup_output_videos(keep=(not published_any) or bool(failures))
+        _cleanup_output_videos(
+            keep=(not published_any) or bool(failures)
+            or bool(manual_publications) or bool(ambiguous_publications)
+        )
         if not KEEP_TMP:
             shutil.rmtree(tmp_ru, ignore_errors=True)
             if tmp_en:
@@ -966,13 +1016,24 @@ def main(dry_run: bool = False, stage: str = "all"):
 
     if crashed or not published_any:
         log.error("успешных публикаций нет: failures=%s", failures)
-        gs_progress.banner(
-            ["ПУБЛИКАЦИЙ НЕТ",
-             f"Тема: {topic}",
-             f"run_id: {run_id}",
-             f"Ошибки: {failures or 'см. лог выше'}"],
-            emoji="❌",
-        )
+        title = "ПУБЛИКАЦИЙ НЕТ"
+        if manual_publications and ambiguous_publications:
+            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ И ПРОВЕРИТЬ ВРУЧНУЮ"
+        elif manual_publications:
+            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ ВРУЧНУЮ"
+        elif ambiguous_publications:
+            title = "ПУБЛИКАЦИЙ НЕТ — СТАТУС НЕ ПОДТВЕРЖДЁН"
+        details = [
+            title,
+            f"Тема: {topic}",
+            f"run_id: {run_id}",
+            f"Ошибки: {failures or 'см. лог выше'}",
+        ]
+        if manual_publications:
+            details.append(f"Завершить вручную: {', '.join(manual_publications)}")
+        if ambiguous_publications:
+            details.append(f"Статус не подтверждён: {', '.join(ambiguous_publications)}")
+        gs_progress.banner(details, emoji="❌")
         if not crashed:
             try:
                 notify_failure(
@@ -982,6 +1043,15 @@ def main(dry_run: bool = False, stage: str = "all"):
                 )
             except Exception as e:
                 log.exception("notify_failure упал: %s", e)
+        if manual_publications or ambiguous_publications:
+            try:
+                notify_manual(
+                    run_id, topic,
+                    manual=manual_publications or None,
+                    ambiguous=ambiguous_publications or None,
+                )
+            except Exception as e:
+                log.exception("notify_manual упал: %s", e)
         return 1
     if failures:
         log.warning("частичный успех: %s", failures)
@@ -993,19 +1063,30 @@ def main(dry_run: bool = False, stage: str = "all"):
         ]
         if manual_publications:
             details.append(f"Завершить вручную: {', '.join(manual_publications)}")
-        gs_progress.banner(
-            details,
-            emoji="⚠️",
+        if ambiguous_publications:
+            details.append(f"Статус не подтверждён: {', '.join(ambiguous_publications)}")
+        gs_progress.banner(details, emoji="⚠️")
+    elif manual_publications or ambiguous_publications:
+        if ambiguous_publications:
+            title = "ОПУБЛИКОВАНО, НО ЕСТЬ НЕЯСНЫЕ ПУБЛИКАЦИИ"
+            emoji = "⚠️"
+        else:
+            title = "ОПУБЛИКОВАНО, НО НУЖНО ВРУЧНУЮ"
+            emoji = "📝"
+        log.info(
+            "опубликовано; требуется ручное завершение: manual=%s, ambiguous=%s",
+            manual_publications, ambiguous_publications,
         )
-    elif manual_publications:
-        log.info("опубликовано; требуется ручное завершение: %s", manual_publications)
-        gs_progress.banner(
-            ["ОПУБЛИКОВАНО, НО НУЖНО ВРУЧНУЮ",
-             f"Тема: {topic}",
-             f"run_id: {run_id}",
-             f"Завершить вручную: {', '.join(manual_publications)}"],
-            emoji="📝",
-        )
+        details = [
+            title,
+            f"Тема: {topic}",
+            f"run_id: {run_id}",
+        ]
+        if manual_publications:
+            details.append(f"Завершить вручную: {', '.join(manual_publications)}")
+        if ambiguous_publications:
+            details.append(f"Статус не подтверждён: {', '.join(ambiguous_publications)}")
+        gs_progress.banner(details, emoji=emoji)
     else:
         log.info("всё опубликовано")
         gs_progress.banner(

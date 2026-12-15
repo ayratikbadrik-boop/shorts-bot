@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import hashlib, json, os, shutil, subprocess, time, wave
+import hashlib, json, os, re, shutil, subprocess, time, wave
 import numpy as np
 from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        SILERO_SPEAKER2, SILERO_SPEAKER2_EN, SILERO_SPEAKER_EN, SLOWDOWN,
@@ -30,19 +30,58 @@ def slow_wav(path):
 
 _SILERO_DEFAULT_REPO = "snakers4/silero-models"
 # Пин коммита: torch.hub.load без ревизии исполняет код из master
-# (supply-chain RCE). При смене модели обновить SHA здесь и в workflow.
+# (supply-chain RCE). Дефолтный repo закреплён на известном SHA;
+# пользовательский SILERO_REPO обязан прийти с SHA коммита.
 _SILERO_PINNED_SHA = "e382298387332f2bf461fe6eadfde99104611b0c"
-_SILERO_REPO = _clean_env("SILERO_REPO") or _SILERO_DEFAULT_REPO
-if _SILERO_REPO.strip() == _SILERO_DEFAULT_REPO:
-    _SILERO_LOAD_SPEC = f"{_SILERO_REPO}:{_SILERO_PINNED_SHA}"
-else:
-    _SILERO_LOAD_SPEC = _SILERO_REPO
+_SILERO_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SILERO_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _resolve_silero_load_spec(repo_raw, sha_raw=""):
+    """Вернуть (load_spec, error) для torch.hub.load.
+
+    Формат: ``owner/name:40hexSHA``. Дефолтный repo всегда пинится
+    известным SHA; для пользовательского repo SHA обязателен — либо в
+    самом SILERO_REPO через ``:SHA``, либо отдельным SILERO_SHA.
+    """
+    repo = (repo_raw or "").strip().strip('"').strip("'").strip()
+    if not repo:
+        repo = _SILERO_DEFAULT_REPO
+    embedded_sha = ""
+    if ":" in repo:
+        repo, _, embedded_sha = repo.partition(":")
+        repo = repo.strip()
+        embedded_sha = embedded_sha.strip()
+    separate_sha = (sha_raw or "").strip().strip('"').strip("'").strip()
+    if embedded_sha and separate_sha and embedded_sha.lower() != separate_sha.lower():
+        return "", ("SILERO_REPO и SILERO_SHA задают разные SHA — "
+                    "оставьте один вариант")
+    sha = (embedded_sha or separate_sha).lower()
+    if not _SILERO_REPO_RE.match(repo):
+        return "", (f"SILERO_REPO={repo!r}: ожидается owner/name "
+                    f"(или owner/name:<40 hex SHA>)")
+    if repo == _SILERO_DEFAULT_REPO:
+        if sha and sha != _SILERO_PINNED_SHA:
+            return "", (f"SILERO_REPO={_SILERO_DEFAULT_REPO} запинен на "
+                        f"{_SILERO_PINNED_SHA}; другой SHA не принимается")
+        return f"{repo}:{_SILERO_PINNED_SHA}", ""
+    if not _SILERO_SHA_RE.match(sha):
+        return "", ("Для SILERO_REPO нужен закреплённый SHA коммита: "
+                    "SILERO_REPO=owner/name:<40 hex SHA> или "
+                    "SILERO_SHA=<40 hex SHA>; загрузка без пина запрещена")
+    return f"{repo}:{sha}", ""
+
+
+_SILERO_LOAD_SPEC, _SILERO_CONFIG_ERROR = _resolve_silero_load_spec(
+    _clean_env("SILERO_REPO"), _clean_env("SILERO_SHA"))
 
 _SILERO_FATAL_MARKERS = ("Repository Not Found", "404", "Cannot find",
                           "not a valid", "Repo id must be")
 
 
 def get_silero(lang):
+    if _SILERO_CONFIG_ERROR:
+        raise RuntimeError(_SILERO_CONFIG_ERROR)
     import torch
     # OPT: единая директория torch.hub — веса Silero (~1 ГБ) переживают
     # перезапуски процесса. Без явного set_dir torch кэширует в
@@ -110,7 +149,10 @@ def _write_timing(timing_path, raw, pause, lines, tease_after, tease_dur, wav_pa
 
 
 # ---------- TTS-кэш (OPT) ----------
-# Ключ — backend + lang + голоса + текст. Хранит wav + timing.json.
+# Ключ — backend + lang + голоса + все влияющие настройки (SLOWDOWN,
+# паузы, ANSWER_TEASE, ревизия модели Silero) + текст. Хранит wav +
+# timing.json. Раньше ключ игнорировал настройки и отдавал wav от
+# другой модели/скорости при смене конфигурации.
 # Цель: не платить Яндексу повторно при перезапуске после падения на
 # поздней стадии (публикация VK упала, YouTube ещё нет, и т.п.).
 # Отключается через TTS_CACHE=0 (для отладки).
@@ -131,22 +173,48 @@ def _tts_cache_dir():
 def _tts_cache_key(backend, lang, text):
     if backend == "yandex":
         voices = _yandex_voices(lang)
+        model = ""
     else:
         voices = ([SILERO_SPEAKER, SILERO_SPEAKER2] if lang == "ru"
                   else [SILERO_SPEAKER_EN, SILERO_SPEAKER2_EN])
-    key = f"{backend}|{lang}|{'|'.join(str(v) for v in voices)}|{text}"
+        model = _SILERO_LOAD_SPEC or ""
+    key = "|".join([
+        backend,
+        lang,
+        "|".join(str(v) for v in voices),
+        f"slow={SLOWDOWN!r}",
+        f"pause={DIALOGUE_PAUSE!r}",
+        f"tease={TEASE_PAUSE!r}",
+        f"answer_tease={int(bool(ANSWER_TEASE))}",
+        model,
+        text,
+    ])
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _tts_synthesize(backend, text, path, timing_path, lang):
+    """Синтез выбранным бэкендом + общее замедление речи.
+
+    slow_wav вызывается здесь, а не в _tts_silero: раньше SLOWDOWN
+    работал только у Silero, а при TTS_BACKEND=yandex (дефолт)
+    игнорировался. Замедляем ровно один раз — после синтеза, до записи
+    в кэш; при хите кэша wav уже замедленный.
+    """
+    if backend == "yandex":
+        raw = _tts_yandex(text, path, timing_path, lang)
+    else:
+        raw = _tts_silero(text, path, timing_path, lang)
+    slow_wav(path)
+    return raw
 
 
 def _tts_cached(backend, text, path, timing_path, lang):
     """Синтез с кэшем. Хит → копирует wav + timing и возвращает raw из json."""
     if not _tts_cache_enabled():
-        return _tts_yandex(text, path, timing_path, lang) if backend == "yandex" \
-               else _tts_silero(text, path, timing_path, lang)
+        return _tts_synthesize(backend, text, path, timing_path, lang)
     cdir = _tts_cache_dir()
     if not cdir:
-        return _tts_yandex(text, path, timing_path, lang) if backend == "yandex" \
-               else _tts_silero(text, path, timing_path, lang)
+        return _tts_synthesize(backend, text, path, timing_path, lang)
     key = _tts_cache_key(backend, lang, text)
     cached_wav = os.path.join(cdir, f"{key}.wav")
     cached_timing = os.path.join(cdir, f"{key}.json")
@@ -161,10 +229,7 @@ def _tts_cached(backend, text, path, timing_path, lang):
             return data.get("raw") or []
         except Exception as e:
             print(f"TTS: кэш битый ({e}) — синтезирую заново")
-    if backend == "yandex":
-        raw = _tts_yandex(text, path, timing_path, lang)
-    else:
-        raw = _tts_silero(text, path, timing_path, lang)
+    raw = _tts_synthesize(backend, text, path, timing_path, lang)
     try:
         shutil.copy(path, cached_wav)
         if timing_path and os.path.exists(timing_path):
@@ -209,7 +274,6 @@ def _tts_silero(text, path, timing_path=None, lang="ru"):
         w.setsampwidth(2)
         w.setframerate(sample_rate)
         w.writeframes(audio_np.tobytes())
-    slow_wav(path)
     _write_timing(timing_path, raw, DIALOGUE_PAUSE, lines, tease_after,
                   TEASE_PAUSE if tease_after else 0.0, path)
     return raw
@@ -401,3 +465,49 @@ def trim_wav_edges(path, threshold=0.008, keep=0.06):
         os.replace(out, path)
     except Exception as e:
         print(f"Обрезка тишины не удалась ({str(e)[:60]})")
+
+
+# ---------- самопроверка (python gs_tts.py --self-test) ----------
+
+def _self_test_silero_spec(verbose=True):
+    """Локальная проверка валидации SILERO_REPO/SILERO_SHA (без сети)."""
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    cases = [
+        # (SILERO_REPO, SILERO_SHA, ожидается ошибка, ожидаемый spec)
+        ("", "", False, f"{_SILERO_DEFAULT_REPO}:{_SILERO_PINNED_SHA}"),
+        (_SILERO_DEFAULT_REPO, "", False,
+         f"{_SILERO_DEFAULT_REPO}:{_SILERO_PINNED_SHA}"),
+        (f"{_SILERO_DEFAULT_REPO}:{_SILERO_PINNED_SHA}", "", False,
+         f"{_SILERO_DEFAULT_REPO}:{_SILERO_PINNED_SHA}"),
+        (f"{_SILERO_DEFAULT_REPO}:{sha_a}", "", True, ""),
+        (_SILERO_DEFAULT_REPO, sha_a, True, ""),
+        ("owner/name", "", True, ""),
+        (f"owner/name:{sha_a}", "", False, f"owner/name:{sha_a}"),
+        ("owner/name", sha_a, False, f"owner/name:{sha_a}"),
+        ("owner/name", "abc123", True, ""),
+        (f"owner/name:{sha_a}", sha_b, True, ""),
+        ("owner/name:nothex", "", True, ""),
+        ("not-a-repo", sha_a, True, ""),
+        ("owner/name:g" * 1, "", True, ""),
+        (f"owner/name:{'g' * 40}", "", True, ""),
+        (f"owner/name:{sha_a[:39]}", "", True, ""),
+        ("owner/name", "", True, ""),
+    ]
+    failures = []
+    for repo_raw, sha_raw, expect_err, expect_spec in cases:
+        spec, err = _resolve_silero_load_spec(repo_raw, sha_raw)
+        if bool(err) != expect_err or (not expect_err and spec != expect_spec):
+            failures.append((repo_raw, sha_raw, expect_err, expect_spec, err, spec))
+    if verbose:
+        print(f"gs_tts silero spec self-test: "
+              f"{len(cases) - len(failures)}/{len(cases)} OK")
+        for f in failures:
+            print(f"  FAIL: {f}")
+    return not failures
+
+
+if __name__ == "__main__":
+    import sys
+    if "--self-test" in sys.argv:
+        raise SystemExit(0 if _self_test_silero_spec() else 1)

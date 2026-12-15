@@ -15,14 +15,22 @@
 #    оставались ведущие/хвостовые пробелы (re.sub(r"\s{2,}") их не ловит).
 # 2. Добавлен reset_still_motion_fails() — для тестов и длительных процессов.
 # 3. _prepare_audio: в except вычищаются осиротевшие vo*.wav/mp3.
-# 4. _try_kaggle_anim / _try_space_anim вынесены из animate_first_scene.
+# 4. _try_kaggle_anim / _try_space_anim вынесены из animate_first_scene
+#    (удалены в v8.1 как мёртвый код — см. п. 9).
 # 5. _tease_from_timing вынесена из _build_overlays и build_anim_clip.
 # 6. _zoompan_base_ffmpeg вынесена из _zoompan_base.
-# 7. USE_KAGGLE импортируется из gs_config (там теперь объявлен).
+# 7. USE_KAGGLE объявлен в gs_config; в gs_clips импорт удалён в v8.1
+#    вместе с legacy-путём оживления (см. п. 9).
 # 8. KENBURNS_FADE = 0.0 — оставлено для обратной совместимости, но
 #    константа НИГДЕ не используется. В workflow v4 env KENBURNS_FADE
 #    закомментирован. Если хочешь реально управлять fade — нужно
 #    применить vfx.fadein/fadeout к base-клипу в _build_base_video.
+# 9. Удалён мёртвый legacy-путь «Оживление первой сцены»:
+#    _log_raw_response, _try_kaggle_anim, _try_space_anim,
+#    animate_first_scene. Никто в репозитории их не вызывал (пайплайн
+#    использует batch-оживление gs_hf_animate / gs_kaggle); вместе с ними
+#    ушли urlopen по произвольному URL, shutil.copy локального пути из
+#    ответа Space и зависимость от gradio_client.
 
 import hashlib, json, os, re, shutil, subprocess, time
 import numpy as np
@@ -40,11 +48,9 @@ except ImportError:
 from gs_api import _flux_safe
 from gs_captions import (_cta_overlay, _hook_overlay, _tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
-# ВАЖНО: USE_KAGGLE объявлен в gs_config.py:
-#   USE_KAGGLE = _flag("USE_KAGGLE", "on")
-from gs_config import (ANSWER_TEASE, HF_I2V_SPACE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
+from gs_config import (ANSWER_TEASE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
                        PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN,
-                       RENDER_FPS, USE_KAGGLE, VIEW_H, VIEW_W, ZOOM_AMOUNT)
+                       RENDER_FPS, VIEW_H, VIEW_W, ZOOM_AMOUNT)
 from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
 
@@ -86,8 +92,6 @@ def _env_float(name, default):
         print(f"{name}={raw!r} не число — использую {default}")
         return default
 
-
-HF_ANIM_DEADLINE_SEC = _env_float("HF_ANIM_DEADLINE_SEC", 180.0)
 
 # Пауза после конца речи перед переходом сцены (сцена живёт на 0,4 с дольше
 # голоса, чтобы фраза не упиралась в стык). Крутится через env.
@@ -562,170 +566,6 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
                 except Exception: pass
             try: base.close()
             except Exception: pass
-
-
-# ---------- Оживление первой сцены ----------
-
-def _log_raw_response(e, context):
-    resp = getattr(getattr(e, "response", None), "text", None)
-    if not resp:
-        resp = getattr(e, "body", None)
-    if resp:
-        if isinstance(resp, bytes):
-            try: resp = resp.decode("utf-8", "ignore")
-            except Exception: resp = repr(resp)
-        print(f"Оживление: {context}, тело ответа Space: {str(resp)[:400]}")
-
-
-def _try_kaggle_anim(image_path, prompt, tmp):
-    """Один заход в Kaggle. Возвращает путь к mp4 или None."""
-    try:
-        from gs_kaggle import animate_kaggle, KaggleSkipped
-    except ImportError as e:
-        print(f"Kaggle: gs_kaggle.py не импортировался ({e}) — пробую Space")
-        return None
-    out = os.path.join(tmp, "scene1_anim.mp4")
-    try:
-        kaggle_path = animate_kaggle(image_path, prompt[:500], out)
-        if kaggle_path and os.path.exists(kaggle_path):
-            return kaggle_path
-    except KaggleSkipped as e:
-        print(f"Kaggle: пропущен ({e}) — пробую Space")
-    except Exception as e:
-        print(f"Kaggle: не удалось ({type(e).__name__}: {str(e)[:120]}) — пробую Space")
-    return None
-
-
-def _try_space_anim(image_path, prompt, tmp, deadline_ts):
-    """Fallback через HF Space. Возвращает путь к mp4 или None."""
-    try:
-        from gradio_client import Client
-    except Exception as e:
-        print(f"gradio_client не установлен ({type(e).__name__}: {e})")
-        return None
-    handle_file = None
-    try:
-        from gradio_client import handle_file as _hf
-        handle_file = _hf
-    except ImportError:
-        try:
-            from gradio_client.utils import handle_file as _hf
-            handle_file = _hf
-        except ImportError:
-            def handle_file(p):
-                return p
-    tokens = []
-    for name in ("HF_TOKEN", "HF_TOKEN_2"):
-        t = (os.environ.get(name) or "").strip()
-        if t:
-            tokens.append((name, t))
-    last_err = None
-    for attempt in range(3):
-        if attempt:
-            time.sleep(3)
-        if time.time() > deadline_ts:
-            print(f"Оживление: исчерпан общий дедлайн — оставляю статику "
-                  f"(последняя причина: {last_err})")
-            return None
-        token_name, token = tokens[attempt % len(tokens)] if tokens else ("анонимный", None)
-        print(f"Оживление: попытка {attempt + 1}, токен {token_name}")
-        t_att = time.time()
-        try:
-            candidates = []
-            if token:
-                candidates.append({"hf_token": token})
-                candidates.append({"token": token})
-            candidates.append({})
-            client = None
-            c_err = None
-            for kw in candidates:
-                try:
-                    client = Client(HF_I2V_SPACE, **kw)
-                    break
-                except TypeError as e:
-                    c_err = e
-                    continue
-            if client is None:
-                raise RuntimeError(f"Client() не удался: {c_err}")
-
-            try:
-                job = client.submit(
-                    input_image=handle_file(image_path),
-                    prompt=prompt[:400],
-                    steps=6, duration_seconds=4.0, guidance_scale=1, guidance_scale_2=1,
-                    seed=42, randomize_seed=False, api_name="/generate_video")
-            except json.JSONDecodeError as e:
-                _log_raw_response(e, "submit: ответ не JSON")
-                raise
-            while not job.done():
-                if time.time() > deadline_ts:
-                    print("Оживление: дедлайн истёк, job не завершён — оставляю статику")
-                    try:
-                        job.cancel()
-                    except Exception:
-                        pass
-                    return None
-                time.sleep(2)
-            try:
-                result = job.result()
-            except json.JSONDecodeError as e:
-                _log_raw_response(e, "result: ответ не JSON")
-                raise
-            video = result[0] if isinstance(result, (list, tuple)) else result
-            out = os.path.join(tmp, "scene1_anim.mp4")
-            if isinstance(video, str) and video.startswith("http"):
-                import urllib.request
-                try:
-                    with urllib.request.urlopen(video, timeout=60) as r, open(out, "wb") as f:
-                        f.write(r.read())
-                except Exception as e:
-                    print(f"Оживление: скачивание не удалось ({type(e).__name__}: {e})")
-                    return None
-            else:
-                shutil.copy(video, out)
-            print(f"Сцена 1 оживлена за {time.time() - t_att:.0f} c")
-            return out
-        except Exception as e:
-            last_err = e
-            elapsed = time.time() - t_att
-            print(f"Оживление: попытка {attempt + 1}/3 не удалась за "
-                  f"{elapsed:.2f} c ({type(e).__name__}: {e})")
-            if elapsed < 2.0:
-                print("Оживление: быстрый отказ — вероятно signature/auth, "
-                      "retry не поможет")
-                break
-    print(f"Space не сработала (последняя причина: {last_err}) — сцена останется статичной")
-    return None
-
-
-def animate_first_scene(image_path, prompt, tmp):
-    """Оживление первой сцены. Основной путь — Kaggle GPU, фолбэк — HF Space.
-
-    USE_KAGGLE=off полностью выключает Kaggle-путь: без обращений к API,
-    без 403 в логах, сцена сразу идёт в Space (или остаётся статичной,
-    если и Space выключена).
-
-    Замечание: в батч-пайплайне (generate_short.py) эта функция НЕ
-    используется — там animate_scenes_batch вызывается напрямую. Функция
-    оставлена для обратной совместимости со старым однопоточным режимом.
-    """
-    start = time.time()
-    prompt = (prompt or "").strip() or \
-        "gentle cartoon animation, subtle movement, smooth motion"
-
-    if not USE_KAGGLE:
-        print("Kaggle отключен (USE_KAGGLE=off) — сразу пробую Space")
-    else:
-        kaggle_path = _try_kaggle_anim(image_path, prompt, tmp)
-        if kaggle_path:
-            print(f"Сцена 1 оживлена через Kaggle ({time.time() - start:.0f} c)")
-            return kaggle_path
-
-    if not HF_I2V_SPACE or HF_I2V_SPACE.lower() in ("off", "no", "0", "false"):
-        print("Space отключена (HF_I2V_SPACE пуст или off) — сцена останется статичной")
-        return None
-    return _try_space_anim(image_path, prompt, tmp,
-                           deadline_ts=start + HF_ANIM_DEADLINE_SEC)
 
 
 def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index=0,

@@ -273,6 +273,35 @@ def _space_base_url(space: str) -> str:
     return f"https://{space.replace('/', '-')}.hf.space"
 
 
+def _space_hosts(spaces) -> set:
+    """Хосты Space (owner-name.hf.space) из списка owner/name."""
+    hosts = set()
+    for space in spaces:
+        try:
+            host = (urlparse(_space_base_url(space)).hostname or "").lower().rstrip(".")
+        except Exception:
+            continue
+        if host:
+            hosts.add(host)
+    return hosts
+
+
+def _trusted_download_hosts() -> set:
+    """Хосты настроенных Space (HF_I2V_SPACE или дефолт): только им можно
+    передавать HF_TOKEN при скачивании результата.
+
+    Источник — наша конфигурация, а не URL из ответа сервера: иначе чужой
+    Space (или подменённый HF_I2V_SPACE) мог бы прислать ссылку на свой
+    *.hf.space и получить токен. При битом HF_I2V_SPACE доверенных хостов
+    нет — токен не отправляется.
+    """
+    try:
+        return _space_hosts(_spaces_list())
+    except Exception as e:
+        log.warning("HF: не удалось определить доверенные хосты Space (%s)", e)
+        return set()
+
+
 def _mime_for(path: str) -> str:
     ext = os.path.splitext(path)[1].lower()
     return _MIME_BY_EXT.get(ext, "image/png")
@@ -599,11 +628,15 @@ def _download_video(url: str, dst: str, token: str, retries: int = 2) -> Optiona
         log.warning("HF: отклонён download URL недопустимого хоста: %s",
                     str(url)[:200])
         return None
+    trusted_hosts = _trusted_download_hosts()
+    url_host = (urlparse(url).hostname or "").lower().rstrip(".")
     tmp = dst + ".part"
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url)
-            if token:
+            # Токен — только хосту настроенного Space (не любому *.hf.space).
+            # Медиа с huggingface.co/hf.co или чужого Space скачиваем без него.
+            if token and url_host in trusted_hosts:
                 req.add_header("Authorization", f"Bearer {token}")
             with _SAFE_OPENER.open(req, timeout=120) as r, \
                     open(tmp, "wb") as f:
@@ -860,3 +893,56 @@ def hf_animate_scenes_batch(items, out_dir):
     log.info("HF: итого клипов %d из %d (мёртвые Space: %s)",
              ok_n, len(items), ", ".join(dead) or "нет")
     return out_paths
+
+
+# ---------- самопроверка (python gs_hf_animate.py --self-test) ----------
+
+def _self_test_download_auth(verbose=True):
+    """Локальная проверка: HF_TOKEN допустим только для хостов настроенных Space."""
+    old = os.environ.get("HF_I2V_SPACE")
+    failures = []
+    try:
+        os.environ["HF_I2V_SPACE"] = "owner/name,Second/Other-Space"
+        trusted = _trusted_download_hosts()
+        if "owner-name.hf.space" not in trusted:
+            failures.append("нет хоста owner-name.hf.space")
+        if "second-other-space.hf.space" not in trusted:
+            failures.append("нет хоста second-other-space.hf.space")
+        if "attacker.hf.space" in trusted:
+            failures.append("чужой *.hf.space попал в доверенные")
+        if not _is_allowed_download_url("https://owner-name.hf.space/file.mp4"):
+            failures.append("URL настроенного Space отклонён")
+        if not _is_allowed_download_url("https://huggingface.co/x/file.mp4"):
+            failures.append("URL huggingface.co отклонён")
+        if _is_allowed_download_url("http://owner-name.hf.space/file.mp4"):
+            failures.append("http-URL не отклонён")
+        if _is_allowed_download_url("https://owner-name.hf.space.evil.com/file.mp4"):
+            failures.append("суффиксная подделка хоста не отклонена")
+
+        os.environ["HF_I2V_SPACE"] = "off"
+        if _trusted_download_hosts():
+            failures.append("при HF_I2V_SPACE=off доверенные хосты не пусты")
+
+        os.environ.pop("HF_I2V_SPACE", None)
+        default_trusted = _trusted_download_hosts()
+        if _space_hosts(_spaces_list()) != default_trusted:
+            failures.append("дефолтный Space не в доверенных хостах")
+    finally:
+        if old is None:
+            os.environ.pop("HF_I2V_SPACE", None)
+        else:
+            os.environ["HF_I2V_SPACE"] = old
+    if verbose:
+        if failures:
+            print("gs_hf_animate download-auth self-test: FAIL")
+            for f in failures:
+                print(f"  FAIL: {f}")
+        else:
+            print("gs_hf_animate download-auth self-test: OK")
+    return not failures
+
+
+if __name__ == "__main__":
+    import sys
+    if "--self-test" in sys.argv:
+        raise SystemExit(0 if _self_test_download_auth() else 1)

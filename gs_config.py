@@ -100,7 +100,7 @@ TG, TG_CHAT = _clean_env("TG_BOT_TOKEN"), _clean_env("TG_CHAT_ID")
 YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "on")
 
 # Раньше был голый .strip() — HF_I2V_SPACE="off" в кавычках уходил в
-# animate_first_scene как URL "'off'", три фейла по 0.5 с и статика.
+# legacy-оживление как URL "'off'", три фейла по 0.5 с и статика.
 #
 # Сейчас gs_hf_animate.hf_animate_scenes_batch читает HF_I2V_SPACE
 # напрямую из env и трактует off/no/0/false/"" как штатное отключение HF
@@ -110,7 +110,7 @@ YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "on")
 HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 
 # USE_KAGGLE: включает fallback-ветку оживления через Kaggle GPU.
-# Читается в gs_clips.animate_first_scene и в generate_short._animate_batch.
+# Читается в generate_short._animate_batch (legacy animate_first_scene удалён).
 # Дефолт "on" для совместимости со старым поведением; workflow передаёт
 # 'off' по умолчанию — HF Space основной, Kaggle включается только
 # когда нужен fallback (USE_KAGGLE=on в Settings → Variables).

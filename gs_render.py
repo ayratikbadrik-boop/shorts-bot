@@ -416,6 +416,16 @@ def assemble_and_render(clips, tmp, out_path):
         starts.append(starts[-1] + d - xf_eff)
     base_total = starts[-1] + durs[-1]
 
+    # Ранний fail-fast: если сцены не влезают в лимит даже без хвоста-петли,
+    # не тратим время на ffmpeg-рендер — падаем сразу (тот же случай, что
+    # проверяется ниже после сборки хвоста).
+    if MAX_TOTAL_SEC > 0 and base_total > MAX_TOTAL_SEC:
+        raise RuntimeError(
+            f"Хронометраж {base_total:.1f} с > лимита {MAX_TOTAL_SEC:.0f} с: "
+            f"голос и CTA не влезают без обрезки. Сократите сценарий — "
+            f"публиковать обрезанный ролик нельзя"
+        )
+
     print(f"Рендер сцен: {len(clips)} шт")
     scene_files = []
     for i, c in enumerate(clips):
