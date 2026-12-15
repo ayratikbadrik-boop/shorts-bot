@@ -521,6 +521,8 @@ def main(dry_run: bool = False, stage: str = "all"):
     tmp_en = None
     crashed = False
     published_any = False
+    manual_publications = []
+    vk_wall_published = False
     anim_paths = None
     clips = []
     clips_en = []
@@ -852,6 +854,7 @@ def main(dry_run: bool = False, stage: str = "all"):
                     # Видео загружено, но VK не принял shortVideo.* / wallpost:
                     # публикация не завершена автоматически. Не пишем «OK»,
                     # чтобы в логе и уведомлении не было ложного «всё вышло».
+                    manual_publications.append(name)
                     print(
                         f"{name}: ВРУЧНУЮ — видео загружено, но публикацию "
                         f"нужно завершить в VK вручную"
@@ -898,12 +901,14 @@ def main(dry_run: bool = False, stage: str = "all"):
             if "vk" in platforms and COMMUNITY_TOKEN:
                 if _try_publish("VK", publish_vk, "short_ru.mp4", title_ru, desc):
                     published_any = True
+                    vk_wall_published = True
             elif "vk" in platforms:
                 print("VK: пропущен (нет VK_COMMUNITY_TOKEN)")
 
             if "vk_clip" in platforms and USER_TOKEN:
                 if _try_publish(
-                    "VK Clip", publish_vk_clip, "short_ru.mp4", title_ru, desc
+                    "VK Clip", publish_vk_clip, "short_ru.mp4", title_ru, desc,
+                    manual_fallback=not vk_wall_published,
                 ):
                     published_any = True
             elif "vk_clip" in platforms:
@@ -919,7 +924,7 @@ def main(dry_run: bool = False, stage: str = "all"):
 
         if published_any:
             mark_published(run_id, topic)
-            notify_success(run_id, topic)
+            notify_success(run_id, topic, manual=manual_publications)
 
         if stage in ("all", "publish") and not dry_run:
             if published_any:
@@ -980,12 +985,26 @@ def main(dry_run: bool = False, stage: str = "all"):
         return 1
     if failures:
         log.warning("частичный успех: %s", failures)
+        details = [
+            "ГОТОВО, НО С ОШИБКАМИ",
+            f"Тема: {topic}",
+            f"run_id: {run_id}",
+            f"Ошибки: {failures}",
+        ]
+        if manual_publications:
+            details.append(f"Завершить вручную: {', '.join(manual_publications)}")
         gs_progress.banner(
-            ["ГОТОВО, НО С ОШИБКАМИ",
+            details,
+            emoji="⚠️",
+        )
+    elif manual_publications:
+        log.info("опубликовано; требуется ручное завершение: %s", manual_publications)
+        gs_progress.banner(
+            ["ОПУБЛИКОВАНО, НО НУЖНО ВРУЧНУЮ",
              f"Тема: {topic}",
              f"run_id: {run_id}",
-             f"Ошибки: {failures}"],
-            emoji="⚠️",
+             f"Завершить вручную: {', '.join(manual_publications)}"],
+            emoji="📝",
         )
     else:
         log.info("всё опубликовано")

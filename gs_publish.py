@@ -664,7 +664,7 @@ def _vk_web_token(user_token):
         return None
 
 
-def publish_vk_clip(path, title, desc):
+def publish_vk_clip(path, title, desc, manual_fallback=True):
     """Клипы через shortVideo.*: create → POST upload (поле 'file') →
     edit → publish (license_agree обязателен). При любом отказе —
     полуручной режим, ролик не теряется.
@@ -719,6 +719,12 @@ def publish_vk_clip(path, title, desc):
             break
     if not s:
         print("VK clip: ни один способ не принят — перехожу в полуручной режим")
+        if not manual_fallback:
+            # Видео уже загружено в рамках поста на стене (publish_vk).
+            # Повторный video.save создал бы вторую копию ролика в группе.
+            print("VK clip: ролик уже загружен для поста на стене — "
+                  "вторую копию не загружаю")
+            return "manual"
         return publish_vk_manual(path, title, desc)
 
     upload_url = s["upload_url"]

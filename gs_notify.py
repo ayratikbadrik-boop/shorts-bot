@@ -66,14 +66,17 @@ def _send(text: str) -> None:
         print(f"[notify] не удалось отправить: {e}")
 
 
-def notify_success(run_id: str, topic: str, url: str = "") -> None:
+def notify_success(run_id: str, topic: str, url: str = "", manual=None) -> None:
     link = ""
     if url and url.startswith(("http://", "https://")):
         link = f'\n<a href="{html.escape(url, quote=True)}">смотреть</a>'
+    manual_line = ""
+    if manual:
+        manual_line = f"\n⚠️ Вручную завершить: {_esc(', '.join(manual))}"
     _send(
         f"✅ <b>Опубликовано</b>\n"
         f"run: <code>{_esc(run_id)}</code>\n"
-        f"топик: {_esc(topic)}{link}"
+        f"топик: {_esc(topic)}{manual_line}{link}"
     )
 
 
