@@ -1,4 +1,4 @@
-# Ежемесячный аудит: pip-audit -r requirements.txt
+# Ежемесячный аудит: pip-audit -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
 # Известные осознанные риски (см. комментарии ниже):
 #   torch==2.2.2+cpu  — стабильная версия, проверенная с silero_tts
 #                       (не «последняя» — пин осознанный)
@@ -17,6 +17,8 @@
 # https://download.pytorch.org/whl/cpu (см. shorts.yml). Здесь torch
 # остаётся для фиксации версии; --extra-index-url убран, чтобы не
 # смешивать индексы PyPI и PyTorch.
+# В dependency-audit тот же индекс передаётся pip-audit флагом
+# --extra-index-url, иначе резолвер не находит torch==2.2.2+cpu.
 
 # --- Runtime ядра ---
 requests==2.33.0
@@ -26,7 +28,7 @@ numpy==1.26.4
 pillow==13.0.0
 moviepy==1.0.3
 # 2.38.2: снят верхний предел pillow<10.1.0 (в 2.31.6 он конфликтует
-# с pillow 13). Требует Python >=3.11 — совпадает с workflow.
+# с pillow 13). Требует Python >=3.11; в workflow используется Python 3.12.
 imageio==2.38.2
 # 0.5.1 — актуальный патч бинарного ffmpeg-враппера imageio.
 imageio-ffmpeg==0.5.1

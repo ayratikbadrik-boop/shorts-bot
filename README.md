@@ -13,7 +13,7 @@
 
 ## Требования
 
-- **Python 3.11** (imageio 2.38.x и собранные wheels требуют >=3.11).
+- **Python 3.12** (imageio 2.38.x и собранные wheels требуют >=3.11).
 - Аккаунты: **Yandex Cloud** (YandexGPT + SpeechKit + ART), **YouTube Data API**, **VK API**, **Telegram Bot**.
 - Опционально: **HuggingFace PRO** (оживление через ZeroGPU Space), **Kaggle** (fallback-оживление на GPU).
 - Репозиторий с включёнными **GitHub Actions**.
