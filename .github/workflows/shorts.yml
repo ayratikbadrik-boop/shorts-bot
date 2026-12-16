@@ -3,11 +3,14 @@ name: Generate and Post Short
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 4 * * *"
-    - cron: "0 8 * * *"
-    - cron: "0 12 * * *"
-    - cron: "0 15 * * *"
-    - cron: "0 17 * * *"
+    # GitHub Actions cron работает в UTC. Ниже — 14:01, 16:01, 18:01, 20:01,
+    # 22:01 и 00:01 по МСК (UTC+3); полуночный слот — 00:01 следующего дня.
+    - cron: "1 11 * * *"
+    - cron: "1 13 * * *"
+    - cron: "1 15 * * *"
+    - cron: "1 17 * * *"
+    - cron: "1 19 * * *"
+    - cron: "1 21 * * *"
 
 permissions:
   contents: read
