@@ -981,6 +981,7 @@ class TestMainIntegration(unittest.TestCase):
                 "_pipeline_budget_sec": mock.Mock(return_value=1800),
                 "time.time": mock.Mock(return_value=100.0),
                 "time.sleep": mock.Mock(),
+                "_stage_tts": mock.Mock(),
                 "_stage_images": stage_images,
                 "_stage_animate": mock.Mock(),
                 "_stage_clips": mock.Mock(),
@@ -1065,6 +1066,7 @@ class TestMainIntegration(unittest.TestCase):
             tempfile=mock.MagicMock(),
             **{
                 "_pipeline_budget_sec": mock.Mock(return_value=1800),
+                "_stage_tts": mock.Mock(),
                 "_stage_images": mock.Mock(side_effect=fake_images),
                 "_stage_animate": mock.Mock(),
                 "_stage_clips": mock.Mock(side_effect=fake_clips),
@@ -1072,6 +1074,7 @@ class TestMainIntegration(unittest.TestCase):
                 "_plan_platforms": mock.Mock(return_value=plan),
                 "_stage_english": mock.Mock(side_effect=fake_english),
                 "_stage_thumbnails": mock.Mock(),
+                "_stage_qa": mock.Mock(),
                 "_stage_publish": mock.Mock(side_effect=fake_publish),
                 "_cleanup_output_videos": mock.Mock(),
                 "shutil.rmtree": mock.Mock(),
@@ -1220,6 +1223,7 @@ class TestMainIntegration(unittest.TestCase):
                 _write_run_summary=generate_short._write_run_summary,
                 **{
                     "_pipeline_budget_sec": mock.Mock(return_value=1800),
+                    "_stage_tts": mock.Mock(),
                     "_stage_images": mock.Mock(side_effect=fake_images),
                     "_stage_animate": mock.Mock(),
                     "_stage_clips": mock.Mock(side_effect=fake_clips),
@@ -1227,6 +1231,7 @@ class TestMainIntegration(unittest.TestCase):
                     "_plan_platforms": mock.Mock(return_value=plan),
                     "_stage_english": mock.Mock(side_effect=fake_english),
                     "_stage_thumbnails": mock.Mock(),
+                "_stage_qa": mock.Mock(),
                     "_stage_publish": mock.Mock(side_effect=fake_publish),
                     "_cleanup_output_videos": mock.Mock(),
                     "shutil.rmtree": mock.Mock(),
@@ -1264,6 +1269,59 @@ class TestMainIntegration(unittest.TestCase):
         self.assertIn("render_ru", data["stage_durations_sec"])
         self.assertIn("publish", data["stage_durations_sec"])
         self.assertGreaterEqual(data["duration_sec"], 0)
+
+    def test_tts_over_budget_fails_before_images(self):
+        tts_err = RuntimeError(
+            "Хронометраж: озвучка 61.0 с > лимита 58 с (MAX_TOTAL_SEC) — "
+            "бюджет времени исчерпан; прогон остановлен до генерации "
+            "изображений и анимации, без перегенерации сценария")
+        stage_tts = mock.Mock(side_effect=tts_err)
+        with self._base_patches(
+            tempfile=mock.MagicMock(),
+            **{
+                "_pipeline_budget_sec": mock.Mock(return_value=1800),
+                "time.time": mock.Mock(return_value=100.0),
+                "time.sleep": mock.Mock(),
+                "_stage_tts": stage_tts,
+                "_stage_images": mock.Mock(),
+                "_stage_animate": mock.Mock(),
+                "_stage_clips": mock.Mock(),
+                "_stage_render_ru": mock.Mock(),
+                "_cleanup_output_videos": mock.Mock(),
+                "shutil.rmtree": mock.Mock(),
+                "KEEP_TMP": False,
+                "notify_manual": mock.Mock(),
+                "save_used_topic": mock.Mock(),
+            }
+        ) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            p["tempfile"].mkdtemp.return_value = "/fake/tmp_ru"
+            rc = generate_short.main()
+        self.assertEqual(rc, 1)
+        # бюджетный fail не ретраится и не доходит до картинок/анимации
+        self.assertEqual(stage_tts.call_count, 1)
+        p["time.sleep"].assert_not_called()
+        p["_stage_images"].assert_not_called()
+        p["_stage_animate"].assert_not_called()
+        p["_stage_clips"].assert_not_called()
+        p["_stage_render_ru"].assert_not_called()
+        st = stage_tts.call_args.args[0]
+        self.assertEqual(st.current_stage, "tts")
+        p["mark_failed"].assert_called_once_with(
+            st.run_id, "tts", str(tts_err))
+        p["notify_failure"].assert_called_once_with(
+            st.run_id, "tts", str(tts_err))
+        p["save_used_topic"].assert_not_called()
+        p["_write_run_summary"].assert_called_once()
+        summary = p["_write_run_summary"].call_args.args[0]
+        self.assertEqual(summary["stage"], "tts")
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("timings", summary)
+        self.assertIn("script", summary["timings"])
+        self.assertIn("tts", summary["timings"])
+        self.assertIn("cache", summary)
+        self.assertIn("tts", summary["cache"])
+        self.assertEqual(summary["cache"]["hits"], 0)
+        self.assertIn("КРИТИЧНО: пайплайн упал", out.getvalue())
 
 
 class TestCliStagePublish(unittest.TestCase):
@@ -1388,6 +1446,147 @@ class TestStateCooldownEnvInt(unittest.TestCase):
 
     def test_unset_defaults_to_7(self):
         self.assertEqual(self._import_value(None), "7")
+
+class TestStageTts(unittest.TestCase):
+    """_stage_tts: фактический хронометраж до картинок, ранний fail."""
+
+    def _st(self, td):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            scenes=[{"text": "раз два три"}, {"text": "четыре пять"}],
+            tmp_ru=td,
+        )
+
+    def test_ok_records_speed_and_returns_durs(self):
+        import gs_clips
+        with tempfile.TemporaryDirectory() as td:
+            st = self._st(td)
+            with mock.patch("gs_tts.tts") as m_tts, \
+                    mock.patch("gs_tts.mp3_to_wav",
+                               side_effect=lambda x: x) as m_conv, \
+                    mock.patch("gs_tts.trim_wav_edges") as m_trim, \
+                    mock.patch("gs_tts._wav_duration", return_value=5.0), \
+                    mock.patch("gs_tts.record_tts_speed",
+                               return_value=1.8) as m_rec, \
+                    mock.patch.object(generate_short,
+                                      "base_timeline_seconds",
+                                      side_effect=lambda d: sum(d)), \
+                    mock.patch.object(generate_short, "MAX_TOTAL_SEC", 58.0), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                durs = generate_short._stage_tts(st)
+            self.assertEqual(m_tts.call_count, 2)
+            self.assertEqual(
+                m_tts.call_args_list[0].args,
+                ("раз два три", os.path.join(td, "vo1.wav"),
+                 os.path.join(td, "cap_t1.json")))
+            self.assertEqual(m_tts.call_args_list[0].kwargs, {"lang": "ru"})
+            self.assertEqual(m_conv.call_count, 2)
+            self.assertEqual(m_trim.call_count, 2)
+            # 3 + 2 слова, 10 с аудио
+            m_rec.assert_called_once_with(5, 10.0, "ru")
+            tail = gs_clips.SCENE_TAIL_SEC
+            expected = max(gs_clips.MIN_SCENE_DUR, 5.0 + tail)
+            self.assertEqual(durs, [expected, expected])
+            self.assertIn("скорость речи", out.getvalue())
+            self.assertIn("Хронометраж (TTS)", out.getvalue())
+
+    def test_over_limit_fails_with_budget_message(self):
+        import gs_stage_policy
+        with tempfile.TemporaryDirectory() as td:
+            st = self._st(td)
+            with mock.patch("gs_tts.tts"), \
+                    mock.patch("gs_tts.mp3_to_wav", side_effect=lambda x: x), \
+                    mock.patch("gs_tts.trim_wav_edges"), \
+                    mock.patch("gs_tts._wav_duration", return_value=15.0), \
+                    mock.patch("gs_tts.record_tts_speed",
+                               return_value=1.5) as m_rec, \
+                    mock.patch.object(generate_short,
+                                      "base_timeline_seconds",
+                                      side_effect=lambda d: sum(d)), \
+                    mock.patch.object(generate_short, "MAX_TOTAL_SEC", 20.0), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as cm:
+                    generate_short._stage_tts(st)
+        msg = str(cm.exception)
+        self.assertIn("Хронометраж", msg)
+        self.assertIn("MAX_TOTAL_SEC", msg)
+        self.assertIn("бюджет", msg)
+        self.assertIn("без перегенерации", msg)
+        self.assertIn("изображений", msg)
+        # скорость по факту всё равно записана
+        m_rec.assert_called_once()
+        # бюджетный fail не ретраится
+        self.assertFalse(gs_stage_policy.is_retryable(
+            cm.exception, "tts"))
+        self.assertIn("tts", gs_stage_policy.STAGES)
+
+    def test_zero_audio_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            st = self._st(td)
+            with mock.patch("gs_tts.tts"), \
+                    mock.patch("gs_tts.mp3_to_wav", side_effect=lambda x: x), \
+                    mock.patch("gs_tts.trim_wav_edges"), \
+                    mock.patch("gs_tts._wav_duration", return_value=0.0), \
+                    mock.patch("gs_tts.record_tts_speed") as m_rec:
+                with self.assertRaises(RuntimeError) as cm:
+                    generate_short._stage_tts(st)
+        self.assertIn("пустое аудио", str(cm.exception))
+        self.assertIn("сцена 1", str(cm.exception))
+        m_rec.assert_not_called()
+
+
+class TestImageCacheProbe(unittest.TestCase):
+    """_probe_image_cache: предсказание хита кэша картинок без побочных эффектов."""
+
+    def test_reports_miss_then_hit(self):
+        import gs_cache
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = os.path.join(td, "cache")
+            os.makedirs(cache_dir)
+            tmp_ru = os.path.join(td, "tmp")
+            os.makedirs(tmp_ru)
+            from types import SimpleNamespace
+            st = SimpleNamespace(tmp_ru=tmp_ru, master="master prompt",
+                                 style="style")
+            scene = {"prompt": "a cat"}
+            key = gs_cache.image_cache_key(
+                "a cat", "master prompt", "style")
+            with mock.patch("gs_clips.IMAGE_CACHE_DIR", cache_dir), \
+                    mock.patch("gs_clips._sanitize_prompt",
+                               side_effect=lambda x: x), \
+                    mock.patch("gs_clips._prepare_image") as m_prep:
+                # промах: ключа ещё нет
+                self.assertIs(
+                    generate_short._probe_image_cache(scene, 0, st, None),
+                    False)
+                # после появления файла в кэше — хит
+                with open(os.path.join(cache_dir, f"{key}.png"), "wb") as f:
+                    f.write(b"png")
+                self.assertIs(
+                    generate_short._probe_image_cache(scene, 0, st, None),
+                    True)
+                # готовый кадр в tmp — кэш не спрашивается
+                with open(os.path.join(tmp_ru, "img0.png"), "wb") as f:
+                    f.write(b"png")
+                self.assertIsNone(
+                    generate_short._probe_image_cache(scene, 0, st, None))
+                # probe ничего не генерирует и не создаёт каталогов
+                m_prep.assert_not_called()
+            # кэш выключен — None
+            with mock.patch("gs_clips.IMAGE_CACHE_DIR", ""):
+                self.assertIsNone(generate_short._probe_image_cache(
+                    scene, 0, st, None))
+            # сцена без prompt — ключ по master (как в _prepare_image)
+            os.remove(os.path.join(tmp_ru, "img0.png"))
+            key2 = gs_cache.image_cache_key(
+                "master prompt", "master prompt", "style")
+            with open(os.path.join(cache_dir, f"{key2}.png"), "wb") as f:
+                f.write(b"png")
+            with mock.patch("gs_clips.IMAGE_CACHE_DIR", cache_dir), \
+                    mock.patch("gs_clips._sanitize_prompt",
+                               side_effect=lambda x: x):
+                self.assertIs(generate_short._probe_image_cache(
+                    {"text": "без промта"}, 1, st, None), True)
 
 
 if __name__ == "__main__":

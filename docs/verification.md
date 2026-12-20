@@ -98,3 +98,22 @@
 создаёт прогон unit-тестов, после проверки удалён; `git status --short` показывает только
 изменённые файлы документации этого прохода (README.md, ROADMAP.md, .env.example,
 docs/verification.md).
+
+## 6. Волна 5 (локально, 20.12.2026)
+
+- `python -X utf8 -m unittest discover -s tests` → `Ran 981 tests in 6.4s`, `OK (skipped=23)`; `python -m ruff check .` → `All checks passed!`.
+- Стадия `qa` (`gs_qa.py`; вызов в `generate_short.py` после миниатюр и до публикации, без ретраев): `QA_ENABLED` (по умолчанию on), `QA_GATE` (по умолчанию on — error-issues останавливают публикацию, текст «QA: брак — публикация остановлена — …»); отчёты `runs/<run_id>/qa_{ru,en}.json`; сводка в `run_summary.json` → `qa`.
+- LUFS-цель QA по умолчанию приведена к рендеру loudnorm: `DEFAULT_LUFS_TARGET = -14.0` (было −16).
+- Адаптивный темп TTS (`gs_tts.tts_words_per_sec`/`record_tts_speed`, `<TTS_CACHE_DIR>/tts_speed.json`, EMA α=0.3), бюджет слов от скорости (`gs_script.words_budget`), стадия `tts` (`_stage_tts`) с ранним fail при превышении `MAX_TOTAL_SEC`; `timings` и `cache` (hits/misses tts/images) в `run_summary.json`.
+- moviepy last-frame и порядок выбора HF Space (`gs_clips.py`, `gs_hf_common.py`, `gs_hf_image.py`, `gs_hf_animate.py`).
+- Живые TTS/ffmpeg/сеть/платные API не вызывались — только mocked unit-тесты.
+
+## 7. Волна 6 (локально, 20.12.2026)
+
+- `python -X utf8 -m unittest discover -s tests` → `Ran 1031 tests in 6.9s`, `OK (skipped=23)`; `python -m ruff check .` → `All checks passed!`.
+- Библиотека визуальных стилей кадров: `gs_styles.py` + `prompts/styles.json` (версия 1; 7 стилей: `pixar-3d`, `soft-2d`, `flat-2d`, `cinematic-3d`, `netflix-kids`, `realistic-3d`, `pastel-digital`; поля `id`, `title`, `visual`, `niches`). При отсутствии или поломке файла — встроенный запасной список `FALLBACK_STYLES` и предупреждение в лог.
+- `PROMPT_STYLE` (`auto` по умолчанию — стиль по ключевым словам темы из `niches`, без повтора предыдущего стиля; `random` — случайный, как раньше; `<id>` — закрепить один стиль, напр. `PROMPT_STYLE=pixar-3d`; неизвестный id → предупреждение и откат в `auto`). Выбор — `gs_styles.choose_style(topic, last_id=...)` в `gs_script.make_video_prompt`; в лог пишется строка «Стиль: <title> (<id>), режим <mode>».
+- `gs_state.py`: `last_prompt_style()` / `set_last_prompt_style()` — ключ `last_prompt_style` в `state.json` (запись под `state_lock`), чтобы стиль не повторялся между запусками; `generate_short.py` сохраняет id стиля после успешной стадии `script`.
+- `gs_run_summary.py`: в `run_summary.json` добавлено поле `style`: `{"id", "title", "mode"}` (или `{}`, если стадия `script` не дошла).
+- Новые файлы: `gs_styles.py`, `prompts/styles.json`, `tests/test_gs_styles.py`, `tests/test_gs_styles_integration.py`. Изменённые: `gs_script.py`, `gs_state.py`, `generate_short.py`, `gs_run_summary.py`, `.env.example`, `README.md`, `ROADMAP.md`, `docs/verification.md`.
+- Живые TTS/ffmpeg/сеть/платные API не вызывались — только mocked unit-тесты.

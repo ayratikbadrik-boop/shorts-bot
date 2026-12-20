@@ -24,6 +24,55 @@ class TestWordBudget(unittest.TestCase):
         self.assertEqual(lo, 70)
         self.assertEqual(hi, max(70, min(120, gs_script._MAX_WORDS_SAFE)))
 
+    def test_budget_from_speed(self):
+        # (MAX_TOTAL_SEC - 6.5) * скорость, кламп 70..120
+        expected_hi = max(70, min(120, int((gs_script.MAX_TOTAL_SEC - 6.5) * 2.0)))
+        with mock.patch("gs_tts.tts_words_per_sec", return_value=2.0):
+            lo, hi = gs_script.words_budget("ru")
+        self.assertEqual(lo, 70)
+        self.assertEqual(hi, expected_hi)
+
+    def test_budget_clamps_low_and_high(self):
+        with mock.patch("gs_tts.tts_words_per_sec", return_value=0.1):
+            self.assertEqual(gs_script.words_budget("ru"), (70, 70))
+        with mock.patch("gs_tts.tts_words_per_sec", return_value=50.0):
+            self.assertEqual(gs_script.words_budget("ru"), (70, 120))
+        # отрицательная/мусорная скорость → дефолт
+        with mock.patch("gs_tts.tts_words_per_sec", return_value=-1):
+            self.assertEqual(gs_script.words_budget("ru"),
+                             gs_script.TOTAL_WORDS_BUDGET)
+
+    def test_budget_no_data_uses_default(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            env = {"TTS_CACHE_DIR": td}
+            old = os.environ.pop("TTS_SPEED_FILE", None)
+            try:
+                with mock.patch.dict(os.environ, env):
+                    self.assertEqual(gs_script.words_budget("ru"),
+                                     gs_script.TOTAL_WORDS_BUDGET)
+            finally:
+                if old is not None:
+                    os.environ["TTS_SPEED_FILE"] = old
+
+    def test_budget_uses_recorded_speed(self):
+        import tempfile
+        import gs_tts
+        with tempfile.TemporaryDirectory() as td:
+            old_file = os.environ.pop("TTS_SPEED_FILE", None)
+            try:
+                with mock.patch.dict(os.environ, {"TTS_CACHE_DIR": td}):
+                    gs_tts.record_tts_speed(36, 20.0, "ru")  # 1.8 → дефолт
+                    gs_tts.record_tts_speed(20, 10.0, "ru")  # 2.0 → EMA 1.86
+                    wps = gs_tts.tts_words_per_sec("ru")
+                    expected_hi = max(
+                        70, min(120, int((gs_script.MAX_TOTAL_SEC - 6.5) * wps)))
+                    self.assertEqual(gs_script.words_budget("ru"),
+                                     (70, expected_hi))
+            finally:
+                if old_file is not None:
+                    os.environ["TTS_SPEED_FILE"] = old_file
+
 
 class TestFitSceneText(unittest.TestCase):
     def test_trim_keeps_both_lines(self):

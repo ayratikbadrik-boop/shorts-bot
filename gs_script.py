@@ -42,8 +42,9 @@ import json
 import random
 import re
 
+import gs_styles
 from gs_llm import gpt
-from gs_config import MAX_TOTAL_SEC, PROMPT_LIMIT, STYLES, USED_MEMORY
+from gs_config import MAX_TOTAL_SEC, PROMPT_LIMIT, USED_MEMORY
 from gs_topics import _daypart_msk, _pick_fallback_topic, looks_like_refusal
 from gs_utils import plain_text
 
@@ -60,8 +61,43 @@ from gs_utils import plain_text
 # (минимум 12), CTA-сцена от 10 слов. Минимум 6 сцен:
 # 5×12 + 10 = 70 слов; типичный сценарий ~75-92 — внутри бюджета.
 # Старый минимум 22 слова давал 6×22=132 > любого потолка.
-_MAX_WORDS_SAFE = int(max(0.0, MAX_TOTAL_SEC - 6.5) * 1.8)
-TOTAL_WORDS_BUDGET = (70, max(70, min(120, _MAX_WORDS_SAFE)))
+_WORD_BUDGET_LO = 70
+_WORD_BUDGET_HI_CAP = 120
+_WORD_BUDGET_DEFAULT_SPEED = 1.8
+_WORD_BUDGET_OVERHEAD_SEC = 6.5
+
+
+def _words_budget_for_speed(speed):
+    """Бюджет слов (lo, hi) под скорость речи speed слов/с.
+
+    Бюджет = (MAX_TOTAL_SEC - накладные) × скорость, с клампами:
+    lo >= 70 (минимум 6 сцен: 5×12 + CTA 10), hi в [70, 120].
+    """
+    try:
+        speed = float(speed)
+    except (TypeError, ValueError):
+        speed = _WORD_BUDGET_DEFAULT_SPEED
+    if not (speed > 0):
+        speed = _WORD_BUDGET_DEFAULT_SPEED
+    safe = int(max(0.0, MAX_TOTAL_SEC - _WORD_BUDGET_OVERHEAD_SEC) * speed)
+    return _WORD_BUDGET_LO, max(_WORD_BUDGET_LO, min(_WORD_BUDGET_HI_CAP, safe))
+
+
+def words_budget(lang="ru"):
+    """Актуальный бюджет слов: от фактической скорости TTS (если замеров
+    ещё нет — дефолт 1.8 слов/с, т.е. прежний TOTAL_WORDS_BUDGET)."""
+    speed = _WORD_BUDGET_DEFAULT_SPEED
+    try:
+        from gs_tts import tts_words_per_sec
+        speed = tts_words_per_sec(lang)
+    except Exception:
+        pass
+    return _words_budget_for_speed(speed)
+
+
+_MAX_WORDS_SAFE = int(max(0.0, MAX_TOTAL_SEC - _WORD_BUDGET_OVERHEAD_SEC)
+                      * _WORD_BUDGET_DEFAULT_SPEED)
+TOTAL_WORDS_BUDGET = _words_budget_for_speed(_WORD_BUDGET_DEFAULT_SPEED)
 
 # Сцена короче 12 слов не сокращается — это минимум промпта (CTA-сцену
 # _enforce_word_budget не трогает; она может быть от 10 слов).
@@ -341,7 +377,14 @@ def make_topic(used, wiki=None, holiday=None):
 
 
 def make_video_prompt(topic, wiki=None, holiday=None):
-    visual = random.choice(STYLES)
+    try:
+        from gs_state import last_prompt_style as _lps
+        last_id = _lps()
+    except Exception:
+        last_id = ""
+    style_info = gs_styles.choose_style(topic, last_id=last_id or None)
+    visual = style_info["visual"]
+    print(f"Стиль: {style_info['title']} ({style_info['id']}), режим {(gs_styles.last_choice() or {}).get('mode', 'auto')}")
     story_mode = _pick_story_mode(topic)
     print(f"Режим повествования: {story_mode}")
     wiki_line = ""
@@ -536,7 +579,7 @@ def _parse_scene_array(txt):
 
 
 def _build_scenes_prompt(topic, story, style, char, wiki, holiday, word_hint=""):
-    lo, hi = TOTAL_WORDS_BUDGET
+    lo, hi = words_budget("ru")
     wiki_line = ""
     if wiki:
         wiki_line = (f"\nФАКТ-ОСНОВА: «{wiki['title']}»: {wiki['extract']}\n"
@@ -729,7 +772,7 @@ def make_scenes(topic, story, style, char, wiki=None, holiday=None):
         scenes = fallback_scenes(topic, raw, char)
         good = _dedupe_scenes([s for s in scenes if _is_valid_scene(s)])
 
-    lo, hi = TOTAL_WORDS_BUDGET
+    lo, hi = words_budget("ru")
     wc = _words_count(good)
     if good and not (lo <= wc <= hi):
         print(f"Сценарий: {wc} слов вне бюджета {lo}-{hi} — один перезапрос")
@@ -801,11 +844,12 @@ def make_scenes_en(scenes):
     При успехе сохраняет оригинальный prompt из RU-сцены, если модель
     не вернула свой (раньше подставлялась пустая строка).
     """
+    en_lo, en_hi = words_budget("en")
     ru = json.dumps(scenes, ensure_ascii=False)
     prompt = f"""Here is a kids' educational short video script (JSON):
 {ru}
 Translate it into simple, lively English for kids aged 6-12.
-Keep translations compact: the total should stay within {TOTAL_WORDS_BUDGET[0]}-{TOTAL_WORDS_BUDGET[1]} words so the voiceover fits the {MAX_TOTAL_SEC}-second limit.
+Keep translations compact: the total should stay within {en_lo}-{en_hi} words so the voiceover fits the {MAX_TOTAL_SEC}-second limit.
 "text" — dialogue of two speakers: first line is a short question (5-7 words), second line is a clear answer (7-10 words); in the LAST scene the second line must be the CTA "Subscribe for more amazing facts!" (5 words). Exactly 2 lines per scene, separated by a newline.
 Remove any "+" stress markers.
 "prompt" — leave unchanged.
@@ -847,9 +891,9 @@ Return ONLY a JSON array of {len(scenes)} objects."""
             out = None
             continue
         en_words = _words_count(out)
-        if en_words > TOTAL_WORDS_BUDGET[1]:
+        if en_words > en_hi:
             last_reason = (f"{en_words} слов > лимита "
-                           f"{TOTAL_WORDS_BUDGET[1]} — перевод не влезает в лимит")
+                           f"{en_hi} — перевод не влезает в лимит")
             print(f"  EN-перевод: попытка {attempt + 1} — {last_reason}")
             out = None
             continue

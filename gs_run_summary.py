@@ -177,11 +177,60 @@ def _summary_status(st: _RunState, exit_code: int) -> str:
     return "ok"
 
 
+def _timings_summary(st: _RunState, raw: dict | None = None) -> dict:
+    """Длительности стадий по монотонному perf_counter: {стадия: сек}."""
+    timings: dict = {}
+    try:
+        src = raw if raw is not None else (getattr(st, "timings", None) or {})
+        timings = {str(k): round(float(v), 3) for k, v in dict(src).items()}
+    except Exception:
+        timings = {}
+    try:
+        cur = getattr(st, "current_stage", "") or ""
+        perf_started = getattr(st, "stage_perf_started", 0.0) or 0.0
+        if raw is None and cur and perf_started:
+            import time as _time
+            timings[str(cur)] = round(
+                max(0.0, _time.perf_counter() - perf_started), 3)
+    except Exception:
+        pass
+    return timings
+
+
+def _cache_summary() -> dict:
+    """Хиты/промахи кэшей (TTS, картинки) за прогон; нули, если данных нет."""
+    out = {
+        "tts": {"hits": 0, "misses": 0},
+        "images": {"hits": 0, "misses": 0},
+        "hits": 0,
+        "misses": 0,
+    }
+    try:
+        import gs_cache
+        stats = gs_cache.get_cache_stats()
+    except Exception:
+        return out
+    if not isinstance(stats, dict):
+        return out
+    for kind in ("tts", "images"):
+        part = stats.get(kind)
+        if isinstance(part, dict):
+            out[kind] = {
+                "hits": int(part.get("hits", 0) or 0),
+                "misses": int(part.get("misses", 0) or 0),
+            }
+    out["hits"] = out["tts"]["hits"] + out["images"]["hits"]
+    out["misses"] = out["tts"]["misses"] + out["images"]["misses"]
+    return out
+
+
 def _early_exit_summary(run_id: str, topic: str, *, status: str,
                         exit_code: int, stage: str, started_at: str,
                         started_mono: float,
                         error: str | None = None,
-                        retries: dict | None = None) -> dict:
+                        retries: dict | None = None,
+                        timings: dict | None = None,
+                        style: dict | None = None) -> dict:
     import generate_short as gs
     return {
         "run_id": run_id,
@@ -204,6 +253,10 @@ def _early_exit_summary(run_id: str, topic: str, *, status: str,
         "failures": [],
         "error": error,
         "retries": dict(retries or {}),
+        "timings": _timings_summary(None, raw=timings or {}),
+        "cache": _cache_summary(),
+        "qa": {},
+        "style": dict(style or {}),
     }
 
 
@@ -238,6 +291,10 @@ def _build_run_summary(st: _RunState, *, status: str, exit_code: int,
         "failures": [str(f) for f in (st.failures or [])],
         "error": error or (gs.redact(st.error) if st.error else None),
         "retries": dict(st.stage_retries or {}),
+        "timings": _timings_summary(st),
+        "cache": _cache_summary(),
+        "qa": dict(getattr(st, "qa", {}) or {}),
+        "style": dict(getattr(st, "style_info", {}) or {}),
     }
 
 

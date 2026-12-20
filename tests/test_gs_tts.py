@@ -167,6 +167,127 @@ class TestTtsCache(unittest.TestCase):
         j.write_text('{"raw": []}', encoding="utf-8")
         self.assertFalse(gs_tts._tts_cache_validate(str(empty), str(j)))
 
+    def test_cache_stats_counts_miss_and_hit(self):
+        import gs_cache
+        gs_cache.reset_cache_stats()
+        self.addCleanup(gs_cache.reset_cache_stats)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self._call("s1")
+            self.assertEqual(gs_cache.get_cache_stats()["tts"],
+                             {"hits": 0, "misses": 1})
+            self._call("s2")
+            self.assertEqual(gs_cache.get_cache_stats()["tts"],
+                             {"hits": 1, "misses": 1})
+        stats = gs_cache.get_cache_stats()
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["misses"], 1)
+        self.assertEqual(stats["images"], {"hits": 0, "misses": 0})
+
+    def test_cache_disabled_does_not_count(self):
+        import gs_cache
+        gs_cache.reset_cache_stats()
+        self.addCleanup(gs_cache.reset_cache_stats)
+        with patch.dict(os.environ, {"TTS_CACHE": "0"}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self._call("off1")
+        self.assertEqual(gs_cache.get_cache_stats()["tts"],
+                         {"hits": 0, "misses": 0})
+
+
+class TestTtsSpeed(unittest.TestCase):
+    """Адаптивный бюджет: сглаженная скорость речи (слов/с)."""
+
+    def setUp(self):
+        tests_dir = Path(os.path.dirname(os.path.abspath(__file__)))
+        tag = f"{os.getpid()}-{uuid.uuid4().hex}"
+        self.work = tests_dir / f".tts-speed-test-{tag}"
+        self.work.mkdir()
+        self.cache_dir = self.work / "cache"
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.env = patch.dict(os.environ, {
+            "TTS_CACHE_DIR": str(self.cache_dir),
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        for k in ("TTS_SPEED_FILE", "TTS_SPEED_DEFAULT",
+                  "TTS_SPEED_MIN", "TTS_SPEED_MAX"):
+            os.environ.pop(k, None)
+
+    def _file(self):
+        return self.cache_dir / gs_tts.TTS_SPEED_FILE
+
+    def test_no_data_returns_default(self):
+        self.assertFalse(self._file().exists())
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"),
+                               gs_tts.TTS_SPEED_DEFAULT)
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("en"),
+                               gs_tts.TTS_SPEED_DEFAULT)
+
+    def test_record_then_read(self):
+        new = gs_tts.record_tts_speed(18, 10.0, "ru")  # 1.8 слов/с
+        self.assertAlmostEqual(new, 1.8, places=4)
+        self.assertTrue(self._file().exists())
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"), 1.8, places=3)
+        # другой язык не затронут
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("en"),
+                               gs_tts.TTS_SPEED_DEFAULT)
+
+    def test_ema_smoothing(self):
+        gs_tts.record_tts_speed(18, 10.0, "ru")       # старт 1.8
+        # 20 слов / 8 с = 2.5 → кламп 2.4; EMA(0.3): 0.7*1.8 + 0.3*2.4 = 1.98
+        new = gs_tts.record_tts_speed(20, 8.0, "ru")
+        self.assertAlmostEqual(new, 1.98, places=3)
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"), 1.98, places=3)
+        data = json.loads(self._file().read_text(encoding="utf-8"))
+        self.assertEqual(data["langs"]["ru"]["samples"], 2)
+
+    def test_clamped_low(self):
+        new = gs_tts.record_tts_speed(6, 10.0, "ru")  # 0.6 → min 1.4
+        self.assertAlmostEqual(new, gs_tts.TTS_SPEED_MIN, places=4)
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"),
+                               gs_tts.TTS_SPEED_MIN, places=3)
+
+    def test_clamped_high(self):
+        new = gs_tts.record_tts_speed(50, 10.0, "ru")  # 5.0 → max 2.4
+        self.assertAlmostEqual(new, gs_tts.TTS_SPEED_MAX, places=4)
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"),
+                               gs_tts.TTS_SPEED_MAX, places=3)
+
+    def test_bounds_override_via_env(self):
+        with patch.dict(os.environ, {"TTS_SPEED_MIN": "1.0",
+                                     "TTS_SPEED_MAX": "2.0"}):
+            new = gs_tts.record_tts_speed(50, 10.0, "ru")
+            self.assertAlmostEqual(new, 2.0, places=4)
+            self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"), 2.0, places=3)
+
+    def test_tiny_samples_ignored(self):
+        self.assertIsNone(gs_tts.record_tts_speed(2, 5.0, "ru"))
+        self.assertIsNone(gs_tts.record_tts_speed(10, 0.2, "ru"))
+        self.assertIsNone(gs_tts.record_tts_speed("abc", 3.0, "ru"))
+        self.assertFalse(self._file().exists())
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"),
+                               gs_tts.TTS_SPEED_DEFAULT)
+
+    def test_corrupt_file_falls_back_to_default(self):
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._file().write_text("{не json", encoding="utf-8")
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"),
+                               gs_tts.TTS_SPEED_DEFAULT)
+        # запись чинит файл
+        gs_tts.record_tts_speed(18, 10.0, "ru")
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"), 1.8, places=3)
+
+    def test_file_value_clamped_on_read(self):
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._file().write_text(json.dumps(
+            {"langs": {"ru": {"words_per_sec": 9.9}}}), encoding="utf-8")
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"),
+                               gs_tts.TTS_SPEED_MAX, places=3)
+        self._file().write_text(json.dumps(
+            {"langs": {"ru": {"words_per_sec": 0.1}}}), encoding="utf-8")
+        self.assertAlmostEqual(gs_tts.tts_words_per_sec("ru"),
+                               gs_tts.TTS_SPEED_MIN, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

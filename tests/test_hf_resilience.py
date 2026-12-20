@@ -434,5 +434,95 @@ class TestDownloadDeadlineRetry(unittest.TestCase):
         self.assertEqual(sl.call_count, 2)
 
 
+class TestSpaceOrderAndPreference(unittest.TestCase):
+    """Пункт 4 ROADMAP: детерминированный приоритет Space и память last_ok."""
+
+    def setUp(self):
+        hi.reset_hf_image_state()
+
+    def tearDown(self):
+        hi.reset_hf_image_state()
+
+    def test_order_spaces_priority(self):
+        from gs_hf_common import order_spaces
+        spaces = ["owner/a", "", "owner/b", "owner/b", None, "owner/c"]
+        self.assertEqual(order_spaces(spaces),
+                         ["owner/a", "owner/b", "owner/c"])
+        self.assertEqual(order_spaces(spaces, last_ok="owner/c"),
+                         ["owner/c", "owner/a", "owner/b"])
+        self.assertEqual(order_spaces(spaces, last_ok="owner/b",
+                                      dead={"owner/c"}),
+                         ["owner/b", "owner/a"])
+        self.assertEqual(order_spaces(spaces, last_ok="owner/x",
+                                      dead={"owner/a"}),
+                         ["owner/b", "owner/c"])
+
+    def test_image_prefers_last_successful_space(self):
+        calls = []
+
+        def make_client(space, tok, **kw):
+            calls.append(space)
+            c = mock.MagicMock()
+            if space == "owner/a":
+                c.generate.side_effect = RuntimeError("space a down")
+            else:
+                c.generate.return_value = b"PNGDATA"
+            return c
+
+        env = {"USE_HF_IMAGE": "on", "HF_IMAGE_SPACE": "owner/a,owner/b",
+               "HF_TOKEN": "SECRET", "HF_IMAGE_RETRY": "0",
+               "HF_IMAGE_RETRY_DELAY": "0"}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(hi, "HFImageClient",
+                                  side_effect=make_client):
+            self.assertEqual(hi.generate("кот"), b"PNGDATA")
+            self.assertEqual(hi.generate("кот"), b"PNGDATA")
+        # 1-й вызов: a падает → b; 2-й вызов: сразу b (last_ok первым).
+        self.assertEqual(calls, ["owner/a", "owner/b", "owner/b"])
+
+    def test_animate_prefers_last_successful_space(self):
+        import tempfile
+        import shutil
+        attempted = []
+
+        def make_client(space, tok, **kw):
+            c = mock.Mock()
+            c.space = space
+            return c
+
+        def fake_retry(client, img_path, prompt, scene_deadline, token):
+            attempted.append(client.space)
+            if client.space == "owner/a":
+                return None
+            return {"url": "https://example.invalid/v.mp4"}
+
+        def fake_save(ref, dst, token, deadline_ts=None):
+            return dst
+
+        env = {"HF_I2V_SPACE": "owner/a,owner/b", "HF_TOKEN": "SECRET",
+               "HF_FORCE_REANIMATE": "on", "HF_ANIM_DEADLINE_SEC": "60"}
+        td = tempfile.mkdtemp()
+        try:
+            img = os.path.join(td, "in.png")
+            with open(img, "wb") as f:
+                f.write(b"png")
+            out_dir = os.path.join(td, "out")
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(gs_hf_animate, "GradioHttpClient",
+                                      side_effect=make_client), \
+                    mock.patch.object(gs_hf_animate, "_scene_with_retry",
+                                      side_effect=fake_retry), \
+                    mock.patch.object(gs_hf_animate, "_save_video_ref",
+                                      side_effect=fake_save):
+                out = gs_hf_animate.hf_animate_scenes_batch(
+                    [(img, "p1"), (img, "p2")], out_dir)
+            self.assertEqual(len(out), 2)
+            self.assertTrue(all(out))
+            # сцена0: a падает → b; сцена1: b первым (last_ok).
+            self.assertEqual(attempted, ["owner/a", "owner/b", "owner/b"])
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

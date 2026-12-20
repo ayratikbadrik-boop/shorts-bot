@@ -468,6 +468,8 @@ class TestMainIntegration(unittest.TestCase):
             st.published_any = True
 
         stages = {
+            "_stage_tts": mock.Mock(),
+            "_stage_qa": mock.Mock(),
             "_stage_images": mock.Mock(),
             "_stage_animate": mock.Mock(),
             "_stage_clips": mock.Mock(),
@@ -478,6 +480,18 @@ class TestMainIntegration(unittest.TestCase):
         }
         stages.update(overrides)
         return stages
+
+    def test_qa_gate_failure_stops_before_publish(self):
+        qa = mock.Mock(side_effect=RuntimeError("QA: брак — тест"))
+        stages = self._ok_stages(_stage_qa=qa)
+        rc, data, p = self._run_main(stages)
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], "failed")
+        self.assertEqual(data["stage"], "qa")
+        self.assertIn("QA: брак", data["error"])
+        self.assertEqual(data["retries"], {})
+        qa.assert_called_once()
+        p["_stage_publish"].assert_not_called()
 
     def test_main_success_has_empty_retries(self):
         rc, data, p = self._run_main(self._ok_stages())

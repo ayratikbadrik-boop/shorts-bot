@@ -92,6 +92,7 @@ import gs_progress
 import gs_settings
 import gs_publish
 import gs_stage_policy as stage_policy
+import gs_styles
 
 from gs_cache import mark_stage, run_dir, stage_done
 from gs_clips import _prepare_image, build_anim_clip, make_clip
@@ -140,7 +141,7 @@ from gs_script import (
     make_video_prompt,
 )
 from gs_state import (is_platform_published, is_published, mark_failed, mark_published,
-                      record_publication, topic_on_cooldown)
+                      record_publication, set_last_prompt_style, topic_on_cooldown)
 from gs_thumbnail import _add_thumb_caption, make_thumbnail
 from gs_topics import (
     _pick_fallback_topic,  # noqa: F401
@@ -241,6 +242,7 @@ class _RunState:
     story: str = ""
     master: str = ""
     style: str = ""
+    style_info: dict = field(default_factory=dict)
     char: str = ""
     failures: list = field(default_factory=list)
     manual_publications: list = field(default_factory=list)
@@ -260,6 +262,8 @@ class _RunState:
     started_mono: float = 0.0
     stage_timings: dict = field(default_factory=dict)
     stage_started: float = 0.0
+    timings: dict = field(default_factory=dict)
+    stage_perf_started: float = 0.0
     error: str = ""
     video_duration_sec: float | None = None
     budget_sec: int = 1800
@@ -283,15 +287,24 @@ class _RunState:
     stage_policy_name: str = ""
     stage_timeout_sec: float = 0.0
     stage_deadline_ts: float | None = None
+    qa: dict = field(default_factory=dict)
 
 
 def _enter_stage(st: _RunState, name: str) -> None:
-    """Переключить текущую стадию и засечь её длительность."""
+    """Переключить текущую стадию и засечь её длительность.
+
+    stage_timings — wall-clock (time.time, для stage_durations_sec);
+    timings — монотонный time.perf_counter() (для run_summary["timings"]).
+    """
     now = time.time()
+    mono = time.perf_counter()
     if st.stage_started and st.current_stage and st.current_stage != name:
         st.stage_timings[st.current_stage] = round(now - st.stage_started, 3)
+    if st.stage_perf_started and st.current_stage and st.current_stage != name:
+        st.timings[st.current_stage] = round(mono - st.stage_perf_started, 3)
     st.current_stage = name
     st.stage_started = now
+    st.stage_perf_started = mono
 
 
 @dataclass
@@ -314,6 +327,7 @@ def _check_secrets():
 
 
 def _write_script(topic, holiday):
+    gs_styles.reset_last_choice()
     story, master, style, char = make_video_prompt(topic, None, holiday)
     scenes = make_scenes(topic, story, style, char, None, holiday)
     print(f"Сценарий готов: {len(scenes)} сцен")
@@ -482,6 +496,85 @@ def _run_stage(st: _RunState, name: str, fn):
         st.stage_policy_name, st.stage_timeout_sec, st.stage_deadline_ts = prev
 
 
+def _stage_tts(st: _RunState):
+    """Ранняя озвучка всех RU-сцен: фактический хронометраж и скорость TTS.
+
+    Делается ДО картинок и анимации: если суммарная длительность озвучки
+    (плюс паузы-хвосты сцен) выше MAX_TOTAL_SEC — прогон останавливается
+    здесь понятным сообщением, не тратя деньги на изображения/анимацию.
+    Перегенерации сценария нет by design. Аудио остаётся в st.tmp_ru
+    (vo{i}.wav), стадия clips возьмёт его из TTS-кэша без повторного синтеза.
+    """
+    import gs_clips as _clips
+    import gs_tts as _tts
+
+    durs = []
+    total_words = 0
+    total_audio_sec = 0.0
+    for i, s in enumerate(st.scenes, 1):
+        text = str(s.get("text") or "").strip()
+        audio_path = os.path.join(st.tmp_ru, f"vo{i}.wav")
+        timing_path = os.path.join(st.tmp_ru, f"cap_t{i}.json")
+        _tts.tts(text, audio_path, timing_path, lang="ru")
+        wav_path = _tts.mp3_to_wav(audio_path)
+        _tts.trim_wav_edges(wav_path)
+        raw_dur = float(_tts._wav_duration(wav_path) or 0.0)
+        if raw_dur <= 0:
+            raise RuntimeError(
+                f"TTS: сцена {i} — пустое аудио (0 с), озвучка не удалась")
+        words = len(plain_text(text).split())
+        total_words += words
+        total_audio_sec += raw_dur
+        durs.append(max(_clips.MIN_SCENE_DUR, raw_dur + _clips.SCENE_TAIL_SEC))
+
+    if total_audio_sec > 0 and total_words > 0:
+        speed = _tts.record_tts_speed(total_words, total_audio_sec, "ru")
+        if speed is not None:
+            print(f"TTS: скорость речи по факту {total_words / total_audio_sec:.2f} "
+                  f"слов/с (сглаженная оценка {speed:.2f})")
+    total = float(base_timeline_seconds(durs))
+    limit = float(MAX_TOTAL_SEC)
+    print(f"Хронометраж (TTS): озвучка {total_audio_sec:.1f} с, ролик ≈ {total:.1f} с "
+          f"при лимите {limit:.0f} с")
+    if limit > 0 and total > limit:
+        # «бюджет» в тексте: stage_policy не должен ретраить этот fail.
+        raise RuntimeError(
+            f"Хронометраж: озвучка {total:.1f} с > лимита {limit:.0f} с "
+            f"(MAX_TOTAL_SEC) — бюджет времени исчерпан; прогон остановлен "
+            f"до генерации изображений и анимации, без перегенерации сценария")
+    return durs
+
+
+def _probe_image_cache(scene, i, st: _RunState, reuse):
+    """Ожидается ли попадание в кэш картинок для сцены i.
+
+    None — кэш не спрашивали (reuse/готовый кадр/кэш выключен);
+    True — кадр возьмётся из кэша; False — будет генерация.
+    Повторяет выбор промта из gs_clips._prepare_image, ничего не создавая.
+    """
+    try:
+        import gs_clips as _cl
+        cache_dir = getattr(_cl, "IMAGE_CACHE_DIR", "") or ""
+        if not cache_dir:
+            return None
+        img_path = os.path.join(st.tmp_ru, f"img{i}.png")
+        if os.path.exists(img_path):
+            return None
+        if reuse and os.path.exists(reuse):
+            return None
+        raw_prompt = scene.get("prompt")
+        if isinstance(raw_prompt, str) and raw_prompt.strip():
+            img_prompt = _cl._sanitize_prompt(raw_prompt)
+            master = _cl._sanitize_prompt(st.master)
+        else:
+            img_prompt = _cl._sanitize_prompt(st.master)
+            master = img_prompt
+        key = gs_cache.image_cache_key(img_prompt, master, st.style)
+        return os.path.exists(os.path.join(cache_dir, f"{key}.png"))
+    except Exception:
+        return None
+
+
 def _stage_images(st: _RunState):
     st.items_ru = []
     deadline = _pipeline_deadline(st)
@@ -506,11 +599,16 @@ def _stage_images(st: _RunState):
             reuse = None
             if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
                 reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
+            expected_hit = _probe_image_cache(s, i, st, reuse)
             if _accepts_deadline(_prepare_image):
                 img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse,
                                      deadline_ts=deadline)
             else:
                 img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse)
+            if expected_hit is True:
+                gs_cache.record_cache_hit("images")
+            elif expected_hit is False:
+                gs_cache.record_cache_miss("images")
             prompt = f"{s.get('prompt') or st.master}, {st.master}, {st.style}"
             st.items_ru.append((img, prompt))
     finally:
@@ -850,6 +948,96 @@ def _stage_thumbnails(st: _RunState):
         )
 
 
+def _qa_captions(tmp_dir, clips, n_scenes) -> list | None:
+    """Сегменты субтитров всех сцен с абсолютными таймингами (как их режет рендер).
+
+    Для каждой сцены i: cap_t{i}.json масштабируется под фактическую
+    длительность клипа clips[i-1].duration (gs_captions.load_segments), затем
+    сегменты сдвигаются на сумму длительностей предыдущих клипов.
+    None — если таймингов нет ни у одной сцены.
+    """
+    import gs_captions
+
+    segs: list = []
+    offset = 0.0
+    for i in range(1, n_scenes + 1):
+        dur = (float(getattr(clips[i - 1], "duration", 0.0) or 0.0)
+               if i <= len(clips) else 0.0)
+        timing_path = os.path.join(str(tmp_dir or ""), f"cap_t{i}.json")
+        if dur <= 0 or not tmp_dir or not os.path.exists(timing_path):
+            offset += max(0.0, dur)
+            continue
+        for seg in gs_captions.load_segments(timing_path, dur) or []:
+            segs.append({
+                "text": seg.get("text", ""),
+                "start": round(offset + float(seg.get("start", 0.0)), 4),
+                "dur": round(float(seg.get("dur", 0.0)), 4),
+            })
+        offset += dur
+    return segs or None
+
+
+def _stage_qa(st: _RunState) -> None:
+    """Контент-QA готовых роликов (gs_qa) перед публикацией.
+
+    RU-ролик (и EN, если он собран): тишина, чёрные кадры, LUFS (цель −14),
+    тайминги субтитров по сценам и заголовок обложки. Отчёт кладётся в
+    st.qa -> run_summary["qa"], файлы qa_ru.json / qa_en.json — в run-каталог.
+    QA_ENABLED=off — пропуск. QA_GATE=on (по умолчанию) и есть error-issues ->
+    RuntimeError: брак не публикуем. Стадия вызывается напрямую (не через
+    _run_stage), поэтому без ретраев.
+    """
+    import gs_qa
+
+    qa_enabled = gs_settings.get_bool("QA_ENABLED", True)
+    gate_on = gs_settings.get_bool("QA_GATE", True)
+    st.qa = {"ok": True, "enabled": bool(qa_enabled), "gate": bool(gate_on),
+             "reports": {}}
+    if not qa_enabled:
+        print("[qa] QA_ENABLED=off — контент-QA пропущен")
+        return
+    rd = run_dir(st.run_id)
+
+    targets = []
+    ru_video = str(rd / "short_ru.mp4")
+    if not os.path.exists(ru_video):
+        ru_video = str(st.video_ru)
+    targets.append(("ru", ru_video, st.tmp_ru, st.clips, st.title_ru or None))
+    en_video = str(rd / "short_en.mp4")
+    if os.path.exists(en_video):
+        en_cover = (st.yt_title or None) if st.yt_lang == "en" else None
+        targets.append(("en", en_video, st.tmp_en, st.clips_en, en_cover))
+
+    for lang, video, tmp_dir, clips, cover in targets:
+        caps = _qa_captions(tmp_dir, clips, len(clips))
+        report = gs_qa.run_video_qa(video, captions=caps, cover_text=cover)
+        st.qa["reports"][lang] = report
+        try:
+            with open(str(rd / f"qa_{lang}.json"), "w", encoding="utf-8") as fh:
+                json.dump(report, fh, ensure_ascii=False, indent=2)
+        except Exception as e:  # noqa: BLE001 - отчёт не должен ронять стадию
+            print(f"[qa] не удалось записать qa_{lang}.json: {e}")
+        issues = report.get("issues", []) or []
+        errors = [it for it in issues if it.get("severity") == "error"]
+        print(f"[qa] {lang}: {'OK' if report.get('ok') else 'БРАК'} — "
+              f"issues: {len(issues)} (errors: {len(errors)})")
+        for it in issues:
+            print(f"[qa]   [{it.get('severity')}] {it.get('code')}: "
+                  f"{str(it.get('message', ''))[:240]}")
+
+    st.qa["ok"] = all(bool(r.get("ok")) for r in st.qa["reports"].values())
+    if not st.qa["ok"]:
+        errs = []
+        for lang, r in st.qa["reports"].items():
+            for it in r.get("issues", []) or []:
+                if it.get("severity") == "error":
+                    errs.append(f"{lang}: {it.get('message')}")
+        msg = "QA: брак — публикация остановлена — " + "; ".join(errs)
+        if gate_on:
+            raise RuntimeError(msg[:900] + ("…" if len(msg) > 900 else ""))
+        print("[qa] QA_GATE=off — продолжаю несмотря на error-issues")
+
+
 def _try_publish(st: _RunState, name, fn, *args, platform=None, **kwargs):
     """Статус публикации: ok / manual / ambiguous / skipped / failed.
 
@@ -1060,6 +1248,8 @@ def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
         started_at=started_at,
         started_mono=started_mono,
     )
+    gs_cache.reset_cache_stats()
+    _enter_stage(st, "script")
     try:
         with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
             scenes, story, master, style, char = _run_stage(
@@ -1076,9 +1266,17 @@ def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
             run_id, topic, status="failed", exit_code=1, stage="script",
             started_at=started_at, started_mono=started_mono,
             error=redact(str(e)),
+            timings=dict(st.timings),
             retries=dict(st.stage_retries),
         ))
         return 1
+
+    st.style_info = gs_styles.last_choice() or {}
+    if st.style_info.get("id"):
+        try:
+            set_last_prompt_style(st.style_info["id"])
+        except Exception:
+            pass
 
     plan = _plan_platforms()
     exit_code = _early_exit_code(run_id, topic, scenes, stage, plan)
@@ -1088,7 +1286,9 @@ def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
             status="failed" if exit_code else "ok",
             exit_code=exit_code, stage=stage,
             started_at=started_at, started_mono=started_mono,
+            timings=dict(st.timings),
             retries=dict(st.stage_retries),
+            style=st.style_info,
         ))
         return exit_code
 
@@ -1102,6 +1302,12 @@ def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
     st.t_pipeline = time.time()
 
     try:
+        # ── Ранняя озвучка: хронометраж до картинок/анимации ──────
+        # Если озвучка не влезает в MAX_TOTAL_SEC — падаем здесь, не тратя
+        # деньги на генерацию изображений и анимации (без перегенерации).
+        _enter_stage(st, "tts")
+        _run_stage(st, "tts", lambda: _stage_tts(st))
+
         # ── ЭТАП 4: картинки ─────────────────────────────────────
         _enter_stage(st, "images")
         with gs_progress.stage(4, "Рисую картинки",
@@ -1174,6 +1380,9 @@ def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
                              reason="EN не требуется (EN_YOUTUBE=off / нет токенов / YouTube не в PLATFORMS)")
 
         _stage_thumbnails(st)
+
+        _enter_stage(st, "qa")
+        _stage_qa(st)
 
         gs_progress.step(9, "Публикую",
                          hint=f"платформы: {', '.join(sorted(plan.platforms)) or 'нет'}")

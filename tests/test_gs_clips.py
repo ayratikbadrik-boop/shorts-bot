@@ -761,5 +761,88 @@ class TestBuildOverlays(_TmpBase):
             m_tease.assert_not_called()
 
 
+class TestAnimFrameIndex(unittest.TestCase):
+    """Пункт 4 ROADMAP: moviepy не должен просить несуществующий кадр."""
+
+    def test_in_bounds_and_wrap(self):
+        self.assertEqual(gs_clips.anim_frame_index(0.0, 16, 56), 0)
+        self.assertEqual(gs_clips.anim_frame_index(3.499, 16, 56), 55)
+        # На границе метаданных (3.50/3.56 с) moviepy просил кадр 56/57 —
+        # наш индекс циклится по реальным 56 кадрам и остаётся валидным.
+        self.assertEqual(gs_clips.anim_frame_index(3.50, 16, 56), 0)
+        self.assertEqual(gs_clips.anim_frame_index(3.56, 16, 56), 0)
+        self.assertEqual(gs_clips.anim_frame_index(10.0, 16, 56), 48)
+        for k in range(0, 300):
+            pos = gs_clips.anim_frame_index(k / 30.0, 16, 56)
+            self.assertGreaterEqual(pos, 0)
+            self.assertLess(pos, 56)
+
+    def test_degenerate_values(self):
+        self.assertEqual(gs_clips.anim_frame_index(1.0, 0, 56), 0)
+        self.assertEqual(gs_clips.anim_frame_index(1.0, 16, 0), 0)
+        self.assertEqual(gs_clips.anim_frame_index(1.0, None, 56), 0)
+
+
+class _FakeVideoClip:
+    def __init__(self, make_frame=None, duration=None):
+        self.make_frame = make_frame
+        self.duration = duration
+        self.size = None
+
+
+class TestExactAnimClip(unittest.TestCase):
+    def test_reads_only_existing_frames_and_keeps_duration(self):
+        seen = []
+
+        class _Base:
+            size = (1080, 1920)
+
+            def get_frame(self, t):
+                idx = int(round(t * 16))
+                seen.append(idx)
+                return idx
+
+        with mock.patch.object(gs_clips, "VideoClip", _FakeVideoClip):
+            clip = gs_clips._exact_anim_clip(_Base(), 16, 56, 3.56)
+        self.assertEqual(clip.duration, 3.56)
+        self.assertEqual(clip.size, (1080, 1920))
+        self.assertEqual(clip.fps, 16)
+        self.assertIsNotNone(clip.make_frame)
+        for t in (0.0, 3.0, 3.49, 3.5, 3.55):
+            idx = clip.make_frame(t)
+            self.assertGreaterEqual(idx, 0)
+            self.assertLess(idx, 56)
+        self.assertIn(55, seen)
+        self.assertNotIn(56, seen)
+
+
+class TestProbeVideoFrames(unittest.TestCase):
+    def test_missing_file_returns_none(self):
+        self.assertIsNone(
+            gs_clips._probe_video_frames("/no/such/file_xyz.mp4"))
+
+    def test_parses_progress_output(self):
+        path = os.path.abspath(__file__)
+        proc = mock.Mock(returncode=0,
+                         stdout=b"frame=10\nframe=56\nprogress=end\n",
+                         stderr=b"")
+        with mock.patch.object(gs_clips.subprocess, "run",
+                               return_value=proc) as run:
+            self.assertEqual(gs_clips._probe_video_frames(path), 56)
+        cmd = run.call_args.args[0]
+        self.assertIn("null", cmd)
+        self.assertIn(path, cmd)
+
+    def test_failure_returns_none(self):
+        path = os.path.abspath(__file__)
+        proc = mock.Mock(returncode=1, stdout=b"", stderr=b"boom")
+        with mock.patch.object(gs_clips.subprocess, "run",
+                               return_value=proc):
+            self.assertIsNone(gs_clips._probe_video_frames(path))
+        with mock.patch.object(gs_clips.subprocess, "run",
+                               side_effect=OSError("no ffmpeg")):
+            self.assertIsNone(gs_clips._probe_video_frames(path))
+
+
 if __name__ == "__main__":
     unittest.main()

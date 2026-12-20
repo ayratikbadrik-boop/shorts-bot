@@ -61,6 +61,7 @@ pip install --require-hashes -r requirements.lock \
 - **Jobs** (`.github/workflows/shorts.yml`): `generate` (self-tests + unit-тесты + `ruff check .` + пайплайн), `rotate-token` (ротация VK refresh-токена через `GH_PAT`), `save-state` (коммитит `state.json` и `used_topics.txt` в `main`), `dependency-audit` (`pip-audit==2.10.1`: новые High/Critical уязвимости блокируют job, известные риски — в ignore-list). Параллельные прогоны ограничены `concurrency: shorts`.
 - Для `save-state` нужно право записи у GitHub Actions: **Settings → Actions → General → Workflow permissions → Read and write permissions** (после прогона появляется коммит `topic log + state`).
 - **Артефакты:** при `workflow_dispatch`, падении или `SAVE_ARTIFACTS=on` сохраняется `debug-short-*` (видео, логи, кадры). Сводка прогона `run_summary.json` всегда (шаг «Upload run summary», `if: always()`) уходит отдельным артефактом `run-summary`, retention 7 дней.
+- **Контент-QA:** перед публикацией стадия `qa` проверяет готовый ролик (`gs_qa.py`); при `QA_GATE=on` (по умолчанию) error-issues останавливают публикацию, итог — в `runs/<run_id>/qa_ru.json` и `run_summary.json` (`qa`); `QA_ENABLED=off` отключает проверку.
 - Отдельный workflow `.github/workflows/tests.yml` на push/PR запускает unit-тесты и шаг `Lint with Ruff` (`python -m ruff check .`, ruff==0.17.8).
 
 ## Настройка в GitHub Actions
@@ -80,6 +81,8 @@ pip install --require-hashes -r requirements.lock \
 `MAX_TOTAL_SEC`, `TTS_VOICE` / `TTS_VOICE2` / `TTS_VOICE_EN` / `TTS_VOICE2_EN` (в CI это имена Variables для голосов Silero; в `.env` им соответствуют `SILERO_SPEAKER*`), `SILERO_REPO`, `TG_NOTIFY_STATUSES` (по умолчанию `off` — статусы выключены; `on` шлёт их только в отдельный админ-чат `TG_STATUS_CHAT_ID`, в канал публикаций `TG_CHAT_ID` статусы не идут никогда; в workflow `vars.TG_NOTIFY_STATUSES || 'off'`), `HF_TEXT_MODEL`, `EN_YOUTUBE`, `YT_MADE_FOR_KIDS` и другие. Полный список с дефолтами — в `.env.example` и в блоке `env:` шага `Run generator`.
 
 Дефолты кода/workflow: `GEN_BACKEND=hf`, `USE_HF_IMAGE=off`, `EN_YOUTUBE=off`, `YT_MADE_FOR_KIDS=off`, `TG_NOTIFY_STATUSES=off`, `STAGE_RETRIES=1`, `STAGE_RETRY_BACKOFF_SEC=5`, `STAGE_TIMEOUT_SEC=0` (ретраи/таймауты стадий — `gs_stage_policy.py`, см. `.env.example`). Текущие значения GitHub Variables прода (по данным ревью 20.12.2026): `GEN_BACKEND=yandex`, `USE_HF_IMAGE=on`.
+
+Визуальный стиль кадров задаёт `PROMPT_STYLE` (по умолчанию `auto` — стиль подбирается по ключевым словам темы из `prompts/styles.json` без повтора предыдущего; `random` — случайный, как раньше; `<id>` — закрепить один стиль, например `pixar-3d`; неизвестный id → предупреждение и откат в `auto`). Выбранный стиль попадает в лог, в `run_summary.json` (поле `style`: `{"id", "title", "mode"}`; `{}` — если стадия `script` не дошла) и запоминается в `state.json` (ключ `last_prompt_style`, чтобы стиль не повторялся между запусками); модуль — `gs_styles.py`, список стилей — `prompts/styles.json`. Переменную можно задать и в `.env`, и в GitHub Variables.
 
 ### Картинки через HF ZeroGPU Space
 
@@ -120,10 +123,12 @@ Variables создайте `USE_HF_IMAGE=on` (при желании `HF_IMAGE_SP
 - `gs_manifest.py` — манифест прогона `runs/<run_id>/manifest.json`: запись, валидация, выбор прогона для publish-only.
 - `gs_stage_policy.py` — политика ретраев и таймаутов на стадию (`STAGE_RETRIES`, `STAGE_RETRY_BACKOFF_SEC`, `STAGE_TIMEOUT_SEC`, `STAGE_TIMEOUT_<STAGE>`).
 - `gs_script.py`, `gs_llm.py`, `gs_api.py` — сценарий и текстовые модели (YandexGPT / HF); `gs_hf_common.py`, `gs_gradio_client.py`, `gs_hf_image.py`, `gs_hf_animate.py`, `gs_kaggle.py` и `kaggle_kernel_template.txt` — картинки и оживление (HF Inference, ZeroGPU Space, Kaggle).
+- `gs_styles.py` и `prompts/styles.json` — библиотека визуальных стилей кадров (7 стилей: `pixar-3d`, `soft-2d`, `flat-2d`, `cinematic-3d`, `netflix-kids`, `realistic-3d`, `pastel-digital`; поля `id`, `title`, `visual`, `niches`). Режим выбора — `PROMPT_STYLE` (`auto` | `random` | `<id>`, по умолчанию `auto`): `auto` подбирает стиль по ключевым словам темы без повтора предыдущего, `random` — случайный, `<id>` закрепляет один стиль; неизвестный id → предупреждение и откат в `auto`. При отсутствии или поломке файла используется встроенный `FALLBACK_STYLES` с предупреждением в лог. Выбранный стиль пишется в лог строкой «Стиль: <title> (<id>), режим <mode>».
 - `gs_tts.py`, `gs_sound.py`, `gs_imaging.py`, `gs_clips.py`, `gs_render.py`, `gs_captions.py`, `gs_thumbnail.py` — озвучка, звук, кадры, клипы, рендер, субтитры, обложка.
+- `gs_qa.py` — контент-QA готового ролика (стадия `qa` после миниатюр и до публикации: тишина, чёрные кадры, LUFS −14, субтитры, обложка; `QA_ENABLED`, `QA_GATE`; отчёт `runs/<run_id>/qa_{ru,en}.json`).
 - `gs_publish.py`, `gs_publish_youtube.py`, `gs_publish_tg.py`, `gs_notify.py` — публикация (YouTube, Telegram, VK в `gs_publish.py`; YouTube и Telegram вынесены и реэкспортируются из `gs_publish.py`) и уведомления в Telegram.
-- `generate_short.py` (1398 строк) и вынесенные из него модули волны 4b: `gs_logging.py` (логирование и редактирование секретов), `gs_animate_batch.py` (батч-анимация и политика Kaggle), `gs_topic_choice.py` (выбор темы), `gs_run_summary.py` (`run_summary.json` и сводка площадок), `gs_publish_stage.py` (манифест, план и publish-only), `gs_duration_fit.py` (подгонка длительности клипов); все прежние имена реэкспортируются из `generate_short.py`.
-- `docs/` — [metrics.md](docs/metrics.md) (baseline-метрики), [verification.md](docs/verification.md) (отчёт о проверке волн 1–3b), [adr/](docs/adr/) (ADR-0001, ADR-0002).
+- `generate_short.py` (1597 строк) и вынесенные из него модули волны 4b: `gs_logging.py` (логирование и редактирование секретов), `gs_animate_batch.py` (батч-анимация и политика Kaggle), `gs_topic_choice.py` (выбор темы), `gs_run_summary.py` (`run_summary.json` и сводка площадок), `gs_publish_stage.py` (манифест, план и publish-only), `gs_duration_fit.py` (подгонка длительности клипов); все прежние имена реэкспортируются из `generate_short.py`.
+- `docs/` — [metrics.md](docs/metrics.md) (baseline-метрики), [verification.md](docs/verification.md) (отчёт о проверке волн 1–6), [adr/](docs/adr/) (ADR-0001, ADR-0002).
 
 ## Тесты
 
@@ -142,7 +147,7 @@ Unit-тесты (unittest; pytest в зависимости не входит �
 python -m unittest discover -s tests -v
 ```
 
-Сейчас в наборе 857 тестов (`OK (skipped=23)`, около 6 с). Новые модули волн 1–4b покрыты в `tests/test_publish_stage.py`, `tests/test_stage_policy.py`, `tests/test_gs_settings.py`, `tests/test_state_lock.py`, `tests/test_publish_idempotency.py`, `tests/test_manifest*`, `tests/test_gs_notify.py`, `tests/test_hf_common_refactor.py`, `tests/test_gs_publish.py`, `tests/test_requirements_and_audit.py` и др.; что проверено вручную, а что тестами — в [docs/verification.md](docs/verification.md).
+Сейчас в наборе 1031 тест (`OK (skipped=23)`, около 7 с). Новые модули волн 1–4b покрыты в `tests/test_publish_stage.py`, `tests/test_stage_policy.py`, `tests/test_gs_settings.py`, `tests/test_state_lock.py`, `tests/test_publish_idempotency.py`, `tests/test_manifest*`, `tests/test_gs_notify.py`, `tests/test_hf_common_refactor.py`, `tests/test_gs_publish.py`, `tests/test_requirements_and_audit.py`, `tests/test_gs_styles.py`, `tests/test_gs_styles_integration.py` и др.; что проверено вручную, а что тестами — в [docs/verification.md](docs/verification.md).
 
 ### Линтер (ruff)
 

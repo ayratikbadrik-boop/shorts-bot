@@ -57,6 +57,28 @@ def _spaces_list(env_name, default, error_cls, *, validator,
     return parts
 
 
+def order_spaces(spaces, last_ok=None, dead=()) -> list:
+    """Детерминированный порядок кандидатов Space по приоритету.
+
+    * пустые, мёртвые (dead) и дубликаты исключаются;
+    * последний успешный Space (last_ok), если он есть в списке и не мёртв,
+      идёт первым;
+    * остальные — в порядке исходного списка (env / приоритет по умолчанию).
+    """
+    dead_set = set(dead or ())
+    ordered = []
+    seen = set()
+    for space in spaces or ():
+        if not space or space in dead_set or space in seen:
+            continue
+        seen.add(space)
+        ordered.append(space)
+    if last_ok in seen:
+        ordered.remove(last_ok)
+        ordered.insert(0, last_ok)
+    return ordered
+
+
 def _space_base_url(space: str) -> str:
     # HF subdomain: lower-case, разделители (/, ., _, …) → дефис.
     # Пример: black-forest-labs/FLUX.1-schnell →

@@ -75,6 +75,7 @@ _SPACE_RE = re.compile(
 _quota_exhausted = False
 _dead_spaces = set()
 _fail_streak = {}
+_last_ok_space = None  # последний успешный Space (приоритет на след. вызов)
 
 
 class HFImageSkipped(Exception):
@@ -87,8 +88,9 @@ class HFImageQuotaExhausted(Exception):
 
 def reset_hf_image_state():
     """Сбросить состояние предохранителей (для тестов/нового прогона)."""
-    global _quota_exhausted
+    global _quota_exhausted, _last_ok_space
     _quota_exhausted = False
+    _last_ok_space = None
     _dead_spaces.clear()
     _fail_streak.clear()
 
@@ -549,7 +551,7 @@ def generate(prompt: str, token: Optional[str] = None, *,
     дедлайн Space не позже него; за истёкшим дедлайном новый Space/клиент
     не создаётся и клиент.generate не вызывается.
     """
-    global _quota_exhausted
+    global _quota_exhausted, _last_ok_space
     if not hf_image_enabled():
         raise HFImageSkipped("USE_HF_IMAGE=off (блок Space-картинок выключен)")
     spaces = _spaces_list()
@@ -576,8 +578,12 @@ def generate(prompt: str, token: Optional[str] = None, *,
     delay = get_float("HF_IMAGE_RETRY_DELAY", 2.0, on_invalid=lambda raw: None)
     clients = {}
     last_err = None
+    # Детерминированный приоритет: последний успешный Space первым,
+    # мёртвые исключены, остальные — в порядке HF_IMAGE_SPACE.
+    candidates = _hf_common.order_spaces(
+        spaces, last_ok=_last_ok_space, dead=_dead_spaces)
     try:
-        for space in spaces:
+        for space in candidates:
             if space in _dead_spaces:
                 continue
             if time.time() >= deadline:
@@ -608,6 +614,7 @@ def generate(prompt: str, token: Optional[str] = None, *,
                 try:
                     data = client.generate(prompt, deadline_ts=deadline)
                     _fail_streak.pop(space, None)
+                    _last_ok_space = space
                     return data
                 except HFImageQuotaExhausted as e:
                     _quota_exhausted = True

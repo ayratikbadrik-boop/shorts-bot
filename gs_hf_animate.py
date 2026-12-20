@@ -427,8 +427,10 @@ def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
     dead = set()        # Space, помеченные мёртвыми на этот прогон
     fail_streak = {}    # space -> сколько сцен подряд не оживилось
     pipeline_expired = False
+    last_ok = None      # последний успешный Space — первым на след. сценах
 
-    log.info("HF: Space по порядку: %s", ", ".join(spaces))
+    log.info("HF: Space по порядку: %s",
+             ", ".join(_hf_common.order_spaces(spaces)))
 
     def _get_client(space):
         if space not in clients:
@@ -467,7 +469,8 @@ def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
             log.info("HF: сцена %d", i)
             t0 = time.time()
 
-            for space in spaces:
+            for space in _hf_common.order_spaces(
+                    spaces, last_ok=last_ok, dead=dead):
                 if space in dead:
                     continue
                 if pipeline_deadline is not None and (
@@ -522,6 +525,7 @@ def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
                 if saved:
                     out_paths[i] = saved
                     fail_streak.pop(space, None)
+                    last_ok = space
                     log.info("HF: сцена %d готова за %.0f с → %s",
                              i, time.time() - t0, saved)
                     break

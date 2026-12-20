@@ -19,6 +19,8 @@ from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
 from gs_utils import dialogue_lines
 from gs_redact import redact
 from gs_settings import get_bool, get_raw, get_str
+from gs_cache import record_cache_hit, record_cache_miss
+from gs_settings import get_float
 
 
 def slow_wav(path):
@@ -352,6 +354,7 @@ def _tts_cached(backend, text, path, timing_path, lang):
                 with open(cached_timing, encoding="utf-8") as f:
                     data = json.load(f)
                 print(f"TTS: кэш {backend}/{key} — синтез пропущен")
+                record_cache_hit("tts")
                 return data.get("raw") or []
             except Exception as e:
                 print(f"TTS: кэш битый ({redact(str(e))[:60]}) — синтезирую заново")
@@ -363,9 +366,154 @@ def _tts_cached(backend, text, path, timing_path, lang):
                         os.unlink(stale)
                 except OSError:
                     pass
+    record_cache_miss("tts")
     raw = _tts_synthesize(backend, text, path, timing_path, lang)
     _tts_cache_store(cdir, cached_wav, cached_timing, path, timing_path, raw)
     return raw
+
+
+# ---------- Фактическая скорость речи (адаптивный бюджет слов) ----------
+# Скорость измеряется по факту: число слов сцены / длительность полученного
+# аудио. Сглаженная оценка (EMA) хранится в tts_speed.json рядом с TTS-кэшем
+# (CI-кэш восстанавливает каталог TTS_CACHE_DIR между запусками), так что
+# следующие прогоны считают бюджет слов = целевая длительность × скорость.
+# Отдельные env: TTS_SPEED_DEFAULT (1.8), TTS_SPEED_MIN (1.4),
+# TTS_SPEED_MAX (2.4), TTS_SPEED_FILE (путь к файлу оценки).
+
+TTS_SPEED_DEFAULT = 1.8
+TTS_SPEED_MIN = 1.4
+TTS_SPEED_MAX = 2.4
+TTS_SPEED_EMA_ALPHA = 0.3
+TTS_SPEED_FILE = "tts_speed.json"
+TTS_SPEED_MIN_WORDS = 3
+TTS_SPEED_MIN_AUDIO_SEC = 1.0
+
+
+def _tts_speed_bounds():
+    lo = get_float("TTS_SPEED_MIN", TTS_SPEED_MIN)
+    hi = get_float("TTS_SPEED_MAX", TTS_SPEED_MAX)
+    if hi < lo:
+        lo, hi = hi, lo
+    return lo, hi
+
+
+def _clamp_tts_speed(value):
+    lo, hi = _tts_speed_bounds()
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return get_float("TTS_SPEED_DEFAULT", TTS_SPEED_DEFAULT)
+    if not (value > 0) or value != value:
+        return get_float("TTS_SPEED_DEFAULT", TTS_SPEED_DEFAULT)
+    return max(lo, min(hi, value))
+
+
+def _tts_speed_path(create=False):
+    override = get_str("TTS_SPEED_FILE")
+    if override:
+        if create:
+            d = os.path.dirname(override)
+            if d:
+                try:
+                    os.makedirs(d, exist_ok=True)
+                except OSError:
+                    return None
+        return override
+    cdir = get_str("TTS_CACHE_DIR") or os.path.join("cache", "tts")
+    if create:
+        try:
+            os.makedirs(cdir, exist_ok=True)
+        except OSError:
+            return None
+    return os.path.join(cdir, TTS_SPEED_FILE)
+
+
+def _read_tts_speed_data(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("langs"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "langs": {}}
+
+
+def tts_words_per_sec(lang="ru"):
+    """Сглаженная скорость TTS (слов/с); дефолт, если замеров ещё нет."""
+    default = get_float("TTS_SPEED_DEFAULT", TTS_SPEED_DEFAULT)
+    path = _tts_speed_path()
+    if not path or not os.path.exists(path):
+        return default
+    data = _read_tts_speed_data(path)
+    entry = data["langs"].get(lang) or {}
+    wps = entry.get("words_per_sec") if isinstance(entry, dict) else None
+    if wps is None:
+        return default
+    return _clamp_tts_speed(wps)
+
+
+def record_tts_speed(words, audio_sec, lang="ru"):
+    """Обновить сглаженную оценку скорости по факту озвучки.
+
+    words — слов в озвученном тексте, audio_sec — длительность аудио (с).
+    Слишком короткие/пустые замеры игнорируются (возврат None).
+    """
+    try:
+        words = float(words)
+        audio_sec = float(audio_sec)
+    except (TypeError, ValueError):
+        return None
+    if words < TTS_SPEED_MIN_WORDS or audio_sec < TTS_SPEED_MIN_AUDIO_SEC:
+        return None
+    sample = _clamp_tts_speed(words / audio_sec)
+    path = _tts_speed_path(create=True)
+    if not path:
+        return None
+    data = _read_tts_speed_data(path) if os.path.exists(path) else {"version": 1, "langs": {}}
+    entry = data["langs"].get(lang)
+    if not isinstance(entry, dict):
+        entry = {}
+    prev = entry.get("words_per_sec")
+    try:
+        samples = int(entry.get("samples") or 0)
+    except (TypeError, ValueError):
+        samples = 0
+    if prev is None:
+        new = sample
+    else:
+        pv = _clamp_tts_speed(prev)
+        new = (1.0 - TTS_SPEED_EMA_ALPHA) * pv + TTS_SPEED_EMA_ALPHA * sample
+    new = round(_clamp_tts_speed(new), 4)
+    data.setdefault("langs", {})[lang] = {
+        "words_per_sec": new,
+        "samples": samples + 1,
+        "updated_at": int(time.time()),
+    }
+    data["version"] = 1
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".tts_speed.", suffix=".tmp", dir=d or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception as e:
+        print(f"TTS: не удалось сохранить скорость речи ({redact(str(e))[:60]})")
+    return new
 
 
 # ---------- Silero (fallback) ----------

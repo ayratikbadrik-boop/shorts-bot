@@ -457,3 +457,21 @@ def mark_failed(run_id: str, stage: str, error: str) -> None:
         })
         state["failed"] = state["failed"][-200:]
         _save(state)
+
+
+STYLE_STATE_KEY = "last_prompt_style"
+
+
+def last_prompt_style() -> str:
+    raw = _load().get(STYLE_STATE_KEY)
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def set_last_prompt_style(style_id: str) -> None:
+    sid = str(style_id or "").strip()
+    if not sid:
+        return
+    with state_lock():
+        state = _load()
+        state[STYLE_STATE_KEY] = sid
+        _save(state)

@@ -42,7 +42,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 import gs_pil_compat  # noqa: F401  (фикс Image.ANTIALIAS для MoviePy)
 from moviepy.editor import (AudioFileClip, CompositeVideoClip, ImageClip,
-                            VideoFileClip, vfx)
+                            VideoClip, VideoFileClip, vfx)
 
 try:
     from still_motion import KenBurns, RenderConfig
@@ -140,6 +140,82 @@ def _ffmpeg_exe():
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         return "ffmpeg"
+
+
+def anim_frame_index(t, fps, n_frames):
+    """Индекс реально существующего кадра анимации для момента времени t.
+
+    Циклический: t берётся по модулю длительности реального числа кадров
+    (n_frames / fps), поэтому индекс всегда в [0, n_frames - 1] и moviepy
+    никогда не просит кадр за пределами файла (предупреждение «Using the
+    last valid frame instead» на последнем кадре/при loop).
+    """
+    if fps is None or n_frames is None:
+        return 0
+    fps = float(fps)
+    n_frames = int(n_frames)
+    if fps <= 0 or n_frames <= 0:
+        return 0
+    period = n_frames / fps
+    pos = int(fps * (float(t) % period) + 0.00001)
+    return min(max(pos, 0), n_frames - 1)
+
+
+def _probe_video_frames(path):
+    """Число реально декодируемых видеокадров файла (None, если не узнать).
+
+    Нужно, чтобы не запрашивать у moviepy кадр за пределами клипа: контейнер
+    mp4 может заявлять кадров больше, чем реально декодируется (например,
+    анимация 16 fps: 56 декодируемых кадров = 3.50 с, а длительность в
+    метаданных 3.56 с → moviepy просит кадр 56/57 и пишет warning).
+    Считаем через полный декод в null-муксер ffmpeg (без сети и без
+    внешних Python-зависимостей); при любой ошибке — None (старый путь).
+    """
+    if not path or not os.path.isfile(path):
+        return None
+    cmd = [_ffmpeg_exe(), "-hide_banner", "-nostats", "-progress", "pipe:1",
+           "-i", path, "-map", "0:v:0", "-an", "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=60)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.decode("utf-8", "ignore")
+    vals = re.findall(r"^frame=(\d+)\s*$", out, re.M)
+    if not vals:
+        err = proc.stderr.decode("utf-8", "ignore")
+        vals = re.findall(r"frame=\s*(\d+)", err)
+    if not vals:
+        return None
+    n = int(vals[-1])
+    return n if n > 0 else None
+
+
+def _exact_anim_clip(base, fps, n_frames, duration):
+    """Клип-обёртка над base, читающая только реально существующие кадры.
+
+    В отличие от anim.loop(duration=dur) не зависит от длительности в
+    метаданных контейнера: индекс кадра считается от n_frames/fps и всегда
+    валиден; длительность итогового клипа остаётся duration.
+    make_frame передаём не в конструктор, а ставим после — чтобы не
+    спотыкаться о проверку чётности размеров в VideoClip.__init__.
+    """
+    fps = float(fps)
+    n_frames = int(n_frames)
+
+    def make_frame(t):
+        return base.get_frame(anim_frame_index(t, fps, n_frames) / fps)
+
+    clip = VideoClip(make_frame=None, duration=duration)
+    clip.make_frame = make_frame
+    try:
+        clip.size = tuple(base.size)
+    except Exception:
+        pass
+    clip.fps = fps
+    return clip
 
 
 def safe_videoclip(path, fallback_image=None, label="video"):
@@ -591,13 +667,25 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
     """
     dur = source_clip.duration
     anim = safe_videoclip(anim_path, label=f"anim{cap_index}")
+    raw_anim = anim
     ok = False
     try:
         scale = max(VIEW_W / anim.w, VIEW_H / anim.h)
         anim = anim.resize(scale).set_position(("center", "center"))
-        if anim.duration < dur:
-            anim = anim.loop(duration=dur)
-        anim = anim.set_duration(dur)
+        n_frames = _probe_video_frames(anim_path)
+        try:
+            fps = float(getattr(raw_anim, "fps", 0) or 0)
+        except Exception:
+            fps = 0.0
+        if n_frames and fps > 0:
+            # Покадровый цикл по реально декодируемым кадрам: moviepy не
+            # запрашивает несуществующий последний кадр (без warning'а
+            # «Using the last valid frame instead»), длительность та же.
+            anim = _exact_anim_clip(anim, fps, n_frames, dur)
+        else:
+            if anim.duration < dur:
+                anim = anim.loop(duration=dur)
+            anim = anim.set_duration(dur)
         try:
             anim = anim.fx(vfx.lum_contrast, lum=2, contrast=0.04)
         except Exception:
@@ -639,7 +727,8 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
         return result
     finally:
         if not ok:
-            try:
-                anim.close()
-            except Exception:
-                pass
+            for _c in (anim, raw_anim):
+                try:
+                    _c.close()
+                except Exception:
+                    pass

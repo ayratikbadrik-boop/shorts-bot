@@ -114,3 +114,37 @@ def image_cache_key(img_prompt: str, master: str, style: str) -> str:
     return hashlib.sha1(payload).hexdigest()[:16]
 
 
+# ── Счётчики кэш-хитов для run_summary.json ────────────────────────────
+# Простая статистика за процесс: кто из стадий реально попал в кэш,
+# а кто платил за генерацию. Ничего не читает с диска.
+_CACHE_STATS = {
+    "tts": {"hits": 0, "misses": 0},
+    "images": {"hits": 0, "misses": 0},
+}
+
+
+def reset_cache_stats() -> None:
+    for kind in _CACHE_STATS:
+        _CACHE_STATS[kind] = {"hits": 0, "misses": 0}
+
+
+def record_cache_hit(kind: str) -> None:
+    if kind in _CACHE_STATS:
+        _CACHE_STATS[kind]["hits"] += 1
+
+
+def record_cache_miss(kind: str) -> None:
+    if kind in _CACHE_STATS:
+        _CACHE_STATS[kind]["misses"] += 1
+
+
+def get_cache_stats() -> dict:
+    stats = {
+        kind: {"hits": int(v["hits"]), "misses": int(v["misses"])}
+        for kind, v in _CACHE_STATS.items()
+    }
+    hits = sum(v["hits"] for v in stats.values())
+    misses = sum(v["misses"] for v in stats.values())
+    stats["hits"] = hits
+    stats["misses"] = misses
+    return stats

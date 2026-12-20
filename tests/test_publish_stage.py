@@ -151,7 +151,7 @@ class _ManifestBase(unittest.TestCase):
         names = (
             "_check_secrets", "_write_script", "_stage_images",
             "_stage_animate", "_stage_clips", "_stage_render_ru",
-            "_stage_english", "_stage_thumbnails", "_choose_topic",
+            "_stage_english", "_stage_thumbnails", "_stage_qa", "_choose_topic",
             "read_used_topics", "holiday_seed", "make_scenes",
             "make_video_prompt",
         )
