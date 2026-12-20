@@ -3,7 +3,7 @@
 #
 # Правки этого прохода (v13, 2026-12-15):
 # 1. Бюджет слов согласован с промптом и хронометражем: при MAX_TOTAL_SEC=50
-#    потолок 89 слов, при 58 — 105. Промпт больше не требует 22 слов на сцену
+#    потолок 78 слов, при 58 — 92 (коэффициент 1.8 слов/с). Промпт больше не требует 22 слов на сцену
 #    (6×22=132 > любого потолка): реплики 5-7 + 7-10 слов, минимум 12 слов
 #    на сцену (CTA-сцена — от 10), суммарно 70-hi. _SHORTEN_MIN_WORDS и пол
 #    сокращения снижены до 12.
@@ -48,18 +48,19 @@ from gs_topics import _daypart_msk, _pick_fallback_topic, looks_like_refusal
 from gs_utils import plain_text
 
 # Бюджет слов на весь сценарий (6 сцен × 2 реплики). Реальная скорость
-# SpeechKit/Silero на диалоге ~1.8-2.05 слова/с (в логе 6 сцен ≈ 45 с при
-# ~80 словах), поэтому потолок считается консервативно:
-#   _MAX_WORDS_SAFE = (MAX_TOTAL_SEC - 6.5) * 2.05
-# При MAX_TOTAL_SEC=50 это 89 слов, при 58 — 105. Запас 6.5 с покрывает
+# SpeechKit/Silero на диалоге ~1.8-2.05 слова/с; на упавшем прогоне 20.12
+# 105 слов дали 58.3 с при лимите 58 с. Поэтому потолок считается по нижней
+# границе темпа, с запасом:
+#   _MAX_WORDS_SAFE = (MAX_TOTAL_SEC - 6.5) * 1.8
+# При MAX_TOTAL_SEC=50 это 78 слов, при 58 — 92. Запас 6.5 с покрывает
 # хвосты сцен (SCENE_TAIL_SEC), кроссфейды, паузы между репликами и
 # хвост-петлю. Голос НЕ обрезается — лимит держится текстом.
 #
 # Промпт make_scenes согласован с этим потолком: 5-7 + 7-10 слов на сцену
 # (минимум 12), CTA-сцена от 10 слов. Минимум 6 сцен:
-# 5×12 + 10 = 70 слов; типичный сценарий ~80-85 — внутри 89 при 50 с.
+# 5×12 + 10 = 70 слов; типичный сценарий ~75-92 — внутри бюджета.
 # Старый минимум 22 слова давал 6×22=132 > любого потолка.
-_MAX_WORDS_SAFE = int(max(0.0, MAX_TOTAL_SEC - 6.5) * 2.05)
+_MAX_WORDS_SAFE = int(max(0.0, MAX_TOTAL_SEC - 6.5) * 1.8)
 TOTAL_WORDS_BUDGET = (70, max(70, min(120, _MAX_WORDS_SAFE)))
 
 # Сцена короче 12 слов не сокращается — это минимум промпта (CTA-сцену
@@ -568,7 +569,7 @@ def _build_scenes_prompt(topic, story, style, char, wiki, holiday, word_hint="")
 Только JSON, без пояснений."""
 
 
-def _shorten_scene(text, max_words):
+def _shorten_scene(text, max_words, min_words=_SHORTEN_MIN_WORDS):
     """Сокращает диалог одной сцены отдельным запросом.
 
     Голос не обрезается — лимит 60 с держится коротким текстом. Смысл и
@@ -577,8 +578,9 @@ def _shorten_scene(text, max_words):
     """
     sys_msg = ("Ты — редактор сценариев детских познавательных видео. "
                "Пиши только на русском. Отвечай только текстом диалога, без пояснений.")
+    floor = max(1, min(int(min_words), int(max_words)))
     prompt = (f"Сократи этот диалог двух собеседников до {max_words} слов суммарно "
-              f"(сейчас больше, минимум 12 слов), сохрани смысл и факт полностью, живую подачу и "
+              f"(сейчас больше, минимум {floor} слов), сохрани смысл и факт полностью, живую подачу и "
               f"ударения «+» в сложных словах. Ровно 2 реплики, каждая с новой строки, "
               f"без имён:\n\n{text}")
     try:
@@ -596,6 +598,61 @@ def _shorten_scene(text, max_words):
             return t
     except Exception as e:
         print(f"  Сокращение сцены не удалось ({str(e)[:80]})")
+    return None
+
+
+def _trim_dialogue_words(text, max_words):
+    """Детерминированно укорачивает реплики до max_words слов.
+
+    Аварийный fallback, когда LLM не сократил сцену. Слова убираются с конца
+    самых длинных реплик; обе реплики сохраняются, пока хватает слов.
+    """
+    limit = max(1, int(max_words))
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    words = [ln.split() for ln in lines]
+    while sum(len(ws) for ws in words) > limit:
+        idx = max(range(len(words)), key=lambda j: (len(words[j]), j))
+        if len(words[idx]) > 1:
+            words[idx].pop()
+        elif len(words) > 1:
+            words.pop(idx)
+        else:
+            break
+    out = []
+    for ws in words:
+        line = " ".join(ws)
+        line = re.sub(r"\s+([,.;:!?])", r"\1", line).rstrip(" ,;:—–-")
+        if line:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _fit_scene_text(text, max_words, min_words=5):
+    """Сокращает текст сцены до max_words слов: сначала LLM, затем fallback.
+
+    Возвращает новый текст или None, если текст уже короче/сократить не вышло.
+    """
+    cur = len(plain_text(text or "").split())
+    if cur <= max_words:
+        return None
+    limit = max(1, min(int(max_words), cur - 1))
+    floor = max(1, min(int(min_words), limit))
+    new_text = None
+    try:
+        new_text = _shorten_scene(text, limit, min_words=floor)
+    except Exception as e:
+        print(f"  Сокращение сцены не удалось ({str(e)[:80]})")
+    if new_text:
+        wc = len(plain_text(new_text).split())
+        if wc > limit:
+            new_text = _trim_dialogue_words(new_text, limit)
+        if new_text and len(plain_text(new_text).split()) < cur:
+            return new_text
+    trimmed = _trim_dialogue_words(text, limit)
+    if trimmed and len(plain_text(trimmed).split()) < cur:
+        return trimmed
     return None
 
 

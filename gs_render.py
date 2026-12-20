@@ -394,6 +394,28 @@ def _build_video(scene_files, tail_file, tail_fade, dur_last, dur0, tmp, starts,
     _run_ffmpeg(args, what="финальная сборка")
 
 
+def _timeline_xf(durs):
+    """Эффективный кроссфейд: не больше половины самой короткой сцены."""
+    xf_eff = XF
+    if len(durs) >= 2:
+        min_d = min(durs)
+        if min_d > 0 and xf_eff > min_d * 0.5:
+            xf_eff = max(0.1, min_d * 0.4)
+    return xf_eff
+
+
+def base_timeline_seconds(durs):
+    """Базовая длительность ролика из сцен до хвоста-петли.
+
+    Используется и при рендере, и при подгонке сценария под MAX_TOTAL_SEC,
+    чтобы проверка и финальная сборка считали одинаково.
+    """
+    ds = [max(0.0, float(d)) for d in durs]
+    if not ds:
+        return 0.0
+    return sum(ds) - _timeline_xf(ds) * (len(ds) - 1)
+
+
 def assemble_and_render(clips, tmp, out_path):
     if not clips:
         raise RuntimeError("assemble_and_render: пустой список клипов")
@@ -404,17 +426,15 @@ def assemble_and_render(clips, tmp, out_path):
     # кроссфейда, starts[i+1] < starts[i] → видео «прыгает назад»,
     # filter_complex некорректен, ffmpeg падает с непонятной ошибкой.
     # Правило: кроссфейд < половины самой короткой сцены.
-    xf_eff = XF
-    if len(durs) >= 2:
+    xf_eff = _timeline_xf(durs)
+    if len(durs) >= 2 and xf_eff != XF:
         min_d = min(durs)
-        if min_d > 0 and xf_eff > min_d * 0.5:
-            xf_eff = max(0.1, min_d * 0.4)
-            print(f"XF={XF:.2f} > половины min(dur)={min_d:.2f} — уменьшаю XF до {xf_eff:.2f}")
+        print(f"XF={XF:.2f} > половины min(dur)={min_d:.2f} — уменьшаю XF до {xf_eff:.2f}")
 
     starts = [0.0]
     for d in durs[:-1]:
         starts.append(starts[-1] + d - xf_eff)
-    base_total = starts[-1] + durs[-1]
+    base_total = base_timeline_seconds(durs)
 
     # Ранний fail-fast: если сцены не влезают в лимит даже без хвоста-петли,
     # не тратим время на ffmpeg-рендер — падаем сразу (тот же случай, что

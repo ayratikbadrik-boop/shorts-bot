@@ -2,6 +2,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -15,13 +16,46 @@ import gs_script  # noqa: E402
 
 class TestWordBudget(unittest.TestCase):
     def test_formula(self):
-        expected = int(max(0.0, gs_script.MAX_TOTAL_SEC - 6.5) * 2.05)
+        expected = int(max(0.0, gs_script.MAX_TOTAL_SEC - 6.5) * 1.8)
         self.assertEqual(gs_script._MAX_WORDS_SAFE, expected)
 
     def test_budget_shape(self):
         lo, hi = gs_script.TOTAL_WORDS_BUDGET
         self.assertEqual(lo, 70)
         self.assertEqual(hi, max(70, min(120, gs_script._MAX_WORDS_SAFE)))
+
+
+class TestFitSceneText(unittest.TestCase):
+    def test_trim_keeps_both_lines(self):
+        out = gs_script._trim_dialogue_words(
+            "Почему небо синее?\nСолнечный свет рассеивается в атмосфере сильнее всего.",
+            8,
+        )
+        self.assertEqual(len(out.splitlines()), 2)
+        self.assertLessEqual(len(out.split()), 8)
+
+    def test_trim_removes_whole_extra_lines(self):
+        out = gs_script._trim_dialogue_words("а б в\nг д\nе ж", 4)
+        self.assertEqual(len(out.split()), 4)
+
+    def test_fit_uses_llm_result(self):
+        with mock.patch.object(
+            gs_script, "_shorten_scene",
+            return_value="Почему?\nПотому что.",
+        ) as shorten:
+            out = gs_script._fit_scene_text("Очень длинный вопрос?\nОчень длинный ответ!", 4)
+        self.assertEqual(out, "Почему?\nПотому что.")
+        shorten.assert_called_once()
+        self.assertEqual(shorten.call_args.kwargs["min_words"], 4)
+
+    def test_fit_falls_back_when_llm_fails(self):
+        with mock.patch.object(gs_script, "_shorten_scene", return_value=None):
+            out = gs_script._fit_scene_text("Слова слова слова\nЕщё слова слова слова", 5)
+        self.assertIsNotNone(out)
+        self.assertLessEqual(len(gs_script.plain_text(out).split()), 5)
+
+    def test_fit_returns_none_if_already_short(self):
+        self.assertIsNone(gs_script._fit_scene_text("Коротко и ясно.", 5))
 
 
 class TestWordsCount(unittest.TestCase):
