@@ -30,7 +30,7 @@ numpy==1.26.4
 # Pillow 13.0.0 закрывает все известные CVE из pip-audit.
 # Для MoviePy 1.0.3 оставлен shim Image.ANTIALIAS в gs_pil_compat.py.
 pillow==13.0.0
-moviepy==1.0.3
+moviepy==2.2.1
 # 2.38.2: снят верхний предел pillow<10.1.0 (в 2.31.6 он конфликтует
 # с pillow 13). Требует Python >=3.11; в workflow используется Python 3.12.
 imageio==2.38.2
