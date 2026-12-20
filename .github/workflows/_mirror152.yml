@@ -1,0 +1,31 @@
+name: mirror-artifact-152
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Download artifact from run 152
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          gh run download 50643802382 -n debug-short-50643802382 -D out
+          find out -type f -printf "%s %p\n"
+      - name: Push files to mirror branch
+        run: |
+          git config user.email "actions@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git checkout -b video-152-mirror
+          mkdir -p mirror-152
+          find out -type f -exec cp {} mirror-152/ -t mirror-152/ \; 2>/dev/null || true
+          cp -r out/. mirror-152/
+          git add mirror-152
+          git commit -m "mirror video from run 152" || true
+          git push origin HEAD:refs/heads/video-152-mirror
