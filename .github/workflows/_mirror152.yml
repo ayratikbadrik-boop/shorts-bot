@@ -22,10 +22,9 @@ jobs:
         run: |
           git config user.email "actions@users.noreply.github.com"
           git config user.name "github-actions[bot]"
-          git checkout -b video-152-mirror
+          git checkout -B video-152-mirror
           mkdir -p mirror-152
-          find out -type f -exec cp {} mirror-152/ -t mirror-152/ \; 2>/dev/null || true
           cp -r out/. mirror-152/
-          git add mirror-152
-          git commit -m "mirror video from run 152" || true
-          git push origin HEAD:refs/heads/video-152-mirror
+          git add -f mirror-152
+          git commit -m "mirror video from run 152"
+          git push --force origin HEAD:refs/heads/video-152-mirror
