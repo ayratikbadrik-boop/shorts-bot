@@ -209,7 +209,8 @@ jobs:
           # YouTube получает русскую версию (short_ru.mp4, RU-заголовок/описание/обложка).
           EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'off' }}
           PLATFORMS: ${{ vars.PLATFORMS || 'vk,telegram,youtube' }}
-          YT_MADE_FOR_KIDS: ${{ vars.YT_MADE_FOR_KIDS || 'on' }}
+          # YouTube Audience: off → "No, it's not for kids" (selfDeclaredMadeForKids=false)
+          YT_MADE_FOR_KIDS: ${{ vars.YT_MADE_FOR_KIDS || 'off' }}
           THUMBNAIL: ${{ vars.THUMBNAIL || 'on' }}
           THUMB_TEXT: ${{ vars.THUMB_TEXT || 'on' }}
           THUMB_FONT: ${{ vars.THUMB_FONT || 'Lilita+One' }}

@@ -95,8 +95,9 @@ USER_TOKEN = _clean_env("VK_USER_TOKEN")
 V = "5.199"
 TG, TG_CHAT = _clean_env("TG_BOT_TOKEN"), _clean_env("TG_CHAT_ID")
 
-# FIX: было сырым .lower() — YT_MADE_FOR_KIDS='"on"' молча давал False
-YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "on")
+# Аудитория YouTube: по умолчанию "No, it's not for kids"
+# (off → selfDeclaredMadeForKids=false). "on" включает "Yes, it's made for kids".
+YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "off")
 
 # Раньше был голый .strip() — HF_I2V_SPACE="off" в кавычках уходил в
 # legacy-оживление как URL "'off'", три фейла по 0.5 с и статика.
