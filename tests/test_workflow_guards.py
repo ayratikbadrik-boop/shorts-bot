@@ -99,7 +99,7 @@ class TestLockGuards(unittest.TestCase):
     def test_no_requirements_txt_or_separate_torch_install(self):
         self.assertNotIn("pip install -r requirements.txt", SHORTS)
         self.assertNotIn("Install PyTorch CPU build", SHORTS)
-        self.assertNotIn('"torch==2.2.2+cpu"', SHORTS)
+        self.assertNotIn('"torch==2.13.0+cpu"', SHORTS)
 
     def test_generate_cache_keyed_on_lock(self):
         gen_job = SHORTS[:SHORTS.index("- name: Check critical deps")]

@@ -30,7 +30,7 @@ source .venv/bin/activate
 # Windows:
 # .venv\Scripts\activate
 # CPU-сборка PyTorch не лежит на PyPI (version +cpu):
-pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.2.2+cpu"
+pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.13.0+cpu"
 pip install -r requirements.txt
 cp .env.example .env   # заполнить секретами
 python generate_short.py --dry-run   # полный пайплайн без публикации
@@ -154,7 +154,7 @@ python -m ruff check .
 
 ## Зависимости и обновления
 
-- `requirements.txt` — точные пины (`==`) для всех пакетов; неиспользуемый `google-auth-oauthlib` удалён. Осознанные риски (`torch==2.2.2+cpu`, `decorator==4.4.2`, `still-motion==0.1.2`) описаны в заголовке файла.
+- `requirements.txt` — точные пины (`==`) для всех пакетов; неиспользуемый `google-auth-oauthlib` удалён. Осознанные риски (`decorator==4.4.2`, `still-motion==0.1.2`) описаны в заголовке файла.
 - `requirements.lock` — полный транзитивный лок с sha256-хешами (87 пакетов, Python 3.12); подключён в CI: джоба `generate` (`shorts.yml`) ставит зависимости одной командой `python -m pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.lock`, а джоба `dependency-audit` (`shorts.yml`) и workflow `tests.yml` проверяют его актуальность скриптом `scripts/check_lock.py` (каждый пин `requirements.txt` есть в локе с той же версией, у всех записей lock есть sha256-хеши, дублей нет). Перегенерация (uv 0.13.x):
 
 ```bash

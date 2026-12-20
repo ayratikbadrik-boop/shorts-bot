@@ -3,8 +3,8 @@
 # отдельно через OSV). Ручной запуск:
 #   pip-audit -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
 # Известные осознанные риски (см. комментарии ниже):
-#   torch==2.2.2+cpu  — стабильная версия, проверенная с silero_tts
-#                       (не «последняя» — пин осознанный)
+#   (torch обновлён 2.2.2+cpu -> 2.13.0+cpu: у 2.2.2+cpu было 9 High/Critical в OSV,
+#    у 2.13.0 — ни одного; torch.package.load_pickle, нужный silero_tts, на месте)
 #   decorator==4.4.2  — moviepy 1.0.3 требует <5, иначе ResolutionImpossible
 #   still-motion==0.1.2 — молодой пакет (Beta, один мейнтейнер, нет provenance).
 #                       Пин точной версией (в CI проверена 0.1.2); раз в месяц
@@ -22,7 +22,7 @@
 # остаётся для фиксации версии; --extra-index-url убран, чтобы не
 # смешивать индексы PyPI и PyTorch.
 # В dependency-audit тот же индекс передаётся pip-audit флагом
-# --extra-index-url, иначе резолвер не находит torch==2.2.2+cpu.
+# --extra-index-url, иначе резолвер не находит torch==2.13.0+cpu.
 
 # --- Runtime ядра ---
 requests==2.33.0
@@ -90,7 +90,7 @@ huggingface_hub==0.36.2
 # модель упадёт на реплике с числом.
 omegaconf==2.3.0
 num2words==0.5.13
-torch==2.2.2+cpu
+torch==2.13.0+cpu
 
 # --- Kaggle: батч-оживление (gs_kaggle.py) ---
 # КРИТИЧНО: без пакета kaggle gs_kaggle._api() бросает KaggleSkipped и

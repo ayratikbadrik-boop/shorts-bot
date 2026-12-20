@@ -77,7 +77,7 @@ class TestDependencyAuditJob(unittest.TestCase):
         self.assertIn("IGNORED", self.block)
 
     def test_torch_checked_separately_via_osv(self):
-        self.assertIn('TORCH_VERSION = "2.2.2"', self.block)
+        self.assertIn('TORCH_VERSION = "2.13.0"', self.block)
         self.assertIn("https://api.osv.dev/v1/query", self.block)
         self.assertIn('"name": "torch"', self.block)
         self.assertIn('"-m", "pip_audit"', self.block)

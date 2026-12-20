@@ -36,7 +36,7 @@ class TestCheckLockRealFiles(unittest.TestCase):
 
     def test_pynacl_and_torch_present_in_lock(self):
         lock = LOCK_PATH.read_text(encoding="utf-8")
-        errors = check_lock_mod.check_lock("pynacl==1.6.2\ntorch==2.2.2+cpu\n", lock)
+        errors = check_lock_mod.check_lock("pynacl==1.6.2\ntorch==2.13.0+cpu\n", lock)
         self.assertEqual(errors, [])
 
     def test_cli_returns_zero_on_real_files(self):

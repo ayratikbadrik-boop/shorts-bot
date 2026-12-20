@@ -55,7 +55,7 @@ jobs:
       - name: Install dependencies
         # Единая установка из hashed-лока: pip проверит sha256-хеши всех пакетов
         # (включая транзитивные) и откажется ставить что-либо вне лока.
-        # torch==2.2.2+cpu берётся из индекса PyTorch CPU, остальное — из PyPI.
+        # torch==2.13.0+cpu берётся из индекса PyTorch CPU, остальное — из PyPI.
         run: python -m pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.lock
 
       - name: Check critical deps
@@ -600,9 +600,9 @@ jobs:
   # Аудит зависимостей: НОВЫЕ High/Critical уязвимости блокируют job.
   # Известные осознанные риски перечисляются в AUDIT_IGNORE_JSON (id -> причина)
   # и не блокируют; всё вне ignore-list с severity HIGH/CRITICAL валит job.
-  # CPU-сборка torch==2.2.2+cpu не находится pip-audit на PyPI (--extra-index-url
+  # CPU-сборка torch==2.13.0+cpu не находится pip-audit на PyPI (--extra-index-url
   # не помогает), поэтому torch проверяется отдельно через OSV API по
-  # нормализованной версии 2.2.2.
+  # нормализованной версии 2.13.0.
   dependency-audit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -646,7 +646,7 @@ jobs:
           import urllib.request
 
           HIGH = {"HIGH", "CRITICAL"}
-          TORCH_VERSION = "2.2.2"
+          TORCH_VERSION = "2.13.0"
           IGNORE = dict(json.loads(os.environ.get("AUDIT_IGNORE_JSON", '{"vulns": {}}')).get("vulns", {}))
 
 
