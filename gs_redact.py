@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Маскирование секретов в логах, ошибках и state.json."""
 
-import os
 import re
+
+from gs_settings import get_secret
 
 _SECRET_ENV_NAMES = (
     "YANDEX_API_KEY", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN",
@@ -45,7 +46,7 @@ def redact(value) -> str:
     """Возвращает строку с замаскированными секретами из env и по паттернам."""
     text = "" if value is None else str(value)
     for name in _SECRET_ENV_NAMES:
-        secret = (os.environ.get(name) or "").strip()
+        secret = get_secret(name)
         if len(secret) >= 8:
             text = text.replace(secret, "***")
     for pattern, repl in _PATTERNS:

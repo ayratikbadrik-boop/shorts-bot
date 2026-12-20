@@ -39,7 +39,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
 
       - name: Ensure ffmpeg
         run: |
@@ -52,11 +52,11 @@ jobs:
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
 
-      - name: Install PyTorch CPU build
-        run: python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.2.2+cpu"
-
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        # Единая установка из hashed-лока: pip проверит sha256-хеши всех пакетов
+        # (включая транзитивные) и откажется ставить что-либо вне лока.
+        # torch==2.2.2+cpu берётся из индекса PyTorch CPU, остальное — из PyPI.
+        run: python -m pip install --require-hashes --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.lock
 
       - name: Check critical deps
         run: |
@@ -68,13 +68,13 @@ jobs:
           #
           # kaggle оставлен — fallback-ветка.
           # pynacl (nacl) для шифрования VK refresh-токена ставится из
-          # requirements.txt (нужен шагу Encrypt rotated VK refresh token
+          # requirements.lock (pynacl==1.6.2; нужен шагу Encrypt rotated VK refresh token
           # после генератора).
           missing = [m for m in ("kaggle", "httpx", "moviepy", "still_motion")
                      if not importlib.util.find_spec(m)]
           if missing:
               print("НЕ УСТАНОВЛЕНО:", ", ".join(missing))
-              print("Проверь requirements.txt в репозитории — job падает намеренно,")
+              print("Проверь requirements.lock (и requirements.txt) в репозитории — job падает намеренно,")
               print("чтобы не тратить прогон на статичный ролик.")
               raise SystemExit(1)
           print("Критичные зависимости на месте")
@@ -86,6 +86,11 @@ jobs:
           python gs_tts.py --self-test
           python gs_hf_animate.py --self-test
           python gs_hf_image.py --self-test
+
+      - name: Lint with Ruff
+        run: |
+          python -m pip install "ruff==0.17.8"
+          python -m ruff check .
 
       - name: Unit tests
         run: python -m unittest discover -s tests -v
@@ -149,7 +154,9 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_STATUS_CHAT_ID: ${{ secrets.TG_STATUS_CHAT_ID }}
-          # Статусные уведомления выключены по умолчанию (gs_notify.py: off).
+          # Статусные уведомления выключены по умолчанию и идут ТОЛЬКО в отдельный
+          # админ-чат TG_STATUS_CHAT_ID (никогда — в канал публикаций TG_CHAT_ID).
+          # Включить: Secrets TG_STATUS_CHAT_ID + Variables TG_NOTIFY_STATUSES=on.
           TG_NOTIFY_STATUSES: ${{ vars.TG_NOTIFY_STATUSES || 'off' }}
           SILERO_SPEAKER: ${{ vars.TTS_VOICE }}
           SILERO_SPEAKER2: ${{ vars.TTS_VOICE2 }}
@@ -232,6 +239,17 @@ jobs:
           GEN_BACKEND: ${{ vars.GEN_BACKEND || 'hf' }}
           HF_TEXT_MODEL: ${{ vars.HF_TEXT_MODEL || 'deepseek-ai/DeepSeek-V4-Pro' }}
         run: python -u generate_short.py
+
+      - name: Upload run summary
+        # Сводка пишется генератором в run_summary.json (cwd джобы) в конце
+        # прогона, в т.ч. при падении и раннем выходе --stage.
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: run-summary
+          path: run_summary.json
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Save generated images
         if: always()
@@ -609,7 +627,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
+
+      - name: Check requirements.lock is up to date
+        run: python -X utf8 scripts/check_lock.py
 
       - name: Install pip-audit
         run: python -m pip install --quiet "pip-audit==2.10.1"

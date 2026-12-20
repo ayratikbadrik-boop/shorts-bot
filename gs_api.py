@@ -22,17 +22,22 @@
 # FIX (2026-12-13): сохранено — _sanitize_for_art (триггеры модерации
 # Alice AI), fallback-эндпоинт llm.api.cloud.yandex.net.
 
-import base64, binascii, io, os, re, time
+import base64
+import binascii
+import io
+import re
+import time
 from typing import List, Optional
 
 import requests
 from PIL import Image
 
 from gs_config import ART_URL, FOLDER, PROMPT_LIMIT
-from gs_env import env_float, env_int
+from gs_settings import get_float, get_int, get_raw
 from gs_http import (
     HARD_DEADLINE_SEC,
-    check_yandex_credentials as _check_credentials,
+    # Реэкспорт: тесты проверяют gs_api._check_credentials is gs_http.check_yandex_credentials.
+    check_yandex_credentials as _check_credentials,  # noqa: F401
     post_with_retry,
 )
 from gs_llm import GEN_BACKEND, HF_TOKEN, gpt, translate_prompt_en
@@ -48,12 +53,12 @@ from gs_hf_image import (
 # GEN_BACKEND и HF_TOKEN реэкспортированы из gs_llm: для картинок
 # GEN_BACKEND ("hf" / "yandex") переключает основной путь так же, как раньше.
 
-HF_IMAGE_MODEL = (os.environ.get("HF_IMAGE_MODEL")
+HF_IMAGE_MODEL = (get_raw("HF_IMAGE_MODEL")
                   or "black-forest-labs/FLUX.1-schnell").strip()
 
 
 def _env_int(name, default):
-    return env_int(name, default)
+    return get_int(name, default, on_invalid=lambda raw: None)
 
 
 # Размер HF-картинки: 768x1344 ≈ 0,97 МП (~$0,003/шт, ~$3/мес при 36/день).
@@ -319,7 +324,7 @@ def _hf_image(full_prompt: str, *, deadline_ts: Optional[float] = None) -> bytes
     # M4: общий предел отката на один кадр (с): все провайдеры вместе,
     # чтобы один кадр не мог занять ~12 минут (4 провайдера × 180 с).
     try:
-        total_sec = float(env_float("HF_IMAGE_TOTAL_TIMEOUT_SEC",
+        total_sec = float(get_float("HF_IMAGE_TOTAL_TIMEOUT_SEC",
                                   _HF_IMAGE_TOTAL_TIMEOUT_SEC))
     except Exception:
         total_sec = _HF_IMAGE_TOTAL_TIMEOUT_SEC
@@ -390,12 +395,12 @@ def _yandex_flux(prompt: str, master: str = "", style: str = "",
             raw = r.json()
             data = base64.b64decode(raw["data"][0]["b64_json"])
         except (ValueError, KeyError, IndexError, TypeError, binascii.Error):
-            raise ValueError("HTTP 200, но невалидный ответ API")
+            raise ValueError("HTTP 200, но невалидный ответ API") from None
         try:
             img = Image.open(io.BytesIO(data))
             img.load()
         except Exception:
-            raise ValueError("HTTP 200, но это не изображение")
+            raise ValueError("HTTP 200, но это не изображение") from None
         if img.size[0] < 50 or img.size[1] < 50:
             raise ValueError("пришла картинка меньше 50 px")
         print(f"  промт {len(full)}/{limit} симв.")

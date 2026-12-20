@@ -47,7 +47,9 @@ tqdm==4.66.3
 google-api-python-client==2.108.0
 google-auth==2.23.4
 google-auth-httplib2==0.1.1
-google-auth-oauthlib==1.1.0
+# google-auth-oauthlib удалён (ревизия зависимостей): в коде/тестах/CI нет
+# ни одного импорта; refresh токена делает google-auth через
+# google.oauth2.credentials.Credentials (gs_publish.py), OAuth-flow не нужен.
 # google-api-core пиним явно — иначе pip перебирает 17 версий от 2.46.0
 # вниз до 2.30.3, пока не найдёт совместимую с google-auth==2.23.4
 # (новые google-api-core требуют google-auth>=2.24). Backtracking занимает
@@ -66,13 +68,16 @@ google-api-core==2.30.3
 #   - GET /gradio_api/call/generate/{event_id} (SSE-поток с результатом).
 # 0.27 — минимальная версия с httpx.Timeout(connect=, read=, write=, pool=),
 # на которой проверен v9 (per-phase таймауты для SSE-стрима).
-httpx>=0.27,<1.0
+# Точный пин 0.29.0 — версия из прод-диапазона >=0.27,<1.0; синхронно с
+# tests.yml (pip install ... httpx==0.29.0) и requirements.lock.
+httpx==0.29.0
 
 # huggingface_hub остаётся: используется в gs_kaggle.py / других модулях
 # для работы с HF API (не для вызова Space). >=0.36.2 — минимум: код
 # использует InferenceClient(provider=...)/text_to_image (gs_api.py), а
 # роутинг Inference Providers появился позже 0.23.0; в CI проверена 0.36.2.
-huggingface_hub>=0.36.2,<1.0
+# Точный пин 0.36.2 (ревизия зависимостей) — см. requirements.lock.
+huggingface_hub==0.36.2
 
 # gradio_client удалён: его единственный импорт был в мёртвом legacy-пути
 # gs_clips.py (удалён вместе с _try_space_anim); Space вызывается через httpx.
@@ -99,7 +104,8 @@ torch==2.2.2+cpu
 # более новые минорные версии могут повторить смену семантики. Перед
 # обновлением — перепроверь _pull_output.
 kaggle==1.8.4
-six>=1.16.0
+# six — транзитивная зависимость kaggle; пин точной версией (ревизия 2026-12).
+six==1.17.0
 
 # --- Ken Burns через still-motion (субпиксельный zoompan) ---
 # Заменяет «сырой» ffmpeg zoompan в gs_clips.py. still-motion делает
@@ -111,9 +117,11 @@ six>=1.16.0
 # с ~143 с до ~70 с); если появится дрожь на медленных движениях — вернуть 4.
 # Пин точной версией: API KenBurns/RenderConfig проверен на 0.1.2.
 still-motion==0.1.2
-# Для state/notify/cache и новых модулей
-pyyaml>=6.0
-python-dotenv>=1.0
+# pyyaml: прямых `import yaml` в коде нет; остаётся как транзитивная
+# зависимость huggingface_hub и omegaconf. Пин точной версией (ревизия 2026-12).
+pyyaml==6.0.5
+# python-dotenv: используется в gs_dotenv.py (dotenv.load_dotenv).
+python-dotenv==1.2.4
 
 # pynacl (nacl) — для SealedBox-шифрования одноразового VK refresh-токена
 # в `gs_token_seal.py` (generate шифрует перед upload, rotate-token

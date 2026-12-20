@@ -4,7 +4,6 @@
 #
 # Зависимости: stdlib + requests + gs_config (+ gs_redact — leaf только на stdlib).
 
-import json
 import logging
 import time
 from typing import Any, Callable, Iterator, List, Optional, Tuple
@@ -227,7 +226,7 @@ class GradioTransport:
                         return r.json()
                     except ValueError:
                         raise RuntimeError(
-                            f"Space info {path}: не JSON ({r.text[:160]})")
+                        f"Space info {path}: не JSON ({r.text[:160]})") from None
             except RuntimeError:
                 raise
             except Exception as e:

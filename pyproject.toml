@@ -1,0 +1,18 @@
+[tool.ruff]
+# Целевая версия Python проекта (см. ROADMAP / CI: python 3.12).
+target-version = "py312"
+# Длинные строки в проекте встречаются часто; не устраиваем массовый рефакторинг.
+line-length = 130
+# Не линтим служебный каталог .sync-repo, если он окажется внутри рабочей копии.
+extend-exclude = [".sync-repo"]
+
+[tool.ruff.lint]
+# Умеренный набор: реальные ошибки pycodestyle + pyflakes + flake8-bugbear.
+# Стилевые правила (E501, ANN, D и т.п.) намеренно не включены.
+select = ["E4", "E7", "E9", "F", "B"]
+
+# E402 (module-level import not at top of file) is intentional in
+# generate_short.py: gs_dotenv.load_env_file() must run before modules that
+# read environment variables at import time.
+[tool.ruff.lint.per-file-ignores]
+"generate_short.py" = ["E402"]

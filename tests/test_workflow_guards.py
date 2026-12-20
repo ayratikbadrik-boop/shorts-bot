@@ -4,7 +4,9 @@
 Это не запуск shell, а защита от случайного возврата опасных конструкций:
 - VK refresh-токен не должен уходить в artifact открытым текстом;
 - rotate-token не должен удалять зашифрованный токен после сбоя ротации;
-- save-state не должен молча игнорировать конфликт rebase и ложный push.
+- save-state не должен молча игнорировать конфликт rebase и ложный push;
+- зависимости в generate ставятся из hashed-lock (requirements.lock), а не из requirements.txt;
+- актуальность lock проверяется скриптом scripts/check_lock.py в CI.
 """
 import unittest
 from pathlib import Path
@@ -80,6 +82,37 @@ class TestTestsWorkflowGuards(unittest.TestCase):
         self.assertIn("paths-ignore:", TESTS)
         self.assertIn('- "state.json"', TESTS)
         self.assertIn('- "used_topics.txt"', TESTS)
+
+
+
+class TestLockGuards(unittest.TestCase):
+    def setUp(self):
+        self.gen = _between(SHORTS, "- name: Install dependencies",
+                            "- name: Check critical deps")
+        self.audit = SHORTS[SHORTS.index("\n  dependency-audit:"):]
+
+    def test_generate_installs_from_hashed_lock(self):
+        self.assertIn("python -m pip install --require-hashes", self.gen)
+        self.assertIn("-r requirements.lock", self.gen)
+        self.assertIn("--extra-index-url https://download.pytorch.org/whl/cpu", self.gen)
+
+    def test_no_requirements_txt_or_separate_torch_install(self):
+        self.assertNotIn("pip install -r requirements.txt", SHORTS)
+        self.assertNotIn("Install PyTorch CPU build", SHORTS)
+        self.assertNotIn('"torch==2.2.2+cpu"', SHORTS)
+
+    def test_generate_cache_keyed_on_lock(self):
+        gen_job = SHORTS[:SHORTS.index("- name: Check critical deps")]
+        self.assertIn("cache-dependency-path: requirements.lock", gen_job)
+        self.assertNotIn("cache-dependency-path: requirements.txt", gen_job)
+
+    def test_lock_check_runs_in_dependency_audit(self):
+        self.assertIn("python -X utf8 scripts/check_lock.py", self.audit)
+
+    def test_tests_workflow_keeps_minimal_pins_and_checks_lock(self):
+        self.assertIn('"requests==2.33.0"', TESTS)
+        self.assertIn("python -X utf8 scripts/check_lock.py", TESTS)
+        self.assertNotIn("--require-hashes", TESTS)
 
 
 if __name__ == "__main__":

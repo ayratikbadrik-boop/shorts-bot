@@ -1,34 +1,32 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import os, re
+import re
 
-from gs_env import clean_env as _clean_env, env_bool, env_float, env_int
+from gs_settings import get_float as _get_float, get_flag, get_int as _get_int, get_str
+
+_clean_env = get_str
 
 
 def _safe_float(name, default):
     def _warn(raw):
         print(f"WARN: {name}={raw!r} не число — беру {default}")
-    return env_float(name, float(default), on_invalid=_warn)
+    return _get_float(name, float(default), on_invalid=_warn)
 
 
 def _safe_int(name, default):
     def _warn(raw):
         print(f"WARN: {name}={raw!r} не int — беру {default}")
-    return env_int(name, int(default), on_invalid=_warn)
+    return _get_int(name, int(default), on_invalid=_warn)
 
 
 def _flag(name, default="on"):
     """Флаг off/0/no/false с очисткой кавычек и пробелов.
 
-    Разбор — через gs_env.env_bool; неизвестное непустое значение
+    Разбор — через gs_settings.get_flag; неизвестное непустое значение
     («anything») по-прежнему считается включённым.
     """
-    default_on = str(default).strip().lower() not in ("off", "0", "no", "false")
-    raw = _clean_env(name).lower()
-    if raw and raw not in ("on", "1", "yes", "true", "off", "0", "no", "false"):
-        return True
-    return env_bool(name, default_on)
+    return get_flag(name, default)
 
 
 YA_API_KEY = _clean_env("YANDEX_API_KEY")
@@ -50,7 +48,7 @@ YANDEX_VOICE_RU2 = _clean_env("YANDEX_VOICE_RU2") or "alena"
 YANDEX_VOICE_EN = _clean_env("YANDEX_VOICE_EN") or "john"
 YANDEX_VOICE_EN2 = _clean_env("YANDEX_VOICE_EN2") or "john"
 
-# Silero и THUMB_FONT раньше читались сырым os.getenv — trailing whitespace
+# Silero и THUMB_FONT раньше читались сырой переменной окружения — trailing whitespace
 # или кавычки уходили как есть в TTS и в URL Google Fonts.
 SILERO_SPEAKER = _clean_env("SILERO_SPEAKER") or "eugene"
 SILERO_SPEAKER2 = _clean_env("SILERO_SPEAKER2") or "xenia"
@@ -71,7 +69,7 @@ TEASE_RU_LABEL = "…А ВОТ ТУТ ИНТЕРЕСНО"
 TEASE_EN_LABEL = "…AND HERE'S THE FUN PART"
 LOOP_TAIL = 0.8
 
-# FIX: было сырым os.getenv — кавычки/пробелы уезжали в описание ролика
+# FIX: было сырым чтением env — кавычки/пробелы уезжали в описание ролика
 DONATE = _clean_env("LINK_DONATE")
 PARTNERS = _clean_env("PARTNER_LINKS")
 
@@ -109,7 +107,7 @@ HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 
 # USE_KAGGLE: трёхзначный переключатель Kaggle-fallback (оживление через
 # Kaggle GPU). Фактическое решение принимает generate_short._animate_batch,
-# читая сырое значение os.getenv("USE_KAGGLE") в момент вызова:
+# читая сырое значение USE_KAGGLE в момент вызова:
 #   off/0/false/no     — Kaggle запрещён полностью (даже при наличии секретов);
 #   on/1/true/yes      — Kaggle разрешён, если заданы KAGGLE_USERNAME и KAGGLE_KEY;
 #   не задано (None)   — авто-режим: Kaggle только как fallback, если включён

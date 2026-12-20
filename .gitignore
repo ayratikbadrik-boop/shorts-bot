@@ -17,6 +17,7 @@ tmp_ru/
 tmp_en/
 runs/
 state.json
+state.json.lock
 ЛОГИ/
 roadmap_excel/
 variables.png

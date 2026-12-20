@@ -13,7 +13,9 @@
 #
 # FIX (2026-12-13, v2): религия ДОБАВЛЕНА в чёрный список.
 
-import os, random, re
+import os
+import random
+import re
 from datetime import date, datetime, timedelta, timezone
 
 from gs_config import HOLIDAY_WINDOW, USED_MEMORY, USED_TOPICS_FILE

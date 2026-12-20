@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 
-RUNS_DIR = Path(os.getenv("RUNS_DIR", "runs"))
+from gs_settings import get_raw, get_str
+
+RUNS_DIR = Path(get_str("RUNS_DIR", "runs"))
 
 
 def _run_dir_path(run_id: str) -> Path:
@@ -90,10 +92,8 @@ def image_cache_key(img_prompt: str, master: str, style: str) -> str:
     все параметры, влияющие на результат, входят в ключ; версия ключа
     позволяет инвалидировать весь кэш при изменении схемы.
     """
-    env = os.environ.get
-
     def norm(key: str, default: str = "") -> str:
-        return (env(key) or default).strip()
+        return (get_raw(key) or default).strip()
 
     use_hf = norm("USE_HF_IMAGE", "off").lower() in ("1", "on", "true", "yes", "y")
     parts = [

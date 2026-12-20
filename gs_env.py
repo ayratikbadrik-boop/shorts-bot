@@ -1,45 +1,28 @@
 # -*- coding: utf-8 -*-
-"""Чтение настроек из переменных окружения (leaf-модуль, только stdlib)."""
+"""Совместимый фасад чтения настроек из переменных окружения.
 
-import os
+Реализация живёт в gs_settings; имена clean_env/env_int/env_float/env_bool
+и их поведение (включая on_invalid и дефолт при кривом значении) сохранены.
+"""
+
+from gs_settings import get_bool, get_float, get_int, get_str
 
 
 def clean_env(name):
-    return (os.environ.get(name) or "").strip().strip('"').strip("'").strip()
+    return get_str(name, "")
+
+
+def _ignore_invalid(raw):
+    return None
 
 
 def env_int(name, default, *, on_invalid=None):
-    raw = clean_env(name)
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        if on_invalid is not None:
-            on_invalid(raw)
-        return default
+    return get_int(name, default, on_invalid=on_invalid or _ignore_invalid)
 
 
 def env_float(name, default, *, on_invalid=None):
-    raw = clean_env(name)
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        if on_invalid is not None:
-            on_invalid(raw)
-        return default
+    return get_float(name, default, on_invalid=on_invalid or _ignore_invalid)
 
 
 def env_bool(name, default=False, *, on_invalid=None):
-    raw = clean_env(name).lower()
-    if not raw:
-        return default
-    if raw in ("1", "on", "yes", "true"):
-        return True
-    if raw in ("0", "off", "no", "false"):
-        return False
-    if on_invalid is not None:
-        on_invalid(raw)
-    return default
+    return get_bool(name, default, on_invalid=on_invalid or _ignore_invalid)

@@ -1,14 +1,159 @@
 """State-файл: защита от дублей публикаций, учёт топиков, лог провалов."""
+import contextlib
 import json
 import os
+import threading
+import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from gs_env import env_int
 from gs_redact import redact
+from gs_settings import get_float, get_int, get_str
 
-STATE_PATH = Path(os.getenv("STATE_PATH", "state.json"))
-TOPIC_COOLDOWN_DAYS = env_int("TOPIC_COOLDOWN_DAYS", 7)
+STATE_PATH = Path(get_str("STATE_PATH", "state.json"))
+TOPIC_COOLDOWN_DAYS = get_int("TOPIC_COOLDOWN_DAYS", 7, on_invalid=lambda raw: None)
+
+
+# ---------- межпроцессная блокировка state.json ----------
+# _save атомарна (tmp + os.replace), но read-modify-write (загрузить →
+# изменить → сохранить) без блокировки теряет обновления: два процесса
+# читают один state, каждый пишет свой, последний затирает чужую запись.
+# Lock-файл рядом со state создаётся атомарно O_CREAT|O_EXCL (работает и
+# на Windows, и на POSIX), внутрь пишется pid+время владельца.
+# Внутри процесса — RLock + счётчик вложенности: повторный вход из того же
+# потока (например mark_published → record_publication) не дедлочится.
+
+STATE_LOCK_TIMEOUT = 30.0   # сколько ждать чужой lock, сек
+STATE_LOCK_STALE = 120.0    # возраст lock, после которого он «залип», сек
+STATE_LOCK_POLL = 0.05      # шаг ожидания, сек
+
+_PROCESS_LOCK = threading.RLock()
+_LOCK_LOCAL = threading.local()
+
+
+def _lock_path() -> Path:
+    return STATE_PATH.with_name(STATE_PATH.name + ".lock")
+
+
+def _lock_timeout() -> float:
+    """Таймаут ожидания lock (сек), env STATE_LOCK_TIMEOUT."""
+    value = get_float("STATE_LOCK_TIMEOUT", STATE_LOCK_TIMEOUT,
+                      on_invalid=lambda raw: None)
+    return max(0.0, value)
+
+
+def _lock_stale() -> float:
+    """Возраст «залипшего» lock (сек), env STATE_LOCK_STALE."""
+    value = get_float("STATE_LOCK_STALE", STATE_LOCK_STALE,
+                      on_invalid=lambda raw: None)
+    return max(1.0, value)
+
+
+def _break_stale_lock(lock_path: Path, stale: float) -> bool:
+    """Снять залипший lock (старше stale). True — попробовать ещё раз."""
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return True
+    if time.time() - st.st_mtime <= stale:
+        return False
+    # Не unlink напрямую: между проверкой и удалением lock мог перехватить
+    # другой процесс. rename в уникальное имя снимает только тот файл,
+    # который мы увидели; свежий чужой lock останется на месте.
+    dead = lock_path.with_name(
+        f"{lock_path.name}.stale.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        os.rename(lock_path, dead)
+    except OSError:
+        return False
+    try:
+        dead.unlink()
+    except OSError:
+        pass
+    return True
+
+
+def _acquire_lock_file() -> tuple[Path, str]:
+    lock_path = _lock_path()
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    token = f"{os.getpid()} {time.time():.6f} {uuid.uuid4().hex}"
+    timeout = _lock_timeout()
+    stale = _lock_stale()
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(str(lock_path),
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            if _break_stale_lock(lock_path, stale):
+                continue
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(
+                    f"state: не дождались блокировки {lock_path.name} "
+                    f"за {timeout:g}с") from None
+            time.sleep(min(STATE_LOCK_POLL, left))
+            continue
+        except FileNotFoundError:
+            # Родительский каталог исчез между mkdir и open — пробуем снова.
+            continue
+        try:
+            os.write(fd, (token + "\n").encode("ascii"))
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return lock_path, token
+
+
+def _release_lock_file(lock_path: Path, token: str) -> None:
+    try:
+        current = lock_path.read_text(encoding="ascii", errors="ignore")
+    except OSError:
+        return
+    # Удаляем только свой lock: если файл уже перехвачен как stale-лок
+    # другим процессом, чужую блокировку не снимаем.
+    if token and token not in current:
+        return
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def state_lock():
+    """Контекст-менеджер: межпроцессная блокировка state.json.
+
+    Реентерабелен внутри процесса (RLock + счётчик). Все read-modify-write
+    операции (record_publication, mark_published, add_used_topic,
+    import_used_topics, mark_failed) выполняются под ним — иначе
+    параллельные процессы теряют обновления друг друга.
+    """
+    with _PROCESS_LOCK:
+        depth = getattr(_LOCK_LOCAL, "depth", 0)
+        if depth > 0:
+            _LOCK_LOCAL.depth = depth + 1
+            try:
+                yield
+            finally:
+                _LOCK_LOCAL.depth = depth
+            return
+        lock_path, token = _acquire_lock_file()
+        _LOCK_LOCAL.depth = 1
+        try:
+            yield
+        finally:
+            _LOCK_LOCAL.depth = 0
+            _release_lock_file(lock_path, token)
+
 
 
 def _empty() -> dict:
@@ -39,6 +184,24 @@ def _load() -> dict:
         return _empty()
 
 
+def _replace_with_retry(tmp: Path, target: Path) -> None:
+    """os.replace с короткими повторами на PermissionError (Windows).
+
+    На Windows os.replace падает PermissionError, если в этот момент
+    другой процесс держит целевой файл открытым на чтение (например,
+    is_platform_published читает state.json без блокировки). Читатель
+    живёт миллисекунды — ждём и пробуем снова, потом пробрасываем.
+    """
+    for attempt in range(20):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+
+
 def _save(state: dict) -> None:
     """Атомарная запись: tmp + rename. Иначе убийство процесса посреди
     write_text оставляет обрезанный state.json, _load тихо возвращает
@@ -58,7 +221,7 @@ def _save(state: dict) -> None:
             json.dump(state, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, STATE_PATH)
+        _replace_with_retry(tmp, STATE_PATH)
     except OSError as e:
         print(f"state: не удалось сохранить ({type(e).__name__}: {redact(str(e))[:80]})")
         try:
@@ -105,8 +268,26 @@ def is_platform_published(run_id: str, platform: str) -> bool:
     state = _load()
     run = _publications(state).get(run_id)
     if isinstance(run, dict):
+        def _ok(rec) -> bool:
+            return isinstance(rec, dict) and rec.get("status") == "ok"
+
+        if platform == "youtube":
+            # RU- и EN-версии идут на один канал: если EN-ролик уже
+            # опубликован, повторно RU-версию не заливаем.
+            return _ok(run.get("youtube")) or _ok(run.get("youtube_en"))
+        if platform == "youtube_en":
+            if _ok(run.get("youtube_en")):
+                return True
+            rec = run.get("youtube")
+            if _ok(rec):
+                # RU-запись с lang="ru" не мешает дозапустить EN-версию.
+                # Старый формат язык не хранил — считаем, что EN уже мог
+                # уйти: лучше пропустить, чем задублировать ролик.
+                lang = str(rec.get("lang") or "").strip().lower()
+                return lang in ("", "en")
+            return False
         rec = run.get(platform)
-        return isinstance(rec, dict) and rec.get("status") == "ok"
+        return _ok(rec)
     # Старый формат без publications: run_id в published = все платформы ok.
     return run_id in state.get("published", [])
 
@@ -129,7 +310,8 @@ PUBLICATION_STATUSES = ("ok", "manual", "ambiguous", "failed", "skipped")
 
 
 def record_publication(run_id: str, platform: str, status: str,
-                       topic: str = "", url: str = "") -> None:
+                       topic: str = "", url: str = "",
+                       lang: str = "") -> None:
     """Записать результат публикации на платформе.
 
     Идемпотентно: повторная запись не плодит дублей; подтверждённый ok
@@ -141,28 +323,34 @@ def record_publication(run_id: str, platform: str, status: str,
     status = (status or "").strip().lower()
     if status not in PUBLICATION_STATUSES:
         raise ValueError(f"record_publication: неизвестный статус {status!r}")
-    state = _load()
-    pubs = state.setdefault("publications", {})
-    run = pubs.setdefault(run_id, {})
-    prev = run.get(platform)
-    if isinstance(prev, dict) and prev.get("status") == "ok" and status != "ok":
-        return
-    ts = datetime.now(timezone.utc).isoformat()
-    rec = {"status": status, "ts": ts}
-    if topic:
-        rec["topic"] = topic
-    if url:
-        rec["url"] = url
-    elif isinstance(prev, dict) and prev.get("url"):
-        rec["url"] = prev["url"]
-    run[platform] = rec
-    if status == "ok":
-        published = state.setdefault("published", [])
-        if run_id not in published:
-            published.append(run_id)
+    lang = (lang or "").strip().lower()
+    with state_lock():
+        state = _load()
+        pubs = state.setdefault("publications", {})
+        run = pubs.setdefault(run_id, {})
+        prev = run.get(platform)
+        if isinstance(prev, dict) and prev.get("status") == "ok" and status != "ok":
+            return
+        ts = datetime.now(timezone.utc).isoformat()
+        rec = {"status": status, "ts": ts}
         if topic:
-            state.setdefault("topics_used", {})[topic] = ts
-    _save(state)
+            rec["topic"] = topic
+        if url:
+            rec["url"] = url
+        elif isinstance(prev, dict) and prev.get("url"):
+            rec["url"] = prev["url"]
+        if lang:
+            rec["lang"] = lang
+        elif isinstance(prev, dict) and prev.get("lang"):
+            rec["lang"] = prev["lang"]
+        run[platform] = rec
+        if status == "ok":
+            published = state.setdefault("published", [])
+            if run_id not in published:
+                published.append(run_id)
+            if topic:
+                state.setdefault("topics_used", {})[topic] = ts
+        _save(state)
 
 
 def mark_published(run_id: str, topic: str, url: str = "",
@@ -175,17 +363,18 @@ def mark_published(run_id: str, topic: str, url: str = "",
     if platform:
         record_publication(run_id, platform, "ok", topic=topic, url=url)
         return
-    state = _load()
-    published = state.setdefault("published", [])
-    # Идемпотентность: если уже помечен (например, повторный вызов после
-    # частичного сбоя) — не добавляем дубль.
-    if run_id in published:
-        return
-    published.append(run_id)
-    # FIX: utcnow() deprecated с 3.12 и станет ошибкой позже.
-    # Пишем tz-aware UTC; старые naive-записи корректно читаются ниже.
-    state.setdefault("topics_used", {})[topic] = datetime.now(timezone.utc).isoformat()
-    _save(state)
+    with state_lock():
+        state = _load()
+        published = state.setdefault("published", [])
+        # Идемпотентность: если уже помечен (например, повторный вызов после
+        # частичного сбоя) — не добавляем дубль.
+        if run_id in published:
+            return
+        published.append(run_id)
+        # FIX: utcnow() deprecated с 3.12 и станет ошибкой позже.
+        # Пишем tz-aware UTC; старые naive-записи корректно читаются ниже.
+        state.setdefault("topics_used", {})[topic] = datetime.now(timezone.utc).isoformat()
+        _save(state)
 
 
 # ---------- единый журнал тем (state.json: topics_used) ----------
@@ -211,33 +400,35 @@ def add_used_topic(topic: str, ts: str | None = None) -> bool:
     topic = (topic or "").strip()
     if not topic:
         return False
-    state = _load()
-    topics = state.setdefault("topics_used", {})
-    low = {str(k).strip().lower() for k in topics.keys()}
-    if topic.lower() in low:
-        return False
-    topics[topic] = ts or datetime.now(timezone.utc).isoformat()
-    _save(state)
-    return True
+    with state_lock():
+        state = _load()
+        topics = state.setdefault("topics_used", {})
+        low = {str(k).strip().lower() for k in topics.keys()}
+        if topic.lower() in low:
+            return False
+        topics[topic] = ts or datetime.now(timezone.utc).isoformat()
+        _save(state)
+        return True
 
 
 def import_used_topics(topics: list, ts: str | None = None) -> int:
     """Миграция: добавить темы из старого used_topics.txt в state.json."""
-    state = _load()
-    existing = state.setdefault("topics_used", {})
-    low = {str(k).strip().lower() for k in existing.keys()}
-    added = 0
-    stamp = ts or datetime.now(timezone.utc).isoformat()
-    for raw in topics:
-        topic = str(raw or "").strip()
-        if not topic or topic.lower() in low:
-            continue
-        existing[topic] = stamp
-        low.add(topic.lower())
-        added += 1
-    if added:
-        _save(state)
-    return added
+    with state_lock():
+        state = _load()
+        existing = state.setdefault("topics_used", {})
+        low = {str(k).strip().lower() for k in existing.keys()}
+        added = 0
+        stamp = ts or datetime.now(timezone.utc).isoformat()
+        for raw in topics:
+            topic = str(raw or "").strip()
+            if not topic or topic.lower() in low:
+                continue
+            existing[topic] = stamp
+            low.add(topic.lower())
+            added += 1
+        if added:
+            _save(state)
+        return added
 
 
 def topic_on_cooldown(topic: str) -> bool:
@@ -256,12 +447,13 @@ def topic_on_cooldown(topic: str) -> bool:
 
 
 def mark_failed(run_id: str, stage: str, error: str) -> None:
-    state = _load()
-    state.setdefault("failed", []).append({
-        "run_id": run_id,
-        "stage": stage,
-        "error": redact(str(error))[:2000],
-        "ts": datetime.now(timezone.utc).isoformat(),
-    })
-    state["failed"] = state["failed"][-200:]
-    _save(state)
+    with state_lock():
+        state = _load()
+        state.setdefault("failed", []).append({
+            "run_id": run_id,
+            "stage": stage,
+            "error": redact(str(error))[:2000],
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
+        state["failed"] = state["failed"][-200:]
+        _save(state)

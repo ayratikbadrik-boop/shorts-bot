@@ -24,7 +24,7 @@ def _requirement_lines(text: str) -> dict:
         if "==" in line:
             name, ver = line.split("==", 1)
         else:
-            name = re.split(r"[<>!~= ]", line, 1)[0]
+            name = re.split(r"[<>!~= ]", line, maxsplit=1)[0]
             ver = line[len(name):]
         reqs[name.lower()] = ver.strip()
     return reqs
@@ -36,7 +36,13 @@ def _version_tuple(ver: str) -> tuple:
 
 class TestRequirementsPins(unittest.TestCase):
     def test_exact_pins_present(self):
-        self.assertRegex(REQS, r"(?m)^huggingface_hub>=0\.36\.2,<1\.0$")
+        # Ревизия 2026-12: диапазоны заменены точными пинами
+        # (httpx, huggingface_hub, six, pyyaml, python-dotenv).
+        self.assertRegex(REQS, r"(?m)^huggingface_hub==0\.36\.2$")
+        self.assertRegex(REQS, r"(?m)^httpx==0\.29\.0$")
+        self.assertRegex(REQS, r"(?m)^six==1\.17\.0$")
+        self.assertRegex(REQS, r"(?m)^pyyaml==6\.0\.5$")
+        self.assertRegex(REQS, r"(?m)^python-dotenv==1\.2\.4$")
         self.assertRegex(REQS, r"(?m)^kaggle==1\.8\.4$")
         self.assertRegex(REQS, r"(?m)^still-motion==0\.1\.2$")
         self.assertRegex(REQS, r"(?m)^pip-audit==2\.10\.1$")
@@ -45,6 +51,9 @@ class TestRequirementsPins(unittest.TestCase):
         self.assertNotIn("huggingface_hub>=0.23", REQS)
         self.assertNotIn("kaggle>=1.8.4", REQS)
         self.assertNotIn("still-motion>=0.1.2", REQS)
+        # Мёртвые зависимости удалены (ревизия 2026-12): google-auth-oauthlib
+        # нигде не импортируется; OAuth-flow не используется.
+        self.assertNotRegex(REQS, r"(?m)^google-auth-oauthlib\b")
 
 
 class TestDependencyAuditJob(unittest.TestCase):
@@ -72,6 +81,11 @@ class TestDependencyAuditJob(unittest.TestCase):
         self.assertIn("https://api.osv.dev/v1/query", self.block)
         self.assertIn('"name": "torch"', self.block)
         self.assertIn('"-m", "pip_audit"', self.block)
+
+    def test_lock_is_checked_before_audit(self):
+        self.assertIn("python -X utf8 scripts/check_lock.py", self.block)
+        self.assertLess(self.block.index("scripts/check_lock.py"),
+                        self.block.index("Install pip-audit"))
 
 
 class TestRotateTokenRequirements(unittest.TestCase):
@@ -102,6 +116,9 @@ class TestTestsWorkflowSync(unittest.TestCase):
         self.assertRegex(TESTS, r"(?m)^\s+cache: \"?pip\"?$")
         self.assertIn("cache-dependency-path: requirements.txt", TESTS)
 
+    def test_lock_check_step_present(self):
+        self.assertIn("scripts/check_lock.py", TESTS)
+
     def test_docs_only_changes_ignored(self):
         self.assertIn('paths-ignore:', TESTS)
         self.assertIn('- "**.md"', TESTS)
@@ -112,7 +129,7 @@ class TestTestsWorkflowSync(unittest.TestCase):
 
     def test_test_pins_satisfy_requirements(self):
         reqs = _requirement_lines(REQS)
-        line = [l for l in TESTS.splitlines() if "pip install" in l and "requests==" in l]
+        line = [ln for ln in TESTS.splitlines() if "pip install" in ln and "requests==" in ln]
         self.assertEqual(len(line), 1)
         for token in re.findall(r'["\']([^"\']+)["\']', line[0]):
             if "==" not in token:

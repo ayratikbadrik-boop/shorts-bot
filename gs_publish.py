@@ -14,24 +14,29 @@
 # (shortVideo.* принимает только веб-токен), загрузка файла POST с
 # полем 'file', в publish добавлен license_agree=1.
 
-import json, mimetypes, os, re, time
+import json
+import os
+import re
+import time
 import requests
-from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MADE_FOR_KIDS
-from gs_env import env_int
+from gs_config import COMMUNITY_TOKEN, GROUP, TG, TG_CHAT, USER_TOKEN, V, YT_MADE_FOR_KIDS  # noqa: F401 (TG/TG_CHAT/YT_MADE_FOR_KIDS читаются реэкспортами лениво)
+from gs_settings import get_int, get_raw, get_secret, get_str
 from gs_redact import redact
+from gs_publish_tg import send_tg  # noqa: F401 (реэкспорт для внешних вызовов/патчей)
+from gs_publish_youtube import upload_youtube  # noqa: F401 (реэкспорт для внешних вызовов/патчей)
 
 # Способ публикации в VK:
 # "wall"   — пост на стене (по умолчанию);
 # "clip"   — Клипы; если VK откажет — автоматический переход в полуручной режим;
 # "manual" — сразу полуручной режим: бот грузит видео в раздел Видео группы,
 #            пост на стене публикует человек.
-VK_MODE = (os.environ.get("VK_MODE") or "wall").strip().lower()
+VK_MODE = (get_raw("VK_MODE") or "wall").strip().lower()
 
 
 def _env_int(name, default):
     # FIX: убраны кавычки/пробелы — как в gs_config._clean_env.
     # Раньше VK_PROCESSING_POLLS='"24"' парсился как дефолт с ложным WARN.
-    return env_int(
+    return get_int(
         name, default,
         on_invalid=lambda raw: print(f"{name}={raw!r} не int — использую {default}"),
     )
@@ -59,103 +64,6 @@ class PublishSkipped(RuntimeError):
 # повторные запросы VK с тем же мёртвым токеном не выполняются.
 _access_cache = {"token": None}
 _refresh_cache = {"token": None, "failed": False}
-
-
-def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
-    if not os.path.exists(path):
-        raise PublishSkipped(f"YouTube: файл {path} отсутствует")
-    from google.oauth2.credentials import Credentials
-    from googleapiclient.discovery import build
-    from googleapiclient.errors import HttpError
-    from googleapiclient.http import MediaFileUpload
-    rt = (os.environ.get("YT_REFRESH_TOKEN") or "").strip()
-    cid = (os.environ.get("YT_CLIENT_ID") or "").strip()
-    csec = (os.environ.get("YT_CLIENT_SECRET") or "").strip()
-    if not (rt and cid and csec):
-        raise PublishSkipped(
-            "YouTube: не заданы YT_REFRESH_TOKEN / YT_CLIENT_ID / YT_CLIENT_SECRET")
-    creds = Credentials(None, refresh_token=rt, client_id=cid, client_secret=csec,
-                        token_uri="https://oauth2.googleapis.com/token")
-    yt = build("youtube", "v3", credentials=creds)
-    is_en = lang == "en"
-    base = (["facts for kids", "kids learning", "education", "shorts"]
-            if is_en else ["детям", "познавательное", "факты", "для детей"])
-    tags = list(base)
-    for t in (tags_str or "").split():
-        t = t.lstrip("#").lower()
-        if t and t not in tags:
-            tags.append(t)
-    MAX_TAGS_LEN = 500
-    total = 0
-    truncated = []
-    for t in tags:
-        add = len(t) + 1
-        if total + add > MAX_TAGS_LEN:
-            print(f"YouTube: теги обрезаны до лимита {MAX_TAGS_LEN} символов")
-            break
-        truncated.append(t)
-        total += add
-    tags = truncated
-    lang_code = "en" if is_en else "ru"
-    # num_retries=0 на videos.insert: это неидемпотентный POST. Если клиент
-    # повторит после потерянного 200, YouTube создаст ДУБЛЬ видео. Один явный
-    # фейл лучше тихого дубля — следующий прогон опубликует снова.
-    #
-    # FIX: uploadLimitExceeded / quotaExceeded — это НЕ ошибка кода, а
-    # лимит YouTube (~10 видео/сутки для неверифицированных каналов, или
-    # исчерпанная дневная квота API). Раньше это падало с HttpError 400,
-    # попадало в failures и давало «частичный успех» в логе. Теперь
-    # превращаем в PublishSkipped — _try_publish в generate_short.py
-    # трактует его как «пропущено, не ошибка». Ролик всё равно выйдет
-    # в VK/Telegram, а job останется зелёным.
-    try:
-        resp = yt.videos().insert(part="snippet,status",
-            body={"snippet": {"title": title[:95], "description": desc[:4900], "tags": tags,
-                              "categoryId": "27", "defaultLanguage": lang_code,
-                              "defaultAudioLanguage": lang_code},
-                  "status": {"privacyStatus": "public",
-                              "selfDeclaredMadeForKids": YT_MADE_FOR_KIDS}},
-            media_body=MediaFileUpload(path, chunksize=8 * 1024 * 1024,
-                                       resumable=True)).execute(num_retries=0)
-    except HttpError as e:
-        # HttpError 400 от videos.insert может быть по разным причинам.
-        # Лимит загрузок/квоты определяем по reason в теле ответа или
-        # по тексту ошибки. Если это не лимит — пробрасываем дальше.
-        err_str = str(e)
-        reasons = []
-        try:
-            for d in (getattr(e, "error_details", None) or []):
-                r = (d.get("reason") if isinstance(d, dict) else None)
-                if r:
-                    reasons.append(r)
-        except Exception:
-            pass
-        if any(r in ("uploadLimitExceeded", "quotaExceeded") for r in reasons) \
-                or "uploadLimitExceeded" in err_str \
-                or "exceeded the number of videos" in err_str \
-                or "quotaExceeded" in err_str \
-                or "exceeded your quota" in err_str.lower():
-            raise PublishSkipped(
-                "YouTube: дневной лимит загрузок/квоты исчерпан — "
-                "пропускаю (ролик выйдет в VK/Telegram). "
-                "Лимит YouTube: ~10 видео/сутки для неверифицированных каналов. "
-                "Уменьшите число cron-запусков в workflow или верифицируйте канал."
-            ) from None
-        raise
-    vid = (resp or {}).get("id")
-    if not vid:
-        raise RuntimeError("YouTube: в ответе нет id видео")
-    print(f"YouTube: https://youtu.be/{vid}")
-    if thumb_path and os.path.exists(thumb_path):
-        try:
-            mime, _ = mimetypes.guess_type(thumb_path)
-            if mime not in ("image/jpeg", "image/png"):
-                mime = "image/jpeg"
-            yt.thumbnails().set(videoId=vid,
-                media_body=MediaFileUpload(thumb_path, mimetype=mime)).execute(num_retries=3)
-            print("YouTube: обложка установлена")
-        except Exception as e:
-            print(f"YouTube: обложка не установилась ({redact(str(e))[:140]})")
 
 
 def vk_api(method, token, **p):
@@ -212,11 +120,11 @@ def vk_refresh_user_token():
         # Refresh в этом прогоне уже провалился — повторный запрос с тем
         # же мёртвым токеном даст тот же отказ, а VK видит лишнюю попытку.
         return None
-    rt = _refresh_cache["token"] or (os.environ.get("VK_USER_REFRESH") or "").strip()
+    rt = _refresh_cache["token"] or get_secret("VK_USER_REFRESH")
     if not rt:
         print("VK: VK_USER_REFRESH не задан — используем VK_USER_TOKEN как есть")
         return None
-    client_id = (os.environ.get("VK_CLIENT_ID") or "54959094").strip()
+    client_id = get_str("VK_CLIENT_ID", "54959094")
     try:
         r = requests.post("https://id.vk.com/oauth2/auth", data={
             "grant_type": "refresh_token",
@@ -243,7 +151,7 @@ def vk_refresh_user_token():
     new_rt = j.get("refresh_token")
     if new_rt and new_rt != rt:
         _refresh_cache["token"] = new_rt
-        out = os.environ.get("VK_NEW_REFRESH_FILE") or "vk_new_refresh.txt"
+        out = get_str("VK_NEW_REFRESH_FILE") or "vk_new_refresh.txt"
         try:
             # 0600: файл содержит одноразовый refresh, права должны быть
             # такими же строгими, как у ssh-ключа.
@@ -431,7 +339,7 @@ def publish_vk(path, title, desc):
                 r = requests.post(save["upload_url"], files={"video_file": f}, timeout=900)
         except requests.RequestException as e:
             raise VkAmbiguous(
-                f"VK: сеть во время загрузки ({type(e).__name__}) — статус неизвестен")
+                f"VK: сеть во время загрузки ({type(e).__name__}) — статус неизвестен") from e
         if r.status_code >= 500:
             raise VkAmbiguous(f"VK: загрузка {r.status_code} — статус неизвестен")
         try:
@@ -442,7 +350,7 @@ def publish_vk(path, title, desc):
         try:
             j = r.json()
         except ValueError:
-            raise VkAmbiguous("VK: загрузка вернула не JSON")
+            raise VkAmbiguous("VK: загрузка вернула не JSON") from None
         if isinstance(j, dict) and j.get("error"):
             raise VkAmbiguous(f"VK: загрузка не удалась: {redact(str(j))[:300]}")
         video_id = save.get("video_id") or (j.get("video_id") if isinstance(j, dict) else None)
@@ -525,14 +433,13 @@ def publish_vk(path, title, desc):
         raise
     except (RuntimeError, requests.RequestException) as e:
         if isinstance(e, requests.RequestException) and upload_started:
-            raise VkAmbiguous("VK: сеть во время загрузки — статус неизвестен")
+            raise VkAmbiguous("VK: сеть во время загрузки — статус неизвестен") from e
         print(f"VK: wallpost=1 не удался ({redact(str(e))[:120]}) — перехожу к ручной публикации")
 
     try:
         upload_started = False
         save = _save(False)
         video_id = _upload(save)
-        save_token = save.get("_tok") or COMMUNITY_TOKEN
     except VkAmbiguous:
         raise
     except RuntimeError as e:
@@ -541,9 +448,9 @@ def publish_vk(path, title, desc):
                 "VK: video.save не удался ни одним токеном (error 15) — "
                 "проверьте, что пользовательский токен имеет право video") from None
         raise
-    except requests.RequestException as e:
+    except requests.RequestException:
         if upload_started:
-            raise VkAmbiguous("VK: сеть во время загрузки — статус неизвестен")
+            raise VkAmbiguous("VK: сеть во время загрузки — статус неизвестен") from None
         raise
 
     # Ждём обработки ПЕРЕД постом — именно её не хватало в прошлый раз.
@@ -610,7 +517,7 @@ def publish_vk(path, title, desc):
 
     last_err = None
     pid = None
-    if (os.environ.get("VK_DEBUG_NO_ATTACH") or "").strip().lower() in (
+    if (get_raw("VK_DEBUG_NO_ATTACH") or "").strip().lower() in (
             "1", "true", "yes"):
         # Флаг остался в GitHub Variables, но публиковать пост без видео —
         # значит терять ролик и засчитывать его как успешный. Игнорируем.
@@ -935,55 +842,3 @@ def publish_vk_clip(path, title, desc, manual_fallback=True):
               f"https://vk.com/wall-{GROUP}_{video_id}")
     else:
         print("VK clip: клип опубликован в Клипах (пост на стене сделает publish_vk)")
-
-
-def send_tg(path, caption):
-    if not (TG and TG_CHAT):
-        raise RuntimeError("Telegram: не заданы TG_BOT_TOKEN или TG_CHAT_ID")
-    size_mb = os.path.getsize(path) / 1024 / 1024
-    if size_mb > 50:
-        raise PublishSkipped(f"Telegram: файл {size_mb:.1f} МБ > 50 МБ")
-    r = None
-    for attempt in range(4):
-        try:
-            with open(path, "rb") as f:
-                r = requests.post(f"https://api.telegram.org/bot{TG}/sendVideo",
-                                  data={"chat_id": TG_CHAT, "caption": caption[:1000]},
-                                  files={"video": f}, timeout=900)
-            if r.status_code == 429:
-                try:
-                    wait = int((r.json().get("parameters") or {}).get("retry_after", 5))
-                except (ValueError, TypeError):
-                    wait = 5
-                print(f"Telegram: 429, ждём {min(wait, 30)} с...")
-                time.sleep(min(wait, 30))
-                continue
-            if r.status_code >= 500:
-                # 5xx — перегрузка TG, ретраим с паузой. Один и тот же
-                # файл повторно не проблема: TG отвечает 5xx до приёма.
-                if attempt == 3:
-                    break
-                print(f"Telegram: HTTP {r.status_code} ({attempt + 1}/4), ждём 5 с...")
-                time.sleep(5)
-                continue
-            break
-        except requests.RequestException as e:
-            if attempt == 3:
-                raise RuntimeError(f"Telegram: сеть — {type(e).__name__}") from None
-            print(f"Telegram: сеть моргнула ({attempt + 1}/4), ждём 5 с...")
-            time.sleep(5)
-    if r is None:
-        raise RuntimeError("Telegram: запрос не выполнился")
-    if r.status_code != 200:
-        try:
-            desc = (r.json().get("description") or "")[:300]
-        except ValueError:
-            desc = ""
-        raise RuntimeError(f"Telegram: HTTP {r.status_code}" + (f" — {desc}" if desc else "")) from None
-    try:
-        j = r.json()
-    except ValueError:
-        raise RuntimeError("Telegram: ответ не JSON")
-    res = j.get("result") or {}
-    if not j.get("ok") or not (res.get("video") or res.get("document")):
-        raise RuntimeError(f"Telegram: {redact(str(j))[:300]}")

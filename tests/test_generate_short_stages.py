@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 import contextlib
 import io
+import json
 import os
+import shutil
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -63,8 +66,18 @@ def _publish_patches(**overrides):
         "VK_MODE": "wall",
     }
     defaults.update(overrides)
-    with _patch_generate_short(defaults) as patched:
-        yield patched
+    # Манифест прогона (runs/<run_id>/manifest.json) пишется в _stage_publish:
+    # уводим runs/ во временную папку, чтобы тесты не сорили в репозитории.
+    runs_tmp = tempfile.mkdtemp(prefix="gs-stage-runs-")
+    try:
+        with _patch_generate_short(defaults) as patched:
+            with _patch_generate_short(
+                {"gs_cache.RUNS_DIR": Path(runs_tmp)}
+            ) as patched_runs:
+                patched.update(patched_runs)
+                yield patched
+    finally:
+        shutil.rmtree(runs_tmp, ignore_errors=True)
 
 
 class TestCheckSecrets(unittest.TestCase):
@@ -685,7 +698,8 @@ class TestStageEnglish(unittest.TestCase):
         en_out = str(Path("/fake/runs") / "short_en.mp4")
         with _patch_generate_short({
             "make_scenes_en": mock.Mock(return_value=[{"text": "One"}]),
-            "time.time": mock.Mock(side_effect=[1000.0, 1000.0]),
+            # 3-й вызов — _enter_stage(st, "render_en") перед рендером.
+            "time.time": mock.Mock(side_effect=[1000.0, 1000.0, 1000.0]),
             "tempfile": mock.MagicMock(),
             "make_clip": mock.Mock(return_value=en_clip),
             "run_dir": mock.Mock(return_value=Path("/fake/runs")),
@@ -894,6 +908,7 @@ class TestMainIntegration(unittest.TestCase):
             "tempfile": mock.MagicMock(),
             "mark_failed": mock.Mock(),
             "notify_failure": mock.Mock(),
+            "_write_run_summary": mock.Mock(),
         }
         defaults.update(overrides)
         return _patch_generate_short(defaults)
@@ -965,6 +980,7 @@ class TestMainIntegration(unittest.TestCase):
             **{
                 "_pipeline_budget_sec": mock.Mock(return_value=1800),
                 "time.time": mock.Mock(return_value=100.0),
+                "time.sleep": mock.Mock(),
                 "_stage_images": stage_images,
                 "_stage_animate": mock.Mock(),
                 "_stage_clips": mock.Mock(),
@@ -979,7 +995,10 @@ class TestMainIntegration(unittest.TestCase):
             p["tempfile"].mkdtemp.return_value = "/fake/tmp_ru"
             rc = generate_short.main()
         self.assertEqual(rc, 1)
-        stage_images.assert_called_once()
+        # STAGE_RETRIES по умолчанию = 1: RuntimeError("img fail") ретраибелен,
+        # поэтому стадия вызывается дважды (первая попытка + один повтор).
+        self.assertEqual(stage_images.call_count, 2)
+        p["time.sleep"].assert_called_once_with(5.0)
         st = stage_images.call_args.args[0]
         self.assertEqual(st.topic, "Тема")
         self.assertEqual(st.scenes, [{"text": "Кадр"}])
@@ -1101,6 +1120,152 @@ class TestMainIntegration(unittest.TestCase):
         )
 
 
+    def _fake_tempfile(self):
+        # mkstemp настоящий (нужен атомарной записи сводки), mkdtemp — мок.
+        fake_tf = mock.MagicMock()
+        fake_tf.mkstemp = tempfile.mkstemp
+        return fake_tf
+
+    def test_script_stage_writes_run_summary(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "run_summary.json")
+            with self._base_patches(
+                    tempfile=self._fake_tempfile(),
+                    _write_run_summary=generate_short._write_run_summary
+            ), contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.dict(os.environ, {"RUN_SUMMARY_PATH": path}):
+                rc = generate_short.main(stage="script")
+                self.assertEqual(sorted(os.listdir(td)), ["run_summary.json"])
+            self.assertEqual(rc, 0)
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["topic"], "Тема")
+        self.assertEqual(data["stage"], "script")
+        self.assertEqual(data["exit_code"], 0)
+        self.assertTrue(data["run_id"])
+        self.assertTrue(data["timestamp"].endswith("+00:00"))
+        self.assertEqual(data["platforms"], [])
+        self.assertEqual(data["publication_results"], {})
+        self.assertIsNone(data["error"])
+        self.assertIsNone(data["video_duration_sec"])
+
+    def test_script_failure_writes_failed_summary(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "run_summary.json")
+            with self._base_patches(
+                    make_scenes=mock.Mock(side_effect=RuntimeError("boom")),
+                    tempfile=self._fake_tempfile(),
+                    _write_run_summary=generate_short._write_run_summary,
+            ), contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.dict(os.environ, {"RUN_SUMMARY_PATH": path}):
+                rc = generate_short.main()
+            self.assertEqual(rc, 1)
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        self.assertEqual(data["status"], "failed")
+        self.assertEqual(data["stage"], "script")
+        self.assertEqual(data["exit_code"], 1)
+        self.assertEqual(data["error"], "boom")
+
+    def test_summary_write_error_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as td:
+            blocker = os.path.join(td, "blocker")
+            with open(blocker, "w", encoding="utf-8") as fh:
+                fh.write("x")
+            path = os.path.join(blocker, "run_summary.json")
+            with mock.patch.dict(os.environ, {"RUN_SUMMARY_PATH": path}):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    generate_short._write_run_summary({"run_id": "r1"})
+        self.assertIn("[summary] не удалось записать", buf.getvalue())
+        self.assertIn("run_summary.json", buf.getvalue())
+
+    def test_partial_failure_summary_lists_platforms(self):
+        clip_ru = _FakeClip()
+        clip_ru.duration = 12.5
+        clip_en = _FakeClip()
+        holder = {}
+
+        def fake_images(st):
+            holder["st"] = st
+            st.items_ru = []
+
+        def fake_clips(st):
+            st.clips = [clip_ru]
+
+        def fake_english(st, plan):
+            st.tmp_en = "/fake/tmp_en"
+            st.clips_en = [clip_en]
+            st.youtube_ready = True
+
+        def fake_publish(st, plan):
+            st.published_any = True
+            st.publication_results = {
+                "youtube": "ok", "vk": "failed", "telegram": "manual",
+            }
+            st.failures = ["VK: HTTP 500"]
+            st.manual_publications = ["Telegram"]
+
+        plan = generate_short._PlatformPlan(
+            yt_env=True,
+            yt_ready=True,
+            platforms={"youtube", "vk"},
+            en_wanted=True,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "summary.json")
+            with self._base_patches(
+                tempfile=self._fake_tempfile(),
+                _write_run_summary=generate_short._write_run_summary,
+                **{
+                    "_pipeline_budget_sec": mock.Mock(return_value=1800),
+                    "_stage_images": mock.Mock(side_effect=fake_images),
+                    "_stage_animate": mock.Mock(),
+                    "_stage_clips": mock.Mock(side_effect=fake_clips),
+                    "_stage_render_ru": mock.Mock(),
+                    "_plan_platforms": mock.Mock(return_value=plan),
+                    "_stage_english": mock.Mock(side_effect=fake_english),
+                    "_stage_thumbnails": mock.Mock(),
+                    "_stage_publish": mock.Mock(side_effect=fake_publish),
+                    "_cleanup_output_videos": mock.Mock(),
+                    "shutil.rmtree": mock.Mock(),
+                    "KEEP_TMP": False,
+                    "notify_manual": mock.Mock(),
+                    "save_used_topic": mock.Mock(),
+                }
+            ) as p, contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.dict(os.environ, {"RUN_SUMMARY_PATH": path}):
+                p["tempfile"].mkdtemp.return_value = "/fake/tmp_ru"
+                rc = generate_short.main()
+                self.assertEqual(sorted(os.listdir(td)), ["summary.json"])
+            self.assertEqual(rc, 0)
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        st = holder["st"]
+        self.assertEqual(data["status"], "partial")
+        self.assertEqual(data["run_id"], st.run_id)
+        self.assertEqual(data["exit_code"], 0)
+        self.assertEqual(data["topic"], "Тема")
+        self.assertEqual(data["publication_results"], {
+            "youtube": "ok", "vk": "failed", "telegram": "manual",
+        })
+        self.assertEqual(data["video_duration_sec"], 12.5)
+        self.assertEqual(data["manual"], ["Telegram"])
+        self.assertEqual(data["failures"], ["VK: HTTP 500"])
+        self.assertIsNone(data["error"])
+        by_platform = {e["platform"]: e for e in data["platforms"]}
+        self.assertEqual(by_platform["youtube"]["status"], "ok")
+        self.assertIsNone(by_platform["youtube"]["url"])
+        self.assertEqual(by_platform["vk"]["status"], "failed")
+        self.assertEqual(by_platform["vk"]["error"], "HTTP 500")
+        self.assertEqual(by_platform["telegram"]["status"], "manual")
+        self.assertTrue(by_platform["telegram"]["manual"])
+        self.assertIn("render_ru", data["stage_durations_sec"])
+        self.assertIn("publish", data["stage_durations_sec"])
+        self.assertGreaterEqual(data["duration_sec"], 0)
+
+
 class TestCliStagePublish(unittest.TestCase):
     def test_stage_publish_parses(self):
         args = generate_short._build_parser().parse_args(["--stage", "publish"])
@@ -1111,13 +1276,16 @@ class TestCliStagePublish(unittest.TestCase):
         args = generate_short._build_parser().parse_args([])
         self.assertEqual(args.stage, "all")
 
-    def test_stage_help_explains_publish_is_full_run(self):
+    def test_stage_help_explains_publish_is_manifest_only(self):
+        # publish больше не «полный прогон + публикация»: это publish-only
+        # из runs/<run_id>/manifest.json (ROADMAP Фаза 1).
         help_text = generate_short._build_parser().format_help()
         flat = " ".join(help_text.split())
         self.assertIn("all — полный прогон (по умолчанию)", flat)
         self.assertIn("script — останов после сценария", flat)
         self.assertIn(
-            "publish — полный прогон + публикация (публикация не отдельная стадия)",
+            "publish — только публикация из runs/<run_id>/manifest.json без "
+            "генерации и рендера (--run-id <id>, иначе самый свежий прогон)",
             flat,
         )
 

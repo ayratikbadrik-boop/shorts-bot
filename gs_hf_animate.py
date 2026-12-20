@@ -63,7 +63,6 @@
 # ретрай на цикл upload → call_generate; дедлайн между попытками.
 
 import base64
-import json
 import logging
 import os
 import shutil
@@ -74,9 +73,29 @@ from collections import OrderedDict
 from typing import Optional
 from urllib.parse import urlparse
 
-import httpx
-from gs_http import GradioTransport
 from gs_redact import redact
+from gs_settings import get_raw, get_secret
+import gs_hf_common as _hf_common
+from gs_gradio_client import (  # noqa: F401  (реэкспорт: gs_hf_animate.GradioHttpClient)
+    GradioHttpClient,
+    HFQuotaExhausted,
+    _clamp,
+    _env_bool,
+    _env_float,
+    _env_int,
+    _mime_for,
+)
+from gs_hf_common import (  # noqa: F401  (реэкспорт для патчей тестов)
+    _ALLOWED_DOWNLOAD_HOSTS,
+    _ALLOWED_DOWNLOAD_SUFFIXES,
+    _QUOTA_MARKERS,
+    _SafeRedirectHandler,
+    _is_allowed_download_url,
+    _is_quota_error,
+    _mask,
+    _space_base_url,
+    _space_hosts,
+)
 
 log = logging.getLogger(__name__)
 
@@ -97,15 +116,6 @@ _DEAD_STREAK = 2
 # нужен намёк на движение — иначе клип почти не двигается.
 _MOTION_TAIL = ", gentle cartoon animation, subtle movement"
 
-# Однозначные маркеры исчерпания квоты. Общее "exceeded" не берём —
-# оно ложно срабатывает на "rate limit exceeded", "timeout exceeded" и т.п.
-_QUOTA_MARKERS = (
-    "exceeded your gpu quota",
-    "gpu quota",
-    "quota exceeded",
-    "out of gpu",
-    "out of gpu capacity",
-)
 
 _MP4_MAGIC = b"ftyp"
 
@@ -113,26 +123,12 @@ _MP4_MAGIC = b"ftyp"
 # на долгоживущий процесс и повторные прогоны с теми же промтами.
 _PROMPT_EN_CACHE_MAX = 500
 
-# SSE read-таймаут: ZeroGPU-очередь может молчать минутами до выделения GPU,
-# короткий read рвёт поток. 120 с — компромисс между отзывчивостью на
-# реальный обрыв и ожиданием очереди.
-_SSE_READ_TIMEOUT = 120.0
-
-_MIME_BY_EXT = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".bmp": "image/bmp",
-}
 
 
 class HFAnimSkipped(Exception):
     """Оживление пропускается (нет токена, Space выключен, ошибка формата)."""
 
 
-class HFQuotaExhausted(Exception):
-    """Дневная квота ZeroGPU исчерпана."""
 
 
 # ------------------------------------------------------------- промты EN
@@ -177,44 +173,6 @@ def _en_prompt(prompt: str) -> str:
 
 # ---------------------------------------------------------------- env
 
-def _env_float(name, default):
-    from gs_env import env_float
-    return env_float(
-        name, default,
-        on_invalid=lambda raw: log.warning(
-            "%s=%r не число — использую %s", name, raw, default),
-    )
-
-
-def _env_int(name, default):
-    from gs_env import env_int
-    return env_int(
-        name, default,
-        on_invalid=lambda raw: log.warning(
-            "%s=%r не число — использую %s", name, raw, default),
-    )
-
-
-def _env_bool(name, default=False):
-    from gs_env import env_bool
-    return env_bool(
-        name, default,
-        on_invalid=lambda raw: log.warning(
-            "%s=%r не bool — использую %s", name, raw, default),
-    )
-
-
-def _clamp(v, lo, hi):
-    return max(lo, min(hi, v))
-
-
-def _mask(s: str, token: str) -> str:
-    return s.replace(token, "***") if token and token in s else s
-
-
-def _is_quota_error(msg: str) -> bool:
-    low = (msg or "").lower()
-    return any(m in low for m in _QUOTA_MARKERS)
 
 
 def _is_valid_mp4(path: str) -> bool:
@@ -234,44 +192,11 @@ def _spaces_list() -> list:
     Битые элементы (не owner/name) логируются и пропускаются. Если
     валидных нет, но в env было что-то кроме off/none — HFAnimSkipped.
     """
-    raw = os.getenv("HF_I2V_SPACE")
-    if raw is None:
-        raw = _DEFAULT_SPACES
-    cleaned = raw.strip().strip('"').strip("'")
-    if cleaned.lower() in ("off", "no", "0", "false", "none"):
-        return []
-    parts = []
-    for s in cleaned.split(","):
-        s = s.strip()
-        if not s:
-            continue
-        if len(s.split("/")) != 2 or not all(s.split("/")):
-            log.warning("HF_I2V_SPACE: элемент не owner/name — пропускаю: %r", s)
-            continue
-        parts.append(s)
-    if not parts and cleaned:
-        raise HFAnimSkipped(
-            f"HF_I2V_SPACE={raw!r} — нет валидных элементов (owner/name)"
-        )
-    return parts
-
-
-def _space_base_url(space: str) -> str:
-    """owner/name → https://owner-name.hf.space"""
-    return f"https://{space.replace('/', '-')}.hf.space"
-
-
-def _space_hosts(spaces) -> set:
-    """Хосты Space (owner-name.hf.space) из списка owner/name."""
-    hosts = set()
-    for space in spaces:
-        try:
-            host = (urlparse(_space_base_url(space)).hostname or "").lower().rstrip(".")
-        except Exception:
-            continue
-        if host:
-            hosts.add(host)
-    return hosts
+    return _hf_common._spaces_list(
+        "HF_I2V_SPACE", _DEFAULT_SPACES, HFAnimSkipped,
+        validator=lambda s: len(s.split("/")) == 2 and all(s.split("/")),
+        strip_item_quotes=False,
+    )
 
 
 def _trusted_download_hosts() -> set:
@@ -284,300 +209,17 @@ def _trusted_download_hosts() -> set:
     нет — токен не отправляется.
     """
     try:
-        return _space_hosts(_spaces_list())
+        return _hf_common._trusted_download_hosts(_spaces_list())
     except Exception as e:
         log.warning("HF: не удалось определить доверенные хосты Space (%s)", e)
         return set()
 
 
-def _mime_for(path: str) -> str:
-    ext = os.path.splitext(path)[1].lower()
-    return _MIME_BY_EXT.get(ext, "image/png")
-
-
-# ------------------------------------------------- HTTP-клиент Gradio API
-
-class GradioHttpClient:
-    """Клиент Gradio 5.x REST API с автоопределением сигнатуры.
-
-    При создании читает /gradio_api/info Space и выбирает эндпоинт
-    (generate / generate_video / любой с параметром-картинкой).
-    Порядок и значения параметров собираются из объявленной схемы,
-    поэтому Hunyuan и Wan2.2 работают одним кодом.
-    """
-
-    def __init__(self, space: str, token: str, timeout: float = 120.0):
-        # HTTP-транспорт общий с картинками — gs_http.GradioTransport.
-        self.transport = GradioTransport(
-            space, token, timeout,
-            base_url=_space_base_url(space),
-            follow_redirects=True,
-        )
-        self.base_url = self.transport.base_url
-        self.token = token
-        self.timeout = timeout
-        self.headers = self.transport.headers
-        self._client = self.transport._client
-        self.endpoint = None       # например "/generate" или "/generate_video"
-        self._schema = []          # [{"name": ..., "default": ...}, ...]
-        self._load_schema()
-
-    def close(self):
-        self.transport.close()
-
-    # ------------------------------------------------------ introspection
-
-    def _load_schema(self):
-        info = self.transport.fetch_info()
-        if not info:
-            raise RuntimeError(
-                f"Space не отдал /gradio_api/info — возможно, ещё строится"
-            )
-        named = info.get("named_endpoints") or {}
-        if not named:
-            raise RuntimeError("Space не отдал named_endpoints")
-
-        names = list(named.keys())
-        picked = None
-        for pref in ("generate_video", "generate"):
-            for n in names:
-                if n.lstrip("/").rstrip("/") == pref:
-                    picked = n
-                    break
-            if picked:
-                break
-        if not picked:
-            for n in names:
-                params = [
-                    (p.get("parameter_name") or "").lower()
-                    for p in named[n].get("parameters", [])
-                ]
-                if any("image" in p for p in params):
-                    picked = n
-                    break
-        if not picked:
-            raise RuntimeError(f"Не нашёл эндпоинт с картинкой среди {names}")
-
-        self.endpoint = picked
-        self._schema = [
-            {
-                "name": p.get("parameter_name") or "",
-                "default": p.get("parameter_default"),
-            }
-            for p in named[picked].get("parameters", [])
-        ]
-        log.info(
-            "HF: сигнатура %s → %s (%s)",
-            self.base_url,
-            picked,
-            ", ".join(s["name"] for s in self._schema),
-        )
-
-    # ---------------------------------------------------------- upload
-
-    def upload_file(self, img_path: str) -> dict:
-        """Загрузить файл в Space через /gradio_api/upload → FileData."""
-        url = f"{self.base_url}/gradio_api/upload"
-        with open(img_path, "rb") as f:
-            files = {
-                "files": (os.path.basename(img_path), f, _mime_for(img_path)),
-            }
-            r = self._client.post(url, files=files)
-        r.raise_for_status()
-        try:
-            payload = r.json()
-        except json.JSONDecodeError as e:
-            raise RuntimeError(
-                f"upload: не JSON в ответе ({r.status_code}): {redact(r.text[:200])}"
-            ) from e
-        if not isinstance(payload, list) or not payload:
-            raise RuntimeError(f"upload: неожиданный ответ: {payload!r}")
-        return {
-            "path": payload[0],
-            "meta": {"_type": "gradio.FileData"},
-        }
-
-    # ---------------------------------------------------------- call
-
-    def _value_for(self, name: str, default, params: dict):
-        """Значение одного параметра по его имени в схеме Space."""
-        n = (name or "").lower()
-        # image-параметр: не путать с negative_image / mask_image
-        if "image" in n and "negative" not in n and "mask" not in n:
-            return params["input_image"]
-        if "prompt" in n:
-            if "negative" in n:
-                return params.get("negative_prompt", default or "")
-            return params["prompt"]
-        if "duration" in n:
-            v = _env_float("HF_I2V_DURATION", default if default else 5.0)
-            return _clamp(float(v), 0.5, 5.0)
-        if n == "length" or "video_length" in n or "num_frames" in n:
-            v = _env_int("HF_LENGTH", default if default else 61)
-            return _clamp(int(v), 1, 129)
-        if "steps" in n:
-            return _env_int("HF_STEPS", default if default is not None else 6)
-        if "seed" in n:
-            if "random" in n:
-                return params.get("randomize_seed", default if default is not None else True)
-            return _env_int("HF_SEED", default if default is not None else -1)
-        if "rewrite" in n:
-            return _env_bool("HF_DO_REWRITE", default if isinstance(default, bool) else True)
-        if "shift" in n:
-            return _env_float("HF_SHIFT", default if default else 5.0)
-        if "guidance" in n:
-            if n.endswith("2") or "_2" in n:
-                return _env_float("HF_GUIDANCE_2", default if default else 3.5)
-            return _env_float("HF_GUIDANCE", default if default is not None else 1.0)
-        # Неизвестный параметр — берём дефолт из схемы Space.
-        return default
-
-    def call_generate(self, deadline_ts: float, **params):
-        """Запустить выбранный эндпоинт и дождаться результата через SSE.
-
-        Возвращает video_ref (str/FileData).
-        HFQuotaExhausted при исчерпании квоты.
-        RuntimeError при прочих ошибках / таймауте / error-событии.
-        """
-        data = [self._value_for(s["name"], s.get("default"), params)
-                for s in self._schema]
-
-        url = f"{self.base_url}/gradio_api/call/{self.endpoint.strip('/')}"
-        try:
-            r = self.transport.submit(self.endpoint, data, deadline_ts)
-            r.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            body = e.response.text[:500]
-            if _is_quota_error(body):
-                raise HFQuotaExhausted(f"quota: {body}") from e
-            raise RuntimeError(
-                f"POST {url} → {e.response.status_code}: {body}"
-            ) from e
-        except RuntimeError:
-            raise
-        except Exception as e:
-            raise RuntimeError(f"POST {url} failed: {e}") from e
-
-        try:
-            resp_json = r.json()
-        except json.JSONDecodeError as e:
-            raise RuntimeError(
-                f"POST {url}: не JSON в ответе: {redact(r.text[:200])}"
-            ) from e
-
-        event_id = resp_json.get("event_id")
-        if not event_id:
-            raise RuntimeError(f"Нет event_id в ответе: {resp_json}")
-
-        result_url = f"{url}/{event_id}"
-
-        # v12: read-таймаут 120 с (ZeroGPU-очередь может молчать дольше 30 с);
-        # общий транспорт урезает его остатком дедлайна сцены.
-        try:
-            for current_event, payload in self.transport.stream_events(
-                    result_url, deadline_ts, read_timeout=_SSE_READ_TIMEOUT):
-                if payload is None:
-                    if current_event == "error":
-                        log.warning(
-                            "HF: SSE event=error (поток %s)", event_id
-                        )
-                    continue
-
-                if payload == "[DONE]":
-                    break
-
-                if payload == "" or payload == "null":
-                    continue
-
-                try:
-                    parsed = json.loads(payload)
-                except json.JSONDecodeError:
-                    if current_event == "error":
-                        raise RuntimeError(
-                            f"SSE error: {payload[:300]}"
-                        )
-                    continue
-
-                if current_event == "error":
-                    if isinstance(parsed, dict) and "error" in parsed:
-                        msg = str(parsed["error"])
-                    else:
-                        msg = str(parsed)
-                    if _is_quota_error(msg):
-                        raise HFQuotaExhausted(msg[:300])
-                    raise RuntimeError(f"SSE error: {msg[:300]}")
-
-                # R1: complete-событие: у Hunyuan это [video_ref, prompt],
-                # у Wan — [FileData, seed]; нужно [0]. Служебные события
-                # generating/heartbeat (в т.ч. list-прогресс) без
-                # current_event == "complete" результатом НЕ считаем.
-                if current_event == "complete":
-                    if isinstance(parsed, list) and parsed:
-                        return parsed[0]
-                    if isinstance(parsed, dict):
-                        for key in ("video", "path", "url"):
-                            if key in parsed:
-                                return parsed[key]
-
-                if isinstance(parsed, dict) and "error" in parsed:
-                    msg = str(parsed["error"])
-                    if _is_quota_error(msg):
-                        raise HFQuotaExhausted(msg[:300])
-                    raise RuntimeError(f"SSE error: {msg[:300]}")
-
-        except (RuntimeError, HFQuotaExhausted):
-            raise
-        except httpx.HTTPStatusError as e:
-            body = e.response.text[:500]
-            if _is_quota_error(body):
-                raise HFQuotaExhausted(f"quota: {body}") from e
-            raise RuntimeError(
-                f"GET {result_url} → {e.response.status_code}: {body}"
-            ) from e
-        except httpx.ReadTimeout as e:
-            raise RuntimeError(
-                f"SSE: таймаут чтения (поток {event_id})"
-            ) from e
-
-        raise RuntimeError("SSE-поток завершился без результата")
-
 
 # ------------------------------------------------------------- download
 
-_ALLOWED_DOWNLOAD_SUFFIXES = (".hf.space", ".huggingface.co", ".hf.co")
-_ALLOWED_DOWNLOAD_HOSTS = ("huggingface.co", "hf.co")
 
 
-def _is_allowed_download_url(url: str) -> bool:
-    """Только https и только домены HF: ответ Space не должен уводить
-    запрос (вместе с HF_TOKEN) на произвольный хост или file://."""
-    try:
-        p = urlparse(url)
-    except Exception:
-        return False
-    if p.scheme != "https":
-        return False
-    host = (p.hostname or "").lower().rstrip(".")
-    if not host:
-        return False
-    return host in _ALLOWED_DOWNLOAD_HOSTS or any(
-        host.endswith(s) for s in _ALLOWED_DOWNLOAD_SUFFIXES)
-
-
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Не даёт редиректу увести Authorization на чужой хост."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _is_allowed_download_url(newurl):
-            raise urllib.error.HTTPError(
-                newurl, code, "redirect to disallowed host", headers, fp)
-        newreq = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if newreq is not None:
-            old_host = (urlparse(req.full_url).hostname or "").lower()
-            new_host = (urlparse(newurl).hostname or "").lower()
-            if old_host != new_host:
-                newreq.remove_header("Authorization")
-        return newreq
 
 
 _SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
@@ -772,7 +414,7 @@ def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
     if not spaces:
         raise HFAnimSkipped("HF_I2V_SPACE пуст или отключён")
 
-    token = (os.getenv("HF_TOKEN") or "").strip()
+    token = get_secret("HF_TOKEN")
     if not token:
         raise HFAnimSkipped("нет HF_TOKEN")
 
@@ -909,7 +551,7 @@ def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
 
 def _self_test_download_auth(verbose=True):
     """Локальная проверка: HF_TOKEN допустим только для хостов настроенных Space."""
-    old = os.environ.get("HF_I2V_SPACE")
+    old = get_raw("HF_I2V_SPACE")
     failures = []
     try:
         os.environ["HF_I2V_SPACE"] = "owner/name,Second/Other-Space"

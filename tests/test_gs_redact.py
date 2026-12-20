@@ -100,7 +100,7 @@ class TestRedact(unittest.TestCase):
             "xoxb-" + "123456789012-" + "AbCdEfGhIjKlMnOpQrStUvWx",
             jwt,
             "AIza" + "SyFakeKeyForTests0123456789_-abc",
-            f"token=abc123&xoxp-123456789012-AbCdEfGhIjKlMnOpQrStUvWx&q=1",
+            "token=abc123&xoxp-123456789012-AbCdEfGhIjKlMnOpQrStUvWx&q=1",
         ]
         for text in samples:
             with self.subTest(text=text[:32]):

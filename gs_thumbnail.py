@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import os, re
+import os
+import re
 from PIL import Image, ImageDraw, ImageEnhance
 from gs_api import _flux_safe
 from gs_captions import load_thumb_font, wrap_words

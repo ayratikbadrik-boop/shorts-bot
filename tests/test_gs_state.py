@@ -31,7 +31,7 @@ class TestState(unittest.TestCase):
         self.addCleanup(self._cleanup_state_files)
 
     def _cleanup_state_files(self):
-        for suffix in ("", ".corrupt", ".tmp"):
+        for suffix in ("", ".corrupt", ".tmp", ".lock"):
             try:
                 self.state_path.with_name(self.state_path.name + suffix).unlink(
                     missing_ok=True)
@@ -83,7 +83,7 @@ class TestPlatformPublications(unittest.TestCase):
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
-        for suffix in ("", ".corrupt", ".tmp"):
+        for suffix in ("", ".corrupt", ".tmp", ".lock"):
             try:
                 self.state_path.with_name(self.state_path.name + suffix).unlink(
                     missing_ok=True)

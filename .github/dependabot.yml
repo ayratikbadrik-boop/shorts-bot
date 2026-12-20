@@ -1,0 +1,55 @@
+# Dependabot: еженедельные PR на обновления Python-зависимостей и GitHub Actions.
+# Lock-файл requirements.lock перегенерируется вручную/в CI командой из его
+# заголовка (uv pip compile ...); Dependabot обновляет requirements.txt и
+# actions/* в .github/workflows.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Europe/Moscow"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "python"
+    commit-message:
+      prefix: "deps(python)"
+    groups:
+      python-minor-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # torch==2.2.2+cpu ставится с отдельного индекса
+      # https://download.pytorch.org/whl/cpu и проверяется вручную с silero_tts;
+      # Dependabot не умеет локальные версии +cpu.
+      - dependency-name: "torch"
+      # decorator==4.4.2 — ограничение moviepy 1.0.3 (<5); обновление только
+      # вместе с moviepy.
+      - dependency-name: "decorator"
+      # kaggle==1.8.4 — пин осознанный (семантика file_pattern), см. requirements.txt.
+      - dependency-name: "kaggle"
+      # still-motion==0.1.2 — молодой пакет, обновление только после проверки API.
+      - dependency-name: "still-motion"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Europe/Moscow"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "github-actions"
+    commit-message:
+      prefix: "deps(actions)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

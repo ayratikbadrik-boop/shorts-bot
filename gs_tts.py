@@ -1,7 +1,15 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import hashlib, json, os, re, shutil, subprocess, tempfile, time, wave
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import wave
 import numpy as np
 from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        SILERO_SPEAKER2, SILERO_SPEAKER2_EN, SILERO_SPEAKER_EN, SLOWDOWN,
@@ -10,6 +18,7 @@ from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        YANDEX_VOICE_RU2, _clean_env)
 from gs_utils import dialogue_lines
 from gs_redact import redact
+from gs_settings import get_bool, get_raw, get_str
 
 
 def slow_wav(path):
@@ -94,7 +103,7 @@ def get_silero(lang):
     # перезапуски процесса. Без явного set_dir torch кэширует в
     # ~/.cache/torch по умолчанию, что на CI теряется между джобами.
     try:
-        torch.hub.set_dir(os.getenv("TORCH_HOME") or
+        torch.hub.set_dir(get_raw("TORCH_HOME") or
                           os.path.join(os.path.expanduser("~"), ".cache", "torch"))
     except Exception:
         pass
@@ -165,11 +174,11 @@ def _write_timing(timing_path, raw, pause, lines, tease_after, tease_dur, wav_pa
 # Отключается через TTS_CACHE=0 (для отладки).
 
 def _tts_cache_enabled():
-    return (os.getenv("TTS_CACHE") or "1").strip().lower() not in ("0", "off", "no", "false")
+    return get_bool("TTS_CACHE", True)
 
 
 def _tts_cache_dir():
-    d = os.getenv("TTS_CACHE_DIR") or os.path.join("cache", "tts")
+    d = get_str("TTS_CACHE_DIR") or os.path.join("cache", "tts")
     try:
         os.makedirs(d, exist_ok=True)
     except OSError:

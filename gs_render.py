@@ -10,7 +10,10 @@
 # sidechaincompress. Без apad компрессор завершится по концу голоса
 # и музыкальный хвост отрежется.
 
-import os, shutil, subprocess, time
+import os
+import shutil
+import subprocess
+import time
 from PIL import Image
 from gs_imaging import cover_crop
 from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
@@ -19,6 +22,7 @@ from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS
                        RENDER_BUFSIZE, RENDER_CRF, RENDER_FPS, RENDER_MAXRATE,
                        VIEW_H, VIEW_W, WHOOSH_VOLUME, XF, ZOOM_AMOUNT)
 from gs_sound import make_music, make_pop, make_whoosh
+from gs_settings import get_raw
 
 _PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast",
             "medium", "slow", "slower", "veryslow"}
@@ -70,7 +74,7 @@ def _probe_audio_dur(path):
     return None
 
 
-RENDER_PRESET = (os.getenv("RENDER_PRESET") or "veryfast").strip().lower()
+RENDER_PRESET = (get_raw("RENDER_PRESET") or "veryfast").strip().lower()
 if RENDER_PRESET not in _PRESETS:
     print(f"RENDER_PRESET={RENDER_PRESET!r} неизвестен — использую veryfast")
     RENDER_PRESET = "veryfast"
@@ -81,7 +85,7 @@ def _run_ffmpeg(args, timeout=900, what="ffmpeg"):
     try:
         p = subprocess.run([ff] + list(args), capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"{what}: таймаут {timeout} с")
+        raise RuntimeError(f"{what}: таймаут {timeout} с") from None
     if p.returncode != 0:
         err = p.stderr.decode("utf-8", "ignore")[-600:]
         raise RuntimeError(f"{what} не удался: {err}")
@@ -117,21 +121,27 @@ def normalize_audio(path):
             capture_output=True, timeout=180)
     except subprocess.TimeoutExpired:
         print("loudnorm: таймаут 180 с — пропускаю нормализацию")
-        try: os.remove(out)
-        except OSError: pass
+        try:
+            os.remove(out)
+        except OSError:
+            pass
         return
     except Exception as e:
         print(f"loudnorm не удался ({str(e)[:80]})")
-        try: os.remove(out)
-        except OSError: pass
+        try:
+            os.remove(out)
+        except OSError:
+            pass
         return
     if p.returncode == 0 and os.path.exists(out):
         shutil.move(out, path)
         print("Звук: cleanup + выровнен до -14 LUFS")
     else:
         print(f"loudnorm не удался ({p.stderr.decode('utf-8', 'ignore')[-300:]})")
-        try: os.remove(out)
-        except OSError: pass
+        try:
+            os.remove(out)
+        except OSError:
+            pass
 
 
 def _render_scene(clip, path):
@@ -207,7 +217,7 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
     args = ["-y", "-loglevel", "error"]
     full_samples = int(total * 44100)
     voice_inputs = []
-    for c, s, d in zip(clips, starts, durs):
+    for c, s, d in zip(clips, starts, durs, strict=False):
         wav = getattr(c, "_wav_path", None)
         if not (wav and os.path.exists(wav)):
             continue
@@ -456,8 +466,10 @@ def assemble_and_render(clips, tmp, out_path):
             print(f"  сцена {i + 1}/{len(clips)} готова ({c.duration:.1f} с)")
         except Exception:
             for q in scene_files:
-                try: os.remove(q)
-                except OSError: pass
+                try:
+                    os.remove(q)
+                except OSError:
+                    pass
             raise
 
     tail_file = None
@@ -504,11 +516,15 @@ def assemble_and_render(clips, tmp, out_path):
         whooshes.append(max(0.0, base_total - tail_fade - 0.15))
         pops.append((max(0.0, base_total - tail_fade), POP_VOLUME * 0.7))
     if POP_VOLUME > 0 and not os.path.exists(pop_path):
-        try: make_pop(pop_path)
-        except Exception as e: print(f"pop не сгенерировался ({e})")
+        try:
+            make_pop(pop_path)
+        except Exception as e:
+            print(f"pop не сгенерировался ({e})")
     if WHOOSH_VOLUME > 0 and whooshes and not os.path.exists(whoosh_path):
-        try: make_whoosh(whoosh_path)
-        except Exception as e: print(f"whoosh не сгенерировался ({e})")
+        try:
+            make_whoosh(whoosh_path)
+        except Exception as e:
+            print(f"whoosh не сгенерировался ({e})")
 
     mix_wav = os.path.join(tmp, "final_mix.wav")
     _build_audio_mix_sidechain(
@@ -528,8 +544,10 @@ def assemble_and_render(clips, tmp, out_path):
         os.replace(tmp_out, out_path)
     except Exception:
         try:
-            if os.path.exists(tmp_out): os.remove(tmp_out)
-        except OSError: pass
+            if os.path.exists(tmp_out):
+                os.remove(tmp_out)
+        except OSError:
+            pass
         raise
     try:
         size_mib = os.path.getsize(out_path) // 1024 // 1024

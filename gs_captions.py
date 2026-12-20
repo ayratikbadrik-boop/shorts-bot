@@ -13,7 +13,9 @@
 # 4. caption_frame: ширина строки считается без двойного getlength(" ").
 # 5. Комментарий о том, почему lru_cache пересоздаётся на каждый чанк.
 
-import json, os, re
+import json
+import os
+import re
 from functools import lru_cache
 import numpy as np
 import requests
@@ -232,7 +234,7 @@ def _badge_image(text, tmp, tag, size, fg, bg, stroke=(0, 0, 0, 0),
     d.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=min(28, bh // 2), fill=bg)
     has_stroke = len(stroke) > 3 and bool(stroke[3])
     y = pad_y
-    for ln, width in zip(lines, widths):
+    for ln, width in zip(lines, widths, strict=False):
         ln_text = " ".join(ln)
         x = (bw - width) / 2
         d.text((x + 2, y + 3), ln_text, font=font, fill=(0, 0, 0, 90))
@@ -337,7 +339,7 @@ def load_segments(timing_path, dur):
             return None
         ratio = dur / total
         segs, t = [], 0.0
-        for idx, (d, line) in enumerate(zip(raw, lines), 1):
+        for idx, (d, line) in enumerate(zip(raw, lines, strict=False), 1):
             segs.append({"text": line, "start": t, "dur": d * ratio})
             t += d * ratio + pause * ratio
             if tease_after and idx == tease_after:

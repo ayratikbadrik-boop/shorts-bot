@@ -63,10 +63,20 @@
 # или <slug>/), а не в корень od. Ищем рекурсивно через glob **/*.mp4
 # с индексацией по имени clip{i}.mp4 + fallback по seed{42+i}.
 
-import base64, glob, io, json, os, re, shutil, sys, tempfile, time
+import base64
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from pathlib import Path
 from PIL import Image
 
 from gs_redact import redact
+from gs_settings import get_int, get_secret, get_str
 
 # ---------- Конфиг ядра ----------
 
@@ -101,8 +111,7 @@ class KaggleSkipped(Exception):
 
 
 def _env_int(name, default):
-    from gs_env import env_int
-    return env_int(
+    return get_int(
         name, default,
         on_invalid=lambda raw: print(f"{name}={raw!r} не число — использую {default}"),
     )
@@ -118,8 +127,8 @@ def _sanitize_slug(raw):
 def _translate_en(text):
     if not text or all(ord(c) < 128 for c in text):
         return text
-    api_key = (os.getenv("YANDEX_API_KEY") or "").strip()
-    folder = (os.getenv("YANDEX_FOLDER_ID") or "").strip()
+    api_key = get_secret("YANDEX_API_KEY")
+    folder = get_secret("YANDEX_FOLDER_ID")
     if not api_key or not folder:
         return _DEFAULT_ANIM_PROMPT
     try:
@@ -214,7 +223,7 @@ def _build_payload(items):
     code = None
     for q, w, h in _FRAME_QUALITY_TIERS:
         frames = [{"img_b64": _frame_b64(p, w, h, q), "prompt": tp}
-                  for (p, _), tp in zip(items, translated)]
+                  for (p, _), tp in zip(items, translated, strict=False)]
         payload = dict(base, images=[f["img_b64"] for f in frames],
                        prompts=[f["prompt"] for f in frames])
         code = _kernel_code(payload)
@@ -235,193 +244,10 @@ def _force_payload(items, translated):
 
 # ---------- Код ядра (runner.py для Wan2GP) ----------
 
-_KERNEL_TEMPLATE = """# -*- coding: utf-8 -*-
-# Автогенерируемый runner: батч-оживление через Wan2GP Python API.
-import base64, glob, io, json, os, re, shutil, subprocess, sys, time
-
-PAYLOAD = json.loads(base64.b64decode(r'''__PAYLOAD__''').decode("utf-8"))
-
-def log(*a):
-    print(*a, flush=True)
-
-# FIX (2026-12-13, v4): свежие сборки WanGP вызывают sys.stdout.reconfigure(),
-# а в скриптовых ядрах Kaggle stdout — OutStream из jupyter_client,
-# у которого метода reconfigure нет. Подкладываем заглушку ДО импорта WanGP.
-def _patch_stream(stream):
-    if not hasattr(stream, "reconfigure"):
-        def _noop(**kwargs):
-            return None
-        try:
-            stream.reconfigure = _noop
-        except AttributeError:
-            pass  # read-only объект — редкость, но на всякий случай
-    return stream
-
-sys.stdout = _patch_stream(sys.stdout)
-sys.stderr = _patch_stream(sys.stderr)
-
-WAN_DIR = "/kaggle/working/WanGP"
-OUT_DIR = "/kaggle/working/outputs"
-TMP_DIR = "/kaggle/temp"
-# Зафиксированный commit WanGP (main на 2026-12-15). Обновлять осознанно:
-# сначала проверить прогон на этом SHA, потом менять константу.
-_WAN_GP_REPO = "https://github.com/deepbeepmeep/WanGP.git"
-_WAN_GP_COMMIT = "8be5af0560d7b72d4fb7e4677f5629ef0ed5666d"
-
-if not os.path.isdir(WAN_DIR):
-    log(f"Клонирую WanGP @ {_WAN_GP_COMMIT[:12]}...")
-    for cmd, timeout in (
-        (["git", "init", WAN_DIR], 60),
-        (["git", "-C", WAN_DIR, "remote", "add", "origin", _WAN_GP_REPO], 60),
-        (["git", "-C", WAN_DIR, "fetch", "--depth", "1", "origin",
-          _WAN_GP_COMMIT], 600),
-        (["git", "-C", WAN_DIR, "checkout", "--detach", "--quiet",
-          _WAN_GP_COMMIT], 120),
-    ):
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if r.returncode != 0:
-            log(f"WanGP setup failed: {' '.join(cmd[:4])}: {r.stderr[-500:]}")
-            sys.exit(1)
-    log("WanGP склонирован на закреплённый commit")
-else:
-    log("WanGP уже склонирован")
-
-log("Устанавливаю зависимости...")
-r = subprocess.run(
-    [sys.executable, "-m", "pip", "install", "-q", "-r",
-     os.path.join(WAN_DIR, "requirements.txt")],
-    capture_output=True, text=True, timeout=1800,
+_KERNEL_TEMPLATE = (
+    Path(__file__).resolve().with_name("kaggle_kernel_template.txt")
+    .read_text(encoding="utf-8")
 )
-if r.returncode != 0:
-    log(f"pip install failed: {r.stderr[-1000:]}")
-    sys.exit(1)
-log("Зависимости установлены")
-
-wan_ckpts = os.path.join(WAN_DIR, "ckpts")
-tmp_ckpts = os.path.join(TMP_DIR, "wan_ckpts")
-os.makedirs(tmp_ckpts, exist_ok=True)
-if os.path.islink(wan_ckpts):
-    os.unlink(wan_ckpts)
-elif os.path.isdir(wan_ckpts):
-    shutil.rmtree(wan_ckpts, ignore_errors=True)
-os.symlink(tmp_ckpts, wan_ckpts)
-log(f"ckpts -> {tmp_ckpts}")
-
-for i, b64 in enumerate(PAYLOAD["images"]):
-    img_path = f"{TMP_DIR}/wan_img{i}.jpg"
-    with open(img_path, "wb") as f:
-        f.write(base64.b64decode(b64))
-    log(f"img{i}: {os.path.getsize(img_path)} байт")
-
-num_frames = PAYLOAD.get("num_frames", 241)
-model_type = PAYLOAD.get("model_type", "ltx2_22B_distilled")
-steps = PAYLOAD.get("steps", 8)
-resolution = PAYLOAD.get("resolution", "480x832")
-seed_base = PAYLOAD.get("seed", 42)
-fps_out = PAYLOAD.get("fps_out", 24)
-
-settings_list = []
-for i, prompt in enumerate(PAYLOAD["prompts"]):
-    settings_list.append({
-        "model_type": model_type,
-        "prompt": prompt,
-        "resolution": resolution,
-        "num_inference_steps": steps,
-        "video_length": num_frames,
-        "image_mode": 0,
-        "image_start": f"{TMP_DIR}/wan_img{i}.jpg",
-        "video_prompt_type": "S",
-        "seed": seed_base + i,
-    })
-n_tasks = len(settings_list)
-log(f"Задач: {n_tasks}, steps={steps}")
-
-os.chdir(WAN_DIR)
-sys.path.insert(0, WAN_DIR)
-os.makedirs(OUT_DIR, exist_ok=True)
-
-from shared.api import init
-
-results_arr = []
-try:
-    t0 = time.time()
-    session = init(
-        root=WAN_DIR,
-        output_dir=OUT_DIR,
-        cli_args=["--attention", "sdpa", "--profile", "4"],
-        console_output=True,
-    )
-    log(f"Сессия инициализирована за {time.time()-t0:.0f} c")
-
-    t1 = time.time()
-    result = session.run_manifest(settings_list)
-    log(f"Батч завершён за {time.time()-t1:.0f} c")
-    gen_files = list(result.generated_files or [])
-    errs = list(result.errors or [])
-    log(f"success={result.success} files={len(gen_files)} errors={len(errs)}")
-
-    # FIX (v5): маппинг клипов по seed из имени файла, а не по позиции.
-    # Если WanGP положил файлы без seed в имени — падаем на позиционный
-    # маппинг и шумим в лог.
-    seed_map = {}
-    for src in gen_files:
-        if not src:
-            continue
-        m = re.search(r"seed(\\d+)", os.path.basename(src))
-        if m:
-            seed_map[int(m.group(1))] = src
-    n_nonempty = sum(1 for s in gen_files if s)
-    expected_seeds = set(range(seed_base, seed_base + n_tasks))
-    seed_ok = (
-        n_nonempty > 0
-        and len(seed_map) == n_nonempty
-        and all(s in expected_seeds for s in seed_map)
-    )
-    if not seed_ok:
-        log(f"[warn] seed-mapping недоступен (files={n_nonempty}, "
-            f"seeds={len(seed_map)}, tasks={n_tasks}) — беру позиционный "
-            f"маппинг; при частичных ошибках возможен сдвиг клипов")
-
-    for i in range(n_tasks):
-        if seed_ok:
-            src = seed_map.get(seed_base + i)
-        else:
-            src = gen_files[i] if i < len(gen_files) else None
-        if not src or not os.path.exists(src):
-            results_arr.append({"i": i, "ok": False,
-                                "err": f"file missing: {src}"})
-            continue
-        dst = f"/kaggle/working/clip{i}.mp4"
-        shutil.copy(src, dst)
-        results_arr.append({
-            "i": i, "ok": True,
-            "fps": fps_out, "size": os.path.getsize(dst),
-            "src": os.path.basename(src),
-        })
-        log(f"clip{i}.mp4: {os.path.getsize(dst)//1024} КБ "
-            f"(src={os.path.basename(src)})")
-
-    for j, err in enumerate(errs):
-        results_arr.append({"i": -1, "ok": False,
-                            "err": f"error[{j}]: {str(err)[:300]}"})
-except Exception as e:
-    log(f"Ошибка batch: {type(e).__name__}: {e}")
-    results_arr.append({"i": -1, "ok": False,
-                        "err": f"{type(e).__name__}: {str(e)[:300]}"})
-finally:
-    try:
-        with open("/kaggle/working/batch_result.json", "w") as f:
-            json.dump({
-                "results": results_arr,
-                "fps_out": fps_out,
-                "num_frames": num_frames,
-                "model_type": model_type,
-            }, f, ensure_ascii=False, indent=1)
-    except Exception as e:
-        log(f"batch_result.json не записался: {type(e).__name__}: {e}")
-    ok_n = sum(1 for r in results_arr if r.get("ok"))
-    log(f"Готово: {ok_n} из {n_tasks}")
-"""
 
 
 def _kernel_code(payload):
@@ -433,14 +259,14 @@ def _kernel_code(payload):
 # ---------- Push / poll / pull ----------
 
 def _api():
-    user = (os.getenv("KAGGLE_USERNAME") or "").strip()
-    key = (os.getenv("KAGGLE_KEY") or "").strip()
+    user = get_secret("KAGGLE_USERNAME")
+    key = get_secret("KAGGLE_KEY")
     if not user or not key:
         raise KaggleSkipped("нет KAGGLE_USERNAME/KAGGLE_KEY")
     try:
         from kaggle.api.kaggle_api_extended import KaggleApi
     except ImportError:
-        raise KaggleSkipped("пакет kaggle не установлен")
+        raise KaggleSkipped("пакет kaggle не установлен") from None
     os.environ["KAGGLE_USERNAME"] = user
     os.environ["KAGGLE_KEY"] = key
     api = KaggleApi()
@@ -493,9 +319,9 @@ def _push_kernel(api, user, slug, code):
                     ) from e
                 if "401" in msg or "403" in msg or "unauthor" in low or "forbidden" in low:
                     raise RuntimeError(
-                        f"Kaggle отклонил ключи (401/403). Проверьте "
-                        f"KAGGLE_USERNAME/KAGGLE_KEY, срок жизни API-токена "
-                        f"и что он не отозван в настройках аккаунта."
+                        "Kaggle отклонил ключи (401/403). Проверьте "
+                        "KAGGLE_USERNAME/KAGGLE_KEY, срок жизни API-токена "
+                        "и что он не отозван в настройках аккаунта."
                     ) from e
                 raise
         raise RuntimeError("не удалось запушить ядро: предыдущие версии не освободились")
@@ -740,7 +566,7 @@ def animate_scenes_batch(items, out_dir, *, deadline_ts=None):
     api, user = _api()
     # FIX (v5): санитизируем slug — kernels_push падает с 400 на невалидных
     # символах в id ядра.
-    slug = _sanitize_slug(os.getenv("KAGGLE_KERNEL_SLUG") or "shorts-i2v-runner")
+    slug = _sanitize_slug(get_str("KAGGLE_KERNEL_SLUG") or "shorts-i2v-runner")
 
     payload, code, translated = _build_payload(items)
     if len(code) > CODE_HARD_LIMIT:

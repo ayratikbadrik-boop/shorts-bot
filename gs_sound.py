@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import random, wave
+import random
+import wave
 import numpy as np
 
 def make_music(duration, path):

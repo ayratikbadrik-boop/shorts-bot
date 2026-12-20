@@ -32,12 +32,17 @@
 #    ушли urlopen по произвольному URL, shutil.copy локального пути из
 #    ответа Space и зависимость от gradio_client.
 
-import hashlib, json, os, re, shutil, subprocess, time
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
 import gs_pil_compat  # noqa: F401  (фикс Image.ANTIALIAS для MoviePy)
-from moviepy.editor import (AudioClip, AudioFileClip, CompositeVideoClip, ImageClip,
-                            VideoClip, VideoFileClip, vfx)
+from moviepy.editor import (AudioFileClip, CompositeVideoClip, ImageClip,
+                            VideoFileClip, vfx)
 
 try:
     from still_motion import KenBurns, RenderConfig
@@ -52,10 +57,11 @@ from gs_captions import (cta_overlay, hook_overlay, tease_overlay, dynamic_capti
 from gs_imaging import cover_crop as _cover_crop
 from gs_cache import image_cache_key
 from gs_config import (ANSWER_TEASE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
-                       PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN,
+                       PRE_CROP_H, PRE_CROP_W,
                        RENDER_FPS, VIEW_H, VIEW_W, ZOOM_AMOUNT)
 from gs_tts import mp3_to_wav, trim_wav_edges, tts
 from gs_utils import plain_text
+from gs_settings import get_float, get_str
 
 MIN_SCENE_DUR = 0.3
 PAN_DX_FRACTION = 35 / VIEW_W
@@ -86,11 +92,11 @@ def reset_still_motion_fails():
 
 def _env_float(name, default):
     """Устойчивый парсинг float из env."""
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
+    raw = get_str(name, "")
+    if not raw:
         return default
     try:
-        return float(raw)
+        return get_float(name, default)
     except ValueError:
         print(f"{name}={raw!r} не число — использую {default}")
         return default
@@ -455,12 +461,16 @@ def _prepare_audio(scene, i, tmp, lang):
         # публиковался без голоса. Теперь это фатальная ошибка качества:
         # оба TTS-бэкенда (Yandex → Silero) должны были отказать.
         if audio is not None:
-            try: audio.close()
-            except Exception: pass
+            try:
+                audio.close()
+            except Exception:
+                pass
         for p in (audio_path, wav_path):
             if p:
-                try: os.remove(p)
-                except Exception: pass
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
         raise RuntimeError(
             f"Сцена {i}: TTS не удался ({type(e).__name__}: {str(e)[:100]}) — "
             f"публиковать ролик без голоса нельзя"
@@ -554,10 +564,14 @@ def make_clip(scene, i, tmp, style, master, reuse_image=None, lang="ru", is_last
     finally:
         if not ok:
             if audio is not None:
-                try: audio.close()
-                except Exception: pass
-            try: base.close()
-            except Exception: pass
+                try:
+                    audio.close()
+                except Exception:
+                    pass
+            try:
+                base.close()
+            except Exception:
+                pass
 
 
 def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index=0,
@@ -625,5 +639,7 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
         return result
     finally:
         if not ok:
-            try: anim.close()
-            except Exception: pass
+            try:
+                anim.close()
+            except Exception:
+                pass

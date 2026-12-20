@@ -69,12 +69,13 @@
 
 import argparse
 import hashlib
-import inspect
+import inspect  # noqa: F401
+import json  # noqa: F401
 import logging
 import os
-import re
+import re  # noqa: F401
 import shutil
-import subprocess
+import subprocess  # noqa: F401
 import sys
 import tempfile
 import time
@@ -85,7 +86,12 @@ import gs_dotenv
 gs_dotenv.load_env_file()  # .env: override=False, тихий no-op если файла/пакета нет
 
 import gs_api
+import gs_cache
+import gs_manifest
 import gs_progress
+import gs_settings
+import gs_publish
+import gs_stage_policy as stage_policy
 
 from gs_cache import mark_stage, run_dir, stage_done
 from gs_clips import _prepare_image, build_anim_clip, make_clip
@@ -100,18 +106,18 @@ from gs_config import (
     FOLDER,
     KEEP_TMP,
     KEEP_VIDEO,
-    MAX_TOTAL_SEC,
+    MAX_TOTAL_SEC,  # noqa: F401
     PARTNERS,
     TG,
     TG_CHAT,
     THUMB_ON,
     USER_TOKEN,
-    USE_KAGGLE,
     YA_API_KEY,
+    YT_MADE_FOR_KIDS,  # noqa: F401
 )
-from gs_hf_animate import HFAnimSkipped, hf_animate_scenes_batch
-from gs_kaggle import KaggleSkipped, animate_scenes_batch as kaggle_animate_scenes_batch
-from gs_notify import notify_failure, notify_manual, notify_success
+from gs_hf_animate import HFAnimSkipped, hf_animate_scenes_batch  # noqa: F401
+from gs_kaggle import KaggleSkipped, animate_scenes_batch as kaggle_animate_scenes_batch  # noqa: F401
+from gs_notify import notify_failure, notify_manual, notify_success  # noqa: F401
 from gs_publish import (
     PublishSkipped,
     VkAmbiguous,
@@ -121,86 +127,78 @@ from gs_publish import (
     send_tg,
     upload_youtube,
 )
-from gs_render import assemble_and_render, base_timeline_seconds
+from gs_render import assemble_and_render, base_timeline_seconds  # noqa: F401
 from gs_script import (
-    _fit_scene_text,
+    _fit_scene_text,  # noqa: F401
     _is_cta,
     make_hashtags,
     make_scenes,
     make_scenes_en,
     make_title,
     make_title_en,
-    make_topic,
+    make_topic,  # noqa: F401
     make_video_prompt,
 )
 from gs_state import (is_platform_published, is_published, mark_failed, mark_published,
                       record_publication, topic_on_cooldown)
 from gs_thumbnail import _add_thumb_caption, make_thumbnail
 from gs_topics import (
-    _pick_fallback_topic,
+    _pick_fallback_topic,  # noqa: F401
     holiday_seed,
     read_used_topics,
     save_used_topic,
 )
-from gs_utils import plain_text
+from gs_utils import plain_text  # noqa: F401
+
+from gs_logging import (  # noqa: F401
+    _setup_logging,
+    _RedactingFormatter,
+)
+from gs_animate_batch import (  # noqa: F401
+    _upscale_anim,
+    _MIN_PIPELINE_LEFT,
+    _kaggle_policy,
+    _kaggle_mode_label,
+    _accepts_deadline,
+    _animate_batch,
+)
+from gs_topic_choice import (  # noqa: F401
+    _topics_similar,
+    _BANNED_STARTS,
+    _is_template_topic,
+    _choose_topic,
+)
+from gs_run_summary import (  # noqa: F401
+    _utc_iso,
+    _PLATFORM_BY_NAME,
+    _report_result,
+    _video_duration_sec,
+    _platform_summary,
+    _summary_status,
+    _early_exit_summary,
+    _build_run_summary,
+    _write_run_summary,
+)
+from gs_publish_stage import (  # noqa: F401
+    MANIFEST_VIDEO_RU,
+    MANIFEST_VIDEO_EN,
+    _persist_thumb,
+    _build_manifest,
+    _write_run_manifest,
+    _planned_publish_keys,
+    _print_publish_plan,
+    _rel_in_run_dir,
+    _plan_from_manifest,
+    _state_from_manifest,
+)
+from gs_duration_fit import (  # noqa: F401
+    _FIT_MIN_WORDS,
+    _FIT_MARGIN_SEC,
+    _FIT_MAX_ROUNDS,
+    _fit_clips_duration,
+)
 
 log = logging.getLogger(__name__)
-
-
-def _setup_logging():
-    """Тихий лог: только этапы + важные события.
-
-    Шумные библиотеки (moviepy, still_motion, imageio_ffmpeg, urllib3,
-    requests, PIL) — WARNING и выше. Технический print из них
-    (SpeechKit:, [Kernels], [WanGP], [MMGP], Hooked to, Async loading,
-    Reserved RAM, py.warnings) — отфильтрован. В файл run.log всё
-    пишется как есть (на случай разбора).
-    """
-    for noisy in (
-        "moviepy", "PIL", "urllib3", "requests", "still_motion",
-        "proglog", "imageio", "matplotlib", "httpx", "gradio_client",
-        "imageio_ffmpeg", "py.warnings",
-    ):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-
-    import builtins
-    _orig_print = builtins.print
-    _NOISE_PREFIXES = (
-        "SpeechKit:", "moviepy", "py.warnings",
-        "[Kernels]", "[WanGP]", "[MMGP]", "[RAM]", "[VRAM]",
-        "Hooked to", "Async loading", "Staging ring",
-        "Reserved RAM", "Switching to FP16",
-    )
-
-    def _clean_print(*args, **kwargs):
-        if not args:
-            return _orig_print(*args, **kwargs)
-        msg = str(args[0])
-        if any(msg.startswith(p) for p in _NOISE_PREFIXES):
-            return
-        safe_args = tuple(redact(a) for a in args)
-        _orig_print(*safe_args, **kwargs)
-
-    builtins.print = _clean_print
-
-    logging.basicConfig(
-        level=logging.INFO,
-        handlers=[
-            logging.FileHandler("run.log", encoding="utf-8"),
-            logging.StreamHandler(),
-        ],
-        force=True,
-    )
-    fmt = _RedactingFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
-    for handler in logging.getLogger().handlers:
-        handler.setFormatter(fmt)
-
-
-class _RedactingFormatter(logging.Formatter):
-    """Маскирует секреты, включая traceback в exc_text."""
-
-    def format(self, record):
-        return redact(super().format(record))
 
 
 def _cleanup_output_videos(keep):
@@ -218,322 +216,14 @@ def _cleanup_output_videos(keep):
             print(f"Не удалось удалить {p}: {str(e)[:60]}")
 
 
-def _upscale_anim(paths):
-    """Перегоняет HF-клипы (480p) до 1080p: lanczos + unsharp.
-
-    Space отдаёт клипы в 480p (480x848), а финал рендерится в 1080x1920 —
-    растяжение в 2,25 раза даёт «мыло». Управление через env:
-    ANIM_UPSCALE=on/off, ANIM_UPSCALE_STRENGTH (0.2..1.5, дефолт 0.7).
-    Замена на месте (os.replace), любые ошибки возвращают исходный путь —
-    апскейл не может уронить прогон.
-    """
-    if not env_bool("ANIM_UPSCALE", True):
-        return paths
-    try:
-        strength = max(0.2, min(1.5, float(os.getenv("ANIM_UPSCALE_STRENGTH") or "0.7")))
-    except (TypeError, ValueError):
-        strength = 0.7
-    try:
-        import imageio_ffmpeg
-        ff = imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        ff = "ffmpeg"
-    out = []
-    for p in paths or []:
-        if not p or not os.path.exists(p):
-            out.append(p)
-            continue
-        try:
-            r = subprocess.run(
-                [ff, "-i", p], capture_output=True, text=True, timeout=30)
-            m = re.search(r"(\d{2,5})x(\d{2,5})", r.stderr or "")
-            if not m:
-                out.append(p)
-                continue
-            w, h = int(m.group(1)), int(m.group(2))
-            short = min(w, h)
-            f = max(1080 / short, 1.0)
-            tw = max(2, int(w * f) // 2 * 2)
-            th = max(2, int(h * f) // 2 * 2)
-            if (tw, th) == (w, h):
-                out.append(p)
-                continue
-            tmp = p + ".up.mp4"
-            r2 = subprocess.run(
-                [ff, "-y", "-i", p,
-                 "-vf", f"scale={tw}:{th}:flags=lanczos,unsharp=5:5:{strength}:5:5:0.0",
-                 "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
-                 "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
-                 tmp],
-                capture_output=True, text=True, timeout=300)
-            if r2.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 1000:
-                os.replace(tmp, p)
-                print(f"  апскейл: {w}x{h} → {tw}x{th} ({os.path.basename(p)})")
-                out.append(p)
-            else:
-                print(f"  апскейл: ffmpeg код {r2.returncode} — оставляю как есть")
-                try:
-                    if os.path.exists(tmp):
-                        os.remove(tmp)
-                except OSError:
-                    pass
-                out.append(p)
-        except Exception as e:
-            print(f"  апскейл: пропущен ({str(e)[:60]})")
-            out.append(p)
-    return out
-
-
 # Минимальный остаток до абсолютного дедлайна пайплайна (с), с которым
 # ещё имеет смысл начинать сетевой этап/оживление. Трата времени на
 # попытку с остатком меньше порога только выходит за лимит.
-_MIN_PIPELINE_LEFT = 5.0
-
-
-def _kaggle_policy(use_hf):
-    """Трёхзначная логика USE_KAGGLE по сырому env на момент вызова.
-
-    Возвращает (kaggle_enabled, kaggle_fallback):
-      * off/0/false/no  — Kaggle запрещён полностью (даже с секретами);
-      * on/1/true/yes   — разрешён, только если есть KAGGLE_USERNAME+KEY;
-      * не задано/пусто — авто: fallback допустим лишь если use_hf и секреты.
-    """
-    raw = (os.getenv("USE_KAGGLE") or "").strip().lower()
-    creds = bool(
-        (os.getenv("KAGGLE_USERNAME") or "").strip()
-        and (os.getenv("KAGGLE_KEY") or "").strip()
-    )
-    if raw in ("off", "0", "false", "no"):
-        return False, False
-    if raw in ("on", "1", "true", "yes"):
-        return bool(creds), bool(creds)
-    return False, bool(use_hf and creds)
-
-
-def _kaggle_mode_label():
-    """Подпись для баннера: on / off / auto (сырой USE_KAGGLE)."""
-    raw = (os.getenv("USE_KAGGLE") or "").strip().lower()
-    if raw in ("off", "0", "false", "no"):
-        return "off"
-    if raw in ("on", "1", "true", "yes"):
-        return "on"
-    return "auto"
-
-
-def _accepts_deadline(fn) -> bool:
-    """Принимает ли функция keyword deadline_ts (или **kwargs)."""
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return "deadline_ts" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
-
-
-def _animate_batch(items, tmp, t_pipeline, *, deadline_ts=None):
-    """Оживление: HF Space → (fallback) Kaggle.
-
-    deadline_ts (абсолютный epoch-дедлайн пайплайна) опционален: без него
-    поведение прежнее (elapsed HF/Kaggle прибавляется к t_pipeline, перед
-    Kaggle бюджет сбрасывается). С ним HF/Kaggle не запускаются, если до
-    дедлайна меньше _MIN_PIPELINE_LEFT секунд, а t_pipeline НЕ изменяется
-    вовсе: дедлайн остаётся привязан к старту пайплайна, и потраченное на
-    анимацию время не сдвигает лимит для следующих стадий.
-    """
-    if not items:
-        return None, t_pipeline
-
-    use_hf = env_bool("USE_HF_ANIM", True)
-    use_kaggle_var, kaggle_fallback = _kaggle_policy(use_hf)
-
-    if not use_hf and not use_kaggle_var:
-        print(
-            "Оживление отключено (USE_HF_ANIM=off, USE_KAGGLE=off) — "
-            "все сцены останутся статичными"
-        )
-        return None, t_pipeline
-
-    def _anim_left():
-        if deadline_ts is None:
-            return None
-        return deadline_ts - time.time()
-
-    def _anim_expired(margin=_MIN_PIPELINE_LEFT):
-        left = _anim_left()
-        return left is not None and left < margin
-
-    def _call_anim(fn, sub):
-        # deadline_ts передаём только тем реализациям, что его принимают:
-        # обёртки/моки с сигнатурой (items, out_dir) не ломаем.
-        if deadline_ts is not None and _accepts_deadline(fn):
-            return fn(sub, tmp, deadline_ts=deadline_ts)
-        return fn(sub, tmp)
-
-    if _anim_expired():
-        print(
-            "Оживление: дедлайн пайплайна истёк — HF/Kaggle не запускаю"
-        )
-        return None, t_pipeline
-
-    result = [None] * len(items)
-
-    def _run_kaggle(indices):
-        nonlocal t_pipeline
-        sub = [items[i] for i in indices]
-        t_k = time.time()
-        paths = _call_anim(kaggle_animate_scenes_batch, sub) or []
-        paths = _upscale_anim(paths)
-        for idx, p in zip(indices, paths):
-            if p:
-                result[idx] = p
-        elapsed = time.time() - t_k
-        # С абсолютным дедлайном t_pipeline не трогаем: elapsed не должен
-        # сдвигать старт/дедлайн для последующих стадий.
-        if deadline_ts is None:
-            t_pipeline += elapsed
-        print(
-            f"Kaggle-батч занял {elapsed / 60:.1f} мин — "
-            f"бюджет пайплайна компенсирован"
-        )
-
-    def _kaggle_attempt(indices):
-        if not kaggle_fallback or not indices:
-            return
-        if _anim_expired():
-            print("Kaggle: дедлайн пайплайна истёк — fallback не запускаю")
-            return
-        try:
-            _run_kaggle(indices)
-        except KaggleSkipped as e:
-            print(f"Kaggle: пропущен ({e})")
-        except Exception as e:
-            print(
-                f"Kaggle-батч не удался ({type(e).__name__}: {str(e)[:120]})"
-            )
-
-    # ── Основной путь: Hugging Face ──────────────────────────
-    if use_hf:
-        if _anim_expired():
-            print("HF: дедлайн пайплайна истёк — HF-оживление не запускаю")
-        else:
-            print(f"Оживление: HF Space на {len(items)} кадров")
-            t_k = time.time()
-            try:
-                anim_paths = _call_anim(hf_animate_scenes_batch, items) or []
-                if any(anim_paths):
-                    anim_paths = _upscale_anim(anim_paths)
-                    for i, p in enumerate(anim_paths[:len(items)]):
-                        if p:
-                            result[i] = p
-                    elapsed = time.time() - t_k
-                    # С абсолютным дедлайном t_pipeline не увеличиваем:
-                    # HF-время не продлевает лимит пайплайна.
-                    if deadline_ts is None:
-                        t_pipeline += elapsed
-                    print(
-                        f"HF-оживление заняло {elapsed / 60:.1f} мин — "
-                        f"бюджет пайплайна компенсирован"
-                    )
-                    missing = [i for i in range(len(items)) if not result[i]]
-                    if not missing:
-                        return result, t_pipeline
-                    print(
-                        f"HF: оживлено {len(items) - len(missing)}/{len(items)} "
-                        f"сцен — остальные пробую Kaggle (fallback)"
-                    )
-                    # Без абсолютного дедлайна — прежний сброс окна Kaggle.
-                    # С дедлайном t_pipeline не трогаем: дедлайн остаётся
-                    # привязан к старту пайплайна.
-                    if deadline_ts is None:
-                        t_pipeline = time.time()
-                    _kaggle_attempt(missing)
-                    return (result if any(result) else None), t_pipeline
-                print("HF не дал анимаций — пробую Kaggle (fallback)")
-            except HFAnimSkipped as e:
-                print(f"HF: пропущен ({e}) — пробую Kaggle (fallback)")
-            except Exception as e:
-                print(
-                    f"HF-оживление не удалось ({type(e).__name__}: {str(e)[:120]}) — "
-                    f"пробую Kaggle (fallback)"
-                )
-            if deadline_ts is None:
-                # HF не помог — прежний сброс бюджета, чтобы время
-                # ожидания HF не съело окно Kaggle.
-                t_pipeline = time.time()
-            # С абсолютным дедлайном t_pipeline не меняем: потраченное
-            # HF-время не сдвигает абсолютный лимит.
-
-    # ── Fallback: Kaggle ─────────────────────────────────────
-    if kaggle_fallback:
-        if _anim_expired():
-            print("Kaggle: дедлайн пайплайна истёк — fallback не запускаю")
-        else:
-            print(
-                f"Оживление: Kaggle-батч (fallback) на {len(items)} кадров — "
-                f"один запуск ядра"
-            )
-            _kaggle_attempt(list(range(len(items))))
-            if deadline_ts is None:
-                return (result if any(result) else None), time.time()
-            return (result if any(result) else None), t_pipeline
-
-    print(
-        "Оживление: ни HF, ни Kaggle не дали анимаций — "
-        "все сцены останутся статичными"
-    )
-    return None, t_pipeline
-
-
-def _topics_similar(candidate: str, used) -> str | None:
-    """Возвращает совпавшую тему из журнала или None.
-
-    Похожесть — по осмысленным словам: если у двух тем совпадает
-    хотя бы 2 значимых слова (или >50% слов кандидата), считаем
-    темы дубликатами. Стоп-слова и короткие слова (<=4 букв)
-    игнорируем, чтобы «мосты» и «мостики» не блокировали, а
-    «самые/чтобы/потому» — тем более.
-    """
-    stop = {
-        "что", "как", "почему", "зачем", "если", "когда", "это", "этот",
-        "про", "для", "без", "самые", "самый", "какой", "такие", "чтобы",
-        "есть", "быть", "были", "будет", "надо", "нужно", "можно",
-    }
-
-    def words(s: str) -> set:
-        out = set()
-        for w in str(s).lower().replace("ё", "е").split():
-            w = w.strip(",.!?«»-—:;()\"'")
-            if len(w) > 4 and w not in stop:
-                out.add(w[:8])  # обрубок корня: «титаны»/«титанов» = одно
-        return out
-
-    cand = words(candidate)
-    if not cand:
-        return None
-    for old in used:
-        old_w = words(old)
-        if not old_w:
-            continue
-        overlap = cand & old_w
-        if len(overlap) >= 2 or len(overlap) / len(cand) > 0.5:
-            return str(old)
-    return None
 
 
 # Шаблонные зачины заголовков, которые убивают охваты.
 # «А что, если» встречалось в прогонах дважды подряд — модель копирует
 # стиль примеров из промта. Фильтр отсекает зачин до ретрая.
-_BANNED_STARTS = (
-    "а что, если", "а что если", "что, если", "что если",
-    "что бы было", "если бы",
-)
-
-
-def _is_template_topic(topic: str) -> bool:
-    t = (topic or "").strip().lower().replace("ё", "е")
-    t = re.sub(r'^[«"\'\s]+', "", t)
-    return any(t.startswith(b) for b in _BANNED_STARTS)
 
 
 def _make_run_id(topic: str) -> str:
@@ -566,6 +256,12 @@ class _RunState:
     anim_paths: list | None = None
     items_ru: list = field(default_factory=list)
     t_pipeline: float = 0.0
+    started_at: str = ""
+    started_mono: float = 0.0
+    stage_timings: dict = field(default_factory=dict)
+    stage_started: float = 0.0
+    error: str = ""
+    video_duration_sec: float | None = None
     budget_sec: int = 1800
     thumb_base: object = None
     thumb_ru: object = None
@@ -573,6 +269,7 @@ class _RunState:
     title_ru: str = ""
     tags_ru: str = ""
     desc: str = ""
+    video_ru: str = "short_ru.mp4"
     youtube_ready: bool = False
     yt_video: str | None = None
     yt_title: str | None = None
@@ -582,6 +279,19 @@ class _RunState:
     stage: str = "all"
     dry_run: bool = False
     crashed: bool = False
+    stage_retries: dict = field(default_factory=dict)
+    stage_policy_name: str = ""
+    stage_timeout_sec: float = 0.0
+    stage_deadline_ts: float | None = None
+
+
+def _enter_stage(st: _RunState, name: str) -> None:
+    """Переключить текущую стадию и засечь её длительность."""
+    now = time.time()
+    if st.stage_started and st.current_stage and st.current_stage != name:
+        st.stage_timings[st.current_stage] = round(now - st.stage_started, 3)
+    st.current_stage = name
+    st.stage_started = now
 
 
 @dataclass
@@ -601,52 +311,6 @@ def _check_secrets():
     if missing:
         log.error("не заданы секреты: %s", ", ".join(missing))
         raise RuntimeError(f"не заданы секреты: {', '.join(missing)}")
-
-
-def _choose_topic(used, holiday):
-    if holiday:
-        print(
-            f"Праздничное окно: {holiday['name']} ({holiday['date']}, через "
-            f"{holiday['days_left']} дн.) — тема строится вокруг праздника"
-        )
-    # Антиповтор: журнал used_topics.txt + ретрай до 3 попыток.
-    # Вместо «скипа» прогона просим модель ещё раз — слоты расписания
-    # не теряются из-за повтора. v8: добавлен отсев шаблонных зачинов.
-    seen = {str(u).strip().lower() for u in used if u}
-    topic = None
-    candidate = None
-    for attempt in range(1, 4):
-        candidate = make_topic(used, None, holiday)
-        if not candidate:
-            print(f"Тема: модель вернула пусто — попытка {attempt}/3")
-            continue
-        if candidate.strip().lower() in seen:
-            print(f"Тема: «{candidate}» уже выходила дословно — "
-                  f"подбираю другую ({attempt}/3)")
-            continue
-        if _is_template_topic(candidate):
-            print(f"Тема: «{candidate}» — шаблонный зачин "
-                  f"(«а что, если» и подобные) — подбираю другую ({attempt}/3)")
-            continue
-        clash = _topics_similar(candidate, used)
-        if clash:
-            print(f"Тема: «{candidate}» похожа на «{clash}» — "
-                  f"подбираю другую ({attempt}/3)")
-            continue
-        if topic_on_cooldown(candidate):
-            print(f"Тема: «{candidate}» на кулдауне — подбираю другую "
-                  f"({attempt}/3)")
-            continue
-        topic = candidate
-        break
-    if topic is None:
-        # 3 попытки не дали свежей темы — берём резервный список, чтобы
-        # слот расписания не пропал. Редкий случай.
-        # НЕ candidate: это мог быть повтор/шаблон/тема на кулдауне.
-        topic = _pick_fallback_topic(used) or candidate
-        print("Тема: свежих вариантов нет за 3 попытки — беру резервную")
-    print("Тема:", topic)
-    return topic
 
 
 def _write_script(topic, holiday):
@@ -672,7 +336,13 @@ def _effective_platforms(plan) -> set:
     out = set()
     if ("youtube" in platforms and getattr(plan, "yt_env", False)
             and getattr(plan, "yt_ready", False)):
-        out.add("youtube")
+        # EN_YOUTUBE=on: фактическая публикация — EN-версия (youtube_en),
+        # иначе RU (youtube). Ключ важен для идемпотентности: RU-ролик с
+        # lang="ru" не должен блокировать дозапуск EN-версии.
+        if getattr(plan, "en_wanted", False):
+            out.add("youtube_en")
+        else:
+            out.add("youtube")
     if "vk" in platforms and COMMUNITY_TOKEN:
         out.add("vk")
     if "vk_clip" in platforms and USER_TOKEN:
@@ -731,7 +401,7 @@ def _early_exit_code(run_id, topic, scenes, stage, plan=None):
 def _pipeline_budget_sec():
     try:
         return max(
-            120, int(os.getenv("PIPELINE_BUDGET_SEC") or "1800")
+            120, gs_settings.get_int("PIPELINE_BUDGET_SEC", 1800)
         )
     except (TypeError, ValueError):
         return 1800
@@ -747,6 +417,71 @@ def _pipeline_left(st: _RunState) -> float:
     return _pipeline_deadline(st) - time.time()
 
 
+def _check_stage_deadline(st: _RunState) -> None:
+    """Кооперативная проверка таймаута политики стадии (STAGE_TIMEOUT*).
+
+    Вне _run_stage (stage_deadline_ts is None) — no-op.
+    """
+    deadline = getattr(st, "stage_deadline_ts", None)
+    if deadline is None:
+        return
+    if time.time() >= deadline:
+        name = getattr(st, "stage_policy_name", "") or st.current_stage
+        raise stage_policy.StageTimeout(
+            stage_policy.timeout_message(
+                name, getattr(st, "stage_timeout_sec", 0.0)))
+
+
+def _run_stage(st: _RunState, name: str, fn):
+    """Единый хелпер стадии: ретраи + backoff + таймаут (gs_stage_policy).
+
+    fn — callable без аргументов; возвращает результат fn().
+    При исчерпании попыток пробрасывает исходное исключение (поведение
+    main() прежнее: mark_failed + run_summary.status=failed).
+    """
+    retries = stage_policy.retries_for(name)
+    timeout = stage_policy.timeout_for(name)
+    prev = (st.stage_policy_name, st.stage_timeout_sec, st.stage_deadline_ts)
+    attempt = 0
+    try:
+        while True:
+            attempt += 1
+            st.stage_policy_name = name
+            st.stage_timeout_sec = timeout
+            deadline = time.time() + timeout if timeout > 0 else None
+            prev_deadline = prev[2]
+            if deadline is not None and prev_deadline is not None:
+                # вложенный вызов (render_en внутри _stage_english) не
+                # продлевает внешний дедлайн
+                deadline = min(deadline, prev_deadline)
+            st.stage_deadline_ts = deadline
+            try:
+                _check_stage_deadline(st)
+                result = fn()
+                _check_stage_deadline(st)
+                return result
+            except Exception as e:
+                if attempt > retries or not stage_policy.is_retryable(e, name):
+                    raise
+                delay = stage_policy.backoff_for(attempt)
+                st.stage_retries[name] = st.stage_retries.get(name, 0) + 1
+                print(
+                    f"[stage] {name}: ошибка ({type(e).__name__}: "
+                    f"{str(e)[:200]}), повтор {attempt}/{retries} "
+                    f"через {delay:.1f} с",
+                    file=sys.stderr,
+                )
+                log.warning(
+                    "стадия %s: ошибка (%s: %s), повтор %d/%d через %.1f с",
+                    name, type(e).__name__, str(e)[:200], attempt,
+                    retries, delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+    finally:
+        st.stage_policy_name, st.stage_timeout_sec, st.stage_deadline_ts = prev
+
+
 def _stage_images(st: _RunState):
     st.items_ru = []
     deadline = _pipeline_deadline(st)
@@ -755,6 +490,7 @@ def _stage_images(st: _RunState):
     gs_api.set_pipeline_deadline(deadline)
     try:
         for i, s in enumerate(st.scenes):
+            _check_stage_deadline(st)
             if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
                 log.warning(
                     "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
@@ -795,104 +531,13 @@ def _stage_animate(st: _RunState):
         )
 
 
-_FIT_MIN_WORDS = 5
-_FIT_MARGIN_SEC = 0.15
-_FIT_MAX_ROUNDS = 24
-
-
-def _fit_clips_duration(st: _RunState, clips, scenes, tmp, lang="ru"):
-    """Подгоняет длительность клипов под MAX_TOTAL_SEC до рендера.
-
-    Проверяет фактический хронометраж по длительностям TTS-сцен. Если ролик
-    не влезает в лимит, сокращает текст самой длинной сцены (сначала не-CTA),
-    пересобирает только её клип (картинка уже в tmp — не генерируется заново)
-    и повторяет проверку. Голос не обрезается. Если подогнать не удалось —
-    понятная ошибка, а не обрезанный ролик.
-    """
-    if not clips or not scenes or len(clips) != len(scenes) or MAX_TOTAL_SEC <= 0:
-        return clips
-    limit = float(MAX_TOTAL_SEC)
-    target = max(0.0, limit - _FIT_MARGIN_SEC)
-
-    for _round in range(_FIT_MAX_ROUNDS):
-        durs = [float(getattr(c, "duration", 0.0) or 0.0) for c in clips]
-        if any(d <= 0 for d in durs):
-            # Заглушки/клипы без длительности (например, в юнит-тестах) не
-            # подгоняем: проверка всё равно повторится в assemble_and_render.
-            return clips
-        total = base_timeline_seconds(durs)
-        if total <= limit:
-            return clips
-
-        excess = max(0.1, total - target)
-        order = sorted(range(len(scenes)), key=lambda j: durs[j], reverse=True)
-        non_cta = [j for j in order if not _is_cta(scenes[j])]
-        cta = [j for j in order if _is_cta(scenes[j])]
-        rebuilt = False
-        for i in non_cta + cta:
-            s = scenes[i]
-            text = s.get("text") or ""
-            cur_words = len(plain_text(text).split())
-            if cur_words <= _FIT_MIN_WORDS:
-                continue
-            cur_dur = durs[i]
-            ratio = max(0.4, min(0.95, (cur_dur - excess) / cur_dur))
-            max_words = max(
-                _FIT_MIN_WORDS,
-                min(cur_words - 1, int(cur_words * ratio)),
-            )
-            new_text = _fit_scene_text(text, max_words, min_words=_FIT_MIN_WORDS)
-            if not new_text:
-                continue
-            s["text"] = new_text
-            old = clips[i]
-            try:
-                old.close()
-            except Exception:
-                pass
-            new_clip = make_clip(
-                s,
-                i,
-                tmp,
-                st.style,
-                st.master,
-                reuse_image=None,
-                lang=lang,
-                is_last=(i == len(scenes) - 1),
-            )
-            clips[i] = new_clip
-            new_durs = [float(getattr(c, "duration", 0.0) or 0.0) for c in clips]
-            new_total = base_timeline_seconds(new_durs)
-            print(
-                f"Хронометраж: сцена {i + 1} сокращена с {cur_words} до "
-                f"{len(plain_text(new_text).split())} слов "
-                f"({cur_dur:.1f} -> {new_durs[i]:.1f} с; "
-                f"всего {total:.1f} -> {new_total:.1f} с)"
-            )
-            rebuilt = True
-            break
-        if not rebuilt:
-            raise RuntimeError(
-                f"Хронометраж {total:.1f} с > лимита {limit:.0f} с: "
-                f"не удалось сократить сцены до лимита без обрезки голоса"
-            )
-
-    durs = [float(getattr(c, "duration", 0.0) or 0.0) for c in clips]
-    total = base_timeline_seconds(durs)
-    if total > limit:
-        raise RuntimeError(
-            f"Хронометраж {total:.1f} с > лимита {limit:.0f} с после "
-            f"{_FIT_MAX_ROUNDS} раундов сокращения сценария"
-        )
-    return clips
-
-
 def _stage_clips(st: _RunState):
     clips_by_idx = {}
     deadline = _pipeline_deadline(st)
     gs_api.set_pipeline_deadline(deadline)
     try:
         for i, s in enumerate(st.scenes):
+            _check_stage_deadline(st)
             if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
                 log.warning(
                     "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
@@ -973,11 +618,13 @@ def _stage_render_ru(st: _RunState):
                 f"бюджет пайплайна ({st.budget_sec} с) исчерпан — "
                 f"финальный рендер не запускаю"
             )
+        _check_stage_deadline(st)
         assemble_and_render(st.clips, st.tmp_ru, "short_ru.mp4")
         shutil.copyfile("short_ru.mp4", ru_out)
         mark_stage(st.run_id, "render_ru")
     print("Русская версия готова: short_ru.mp4")
 
+    _check_stage_deadline(st)
     st.thumb_base = None
     if THUMB_ON:
         if _pipeline_left(st) <= 0:
@@ -1023,12 +670,12 @@ def _stage_render_ru(st: _RunState):
 def _plan_platforms() -> _PlatformPlan:
     yt_env = env_bool("YT_UPLOAD", True)
     yt_ready = all(
-        (os.environ.get(k) or "").strip()
+        (gs_settings.get_raw(k) or "").strip()
         for k in ("YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET")
     )
     platforms = {
         p.strip().lower()
-        for p in (os.getenv("PLATFORMS") or "vk,telegram,youtube").split(",")
+        for p in (gs_settings.get_raw("PLATFORMS") or "vk,telegram,youtube").split(",")
         if p.strip()
     }
 
@@ -1088,6 +735,7 @@ def _stage_english(st: _RunState, plan: _PlatformPlan):
                 st.clips_en = []
                 en_aborted = False
                 for i, s in enumerate(scenes_en):
+                    _check_stage_deadline(st)
                     if time.time() - st.t_pipeline > st.budget_sec:
                         en_aborted = True
                         log.warning(
@@ -1149,13 +797,17 @@ def _stage_english(st: _RunState, plan: _PlatformPlan):
                             print(
                                 f"EN: анимация сцены {i + 1} не собралась ({e}) — статика"
                             )
-                    st.current_stage = "render_en"
+                    _enter_stage(st, "render_en")
                     en_out = str(run_dir(st.run_id) / "short_en.mp4")
                     if stage_done(st.run_id, "render_en") and os.path.exists(en_out):
                         print(f"[cache] render_en уже готов — использую {en_out}")
                         shutil.copyfile(en_out, "short_en.mp4")
                     else:
-                        assemble_and_render(st.clips_en, st.tmp_en, "short_en.mp4")
+                        _run_stage(
+                            st, "render_en",
+                            lambda: assemble_and_render(
+                                st.clips_en, st.tmp_en, "short_en.mp4"),
+                        )
                         shutil.copyfile("short_en.mp4", en_out)
                         mark_stage(st.run_id, "render_en")
                     st.yt_video, st.yt_lang = "short_en.mp4", "en"
@@ -1171,6 +823,8 @@ def _stage_english(st: _RunState, plan: _PlatformPlan):
                     st.yt_desc += "\n\n" + st.yt_tags
                     st.youtube_ready = True
                     print("Английская версия готова: short_en.mp4")
+        except stage_policy.StageTimeout:
+            raise
         except Exception as e:
             log.exception(
                 "EN-версия не собралась — YouTube получит русскую версию"
@@ -1194,14 +848,6 @@ def _stage_thumbnails(st: _RunState):
         st.thumb_en = _add_thumb_caption(
             st.thumb_base, st.tmp_en, st.yt_title, "en"
         )
-
-
-_PLATFORM_BY_NAME = {
-    "YouTube": "youtube",
-    "VK": "vk",
-    "VK Clip": "vk_clip",
-    "Telegram": "telegram",
-}
 
 
 def _try_publish(st: _RunState, name, fn, *args, platform=None, **kwargs):
@@ -1243,16 +889,48 @@ def _try_publish(st: _RunState, name, fn, *args, platform=None, **kwargs):
     return status
 
 
-def _stage_publish(st: _RunState, plan: _PlatformPlan):
+# ── Манифест прогона (publish-only) ──────────────────────────────────
+
+
+def _stage_publish(st: _RunState, plan: _PlatformPlan,
+                   manifest: dict | None = None) -> None:
+    """Опубликовать ролик на целевых платформах.
+
+    manifest: готовый манифест прогона (publish-only читает его с диска);
+    None — обычный прогон, тогда манифест пишется здесь, до публикации,
+    чтобы существовал даже при частичном сбое. В dry-run не пишется.
+    """
+    if (manifest is None and not st.dry_run
+            and st.stage in ("all", "publish")):
+        _write_run_manifest(st, plan)
+    recorded = set()
+
+    def _flush(key):
+        # Пишем результат платформы в state СРАЗУ после попытки, а не в
+        # конце: если процесс упадёт/упадёт запись на следующей площадке,
+        # уже опубликованное не уйдёт в дубль при повторном запуске с тем
+        # же run_id, а упавшее/пропущенное дозапустится.
+        status = (st.publication_results or {}).get(key)
+        if status is None or key in recorded:
+            return
+        recorded.add(key)
+        lang = st.yt_lang if key in ("youtube", "youtube_en") else ""
+        record_publication(st.run_id, key, status, topic=st.topic, lang=lang)
+
     if st.stage in ("all", "publish") and not st.dry_run:
-        if st.youtube_ready and is_platform_published(st.run_id, "youtube"):
+        # RU- и EN-версии идут на один канал, но учитываются раздельно:
+        # если упала/не собралась EN-версия, RU-ролик (youtube, lang=ru)
+        # не должен мешать дозапуску EN при следующем прогоне.
+        _check_stage_deadline(st)
+        yt_platform = "youtube_en" if st.yt_lang == "en" else "youtube"
+        if st.youtube_ready and is_platform_published(st.run_id, yt_platform):
             print(f"[skip] YouTube: run {st.run_id} уже опубликован — пропускаю")
         elif st.youtube_ready:
             if st.yt_lang == "ru":
                 yt_thumb = st.thumb_ru
             else:
                 yt_thumb = st.thumb_en or st.thumb_ru
-            if _try_publish(
+            _try_publish(
                 st,
                 "YouTube",
                 upload_youtube,
@@ -1262,19 +940,24 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
                 st.yt_tags,
                 st.yt_lang,
                 yt_thumb,
-            ) == "ok":
+                platform=yt_platform,
+            )
+            _flush(yt_platform)
+            if st.publication_results.get(yt_platform) == "ok":
                 st.published_any = True
         elif "youtube" in plan.platforms:
             print(
                 "YouTube: пропущен — русская версия не готова"
             )
 
+        _check_stage_deadline(st)
         if is_platform_published(st.run_id, "vk"):
             print(f"[skip] VK: run {st.run_id} уже опубликован — пропускаю")
             st.vk_video_uploaded = True
         elif "vk" in plan.platforms and COMMUNITY_TOKEN:
             vk_status = _try_publish(
-                st, "VK", publish_vk, "short_ru.mp4", st.title_ru, st.desc)
+                st, "VK", publish_vk, st.video_ru, st.title_ru, st.desc)
+            _flush("vk")
             if vk_status == "ok":
                 st.published_any = True
             if vk_status in ("ok", "manual", "ambiguous"):
@@ -1284,6 +967,7 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
 
         # VK_MODE=clip: publish_vk уже публикует Клип. Отдельный пункт
         # vk_clip дал бы второй клип — пропускаем дубль.
+        _check_stage_deadline(st)
         vk_clip_duplicate = (
             VK_MODE == "clip" and "vk" in plan.platforms and bool(COMMUNITY_TOKEN)
         )
@@ -1294,33 +978,42 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
                 print("VK Clip: пропущен — VK_MODE=clip, клип уже "
                       "публикуется через 'vk'")
             elif USER_TOKEN:
-                if _try_publish(
+                clip_status = _try_publish(
                     st,
                     "VK Clip",
                     publish_vk_clip,
-                    "short_ru.mp4",
+                    st.video_ru,
                     st.title_ru,
                     st.desc,
                     manual_fallback=not st.vk_video_uploaded,
-                ) == "ok":
+                )
+                _flush("vk_clip")
+                if clip_status == "ok":
                     st.published_any = True
             else:
                 print("VK Clip: пропущен (нет VK_USER_TOKEN)")
 
+        _check_stage_deadline(st)
         if is_platform_published(st.run_id, "telegram"):
             print(f"[skip] Telegram: run {st.run_id} уже опубликован — пропускаю")
         elif "telegram" in plan.platforms and TG and TG_CHAT:
-            if _try_publish(st, "Telegram", send_tg, "short_ru.mp4", st.desc) == "ok":
+            tg_status = _try_publish(st, "Telegram", send_tg, st.video_ru, st.desc)
+            _flush("telegram")
+            if tg_status == "ok":
                 st.published_any = True
         elif "telegram" in plan.platforms:
             print("Telegram: пропущен (нет TG_BOT_TOKEN / TG_CHAT_ID)")
     else:
+        if st.dry_run and st.stage == "publish":
+            _print_publish_plan(st, plan)
         print("[dry-run / stage] публикация пропущена")
 
     # Учёт результата по платформам: частичный успех не приведёт к
     # повторной публикации туда, где уже ok. Ошибка записи state — критична.
-    for platform, status in (st.publication_results or {}).items():
-        record_publication(st.run_id, platform, status, topic=st.topic)
+    # Дозаписываем всё, что ещё не попало в state (страховка на случай
+    # результатов, добавленных в обход _flush).
+    for platform in list((st.publication_results or {}).keys()):
+        _flush(platform)
 
     if st.published_any:
         mark_published(st.run_id, st.topic)
@@ -1331,106 +1024,16 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
         )
 
 
-def _report_result(st: _RunState) -> int:
-    if st.crashed or not st.published_any:
-        log.error("успешных публикаций нет: failures=%s", st.failures)
-        title = "ПУБЛИКАЦИЙ НЕТ"
-        if st.manual_publications and st.ambiguous_publications:
-            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ И ПРОВЕРИТЬ ВРУЧНУЮ"
-        elif st.manual_publications:
-            title = "ПУБЛИКАЦИЙ НЕТ — НУЖНО ЗАВЕРШИТЬ ВРУЧНУЮ"
-        elif st.ambiguous_publications:
-            title = "ПУБЛИКАЦИЙ НЕТ — СТАТУС НЕ ПОДТВЕРЖДЁН"
-        details = [
-            title,
-            f"Тема: {st.topic}",
-            f"run_id: {st.run_id}",
-            f"Ошибки: {st.failures or 'см. лог выше'}",
-        ]
-        if st.manual_publications:
-            details.append(
-                f"Завершить вручную: {', '.join(st.manual_publications)}"
-            )
-        if st.ambiguous_publications:
-            details.append(
-                f"Статус не подтверждён: {', '.join(st.ambiguous_publications)}"
-            )
-        gs_progress.banner(details, emoji="❌")
-        if not st.crashed:
-            try:
-                notify_failure(
-                    st.run_id,
-                    st.current_stage,
-                    f"нет успешных публикаций (failures={st.failures})",
-                )
-            except Exception as e:
-                log.exception("notify_failure упал: %s", e)
-        if st.manual_publications or st.ambiguous_publications:
-            try:
-                notify_manual(
-                    st.run_id, st.topic,
-                    manual=st.manual_publications or None,
-                    ambiguous=st.ambiguous_publications or None,
-                )
-            except Exception as e:
-                log.exception("notify_manual упал: %s", e)
-        return 1
-    if st.failures:
-        log.warning("частичный успех: %s", st.failures)
-        details = [
-            "ГОТОВО, НО С ОШИБКАМИ",
-            f"Тема: {st.topic}",
-            f"run_id: {st.run_id}",
-            f"Ошибки: {st.failures}",
-        ]
-        if st.manual_publications:
-            details.append(
-                f"Завершить вручную: {', '.join(st.manual_publications)}"
-            )
-        if st.ambiguous_publications:
-            details.append(
-                f"Статус не подтверждён: {', '.join(st.ambiguous_publications)}"
-            )
-        gs_progress.banner(details, emoji="⚠️")
-    elif st.manual_publications or st.ambiguous_publications:
-        if st.ambiguous_publications:
-            title = "ОПУБЛИКОВАНО, НО ЕСТЬ НЕЯСНЫЕ ПУБЛИКАЦИИ"
-            emoji = "⚠️"
-        else:
-            title = "ОПУБЛИКОВАНО, НО НУЖНО ВРУЧНУЮ"
-            emoji = "📝"
-        log.info(
-            "опубликовано; требуется ручное завершение: manual=%s, ambiguous=%s",
-            st.manual_publications, st.ambiguous_publications,
-        )
-        details = [
-            title,
-            f"Тема: {st.topic}",
-            f"run_id: {st.run_id}",
-        ]
-        if st.manual_publications:
-            details.append(
-                f"Завершить вручную: {', '.join(st.manual_publications)}"
-            )
-        if st.ambiguous_publications:
-            details.append(
-                f"Статус не подтверждён: {', '.join(st.ambiguous_publications)}"
-            )
-        gs_progress.banner(details, emoji=emoji)
-    else:
-        log.info("всё опубликовано")
-        gs_progress.banner(
-            ["ВСЁ ОПУБЛИКОВАНО",
-             f"Тема: {st.topic}",
-             f"run_id: {st.run_id}",
-             "Ролик вышел во все платформы"],
-            emoji="🎉",
-        )
-    return 0
-
-
-def main(dry_run: bool = False, stage: str = "all"):
+def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
+         run_dir_path: str | None = None):
+    if stage == "publish":
+        # --stage publish = только публикация из runs/<run_id>/manifest.json:
+        # сценарий/кадры/анимация/рендер/озвучка не выполняются.
+        return _main_publish_only(
+            dry_run=dry_run, run_id=run_id, run_dir_path=run_dir_path)
     _setup_logging()
+    started_at = _utc_iso()
+    started_mono = time.time()
 
     gs_progress.banner(
         [f"Запуск: {'DRY-RUN' if dry_run else stage}",
@@ -1449,9 +1052,18 @@ def main(dry_run: bool = False, stage: str = "all"):
         topic = _choose_topic(used, holiday)
 
     run_id = _make_run_id(topic)
+    st = _RunState(
+        topic=topic,
+        run_id=run_id,
+        stage=stage,
+        dry_run=dry_run,
+        started_at=started_at,
+        started_mono=started_mono,
+    )
     try:
         with gs_progress.stage(3, "Пишу сценарий", hint="YandexGPT: промт + сцены"):
-            scenes, story, master, style, char = _write_script(topic, holiday)
+            scenes, story, master, style, char = _run_stage(
+                st, "script", lambda: _write_script(topic, holiday))
     except Exception as e:
         log.exception("этап сценария упал")
         print(f"КРИТИЧНО: этап сценария упал — {type(e).__name__}: {e}")
@@ -1460,52 +1072,59 @@ def main(dry_run: bool = False, stage: str = "all"):
             notify_failure(run_id, "script", str(e))
         except Exception as ne:
             log.exception("notify_failure упал: %s", ne)
+        _write_run_summary(_early_exit_summary(
+            run_id, topic, status="failed", exit_code=1, stage="script",
+            started_at=started_at, started_mono=started_mono,
+            error=redact(str(e)),
+            retries=dict(st.stage_retries),
+        ))
         return 1
 
     plan = _plan_platforms()
     exit_code = _early_exit_code(run_id, topic, scenes, stage, plan)
     if exit_code is not None:
+        _write_run_summary(_early_exit_summary(
+            run_id, topic,
+            status="failed" if exit_code else "ok",
+            exit_code=exit_code, stage=stage,
+            started_at=started_at, started_mono=started_mono,
+            retries=dict(st.stage_retries),
+        ))
         return exit_code
 
-    st = _RunState(
-        topic=topic,
-        run_id=run_id,
-        scenes=scenes,
-        story=story,
-        master=master,
-        style=style,
-        char=char,
-        stage=stage,
-        dry_run=dry_run,
-    )
+    st.scenes = scenes
+    st.story = story
+    st.master = master
+    st.style = style
+    st.char = char
     st.tmp_ru = tempfile.mkdtemp()
     st.budget_sec = _pipeline_budget_sec()
     st.t_pipeline = time.time()
 
     try:
         # ── ЭТАП 4: картинки ─────────────────────────────────────
-        st.current_stage = "images"
+        _enter_stage(st, "images")
         with gs_progress.stage(4, "Рисую картинки",
                                hint=f"Alice AI: {len(st.scenes)} кадров, ~4 сек на кадр"):
-            _stage_images(st)
+            _run_stage(st, "images", lambda: _stage_images(st))
 
         # ── ЭТАП 5: оживление (HF → Kaggle fallback) ─────────────
-        st.current_stage = "animate"
+        _enter_stage(st, "animate")
         with gs_progress.stage(5, "Оживляю (HF → Kaggle fallback)",
                                hint="HF Space: ~30–40 сек/сцену; Kaggle: ~30 мин если HF не сработал"):
-            _stage_animate(st)
+            _run_stage(st, "animate", lambda: _stage_animate(st))
 
         # ── ЭТАП 6: сборка клипов ────────────────────────────────
-        st.current_stage = "clips"
+        _enter_stage(st, "clips")
         with gs_progress.stage(6, "Собираю клипы",
                                hint="Ken Burns + субтитры + тизеры + анимации"):
-            _stage_clips(st)
+            _run_stage(st, "clips", lambda: _stage_clips(st))
 
         # ── ЭТАП 7: русское видео ────────────────────────────────
         with gs_progress.stage(7, "Собираю русское видео",
                                hint="ffmpeg: склейка + музыка + голос + обложка"):
-            st.current_stage = "render_ru"
-            _stage_render_ru(st)
+            _enter_stage(st, "render_ru")
+            _run_stage(st, "render_ru", lambda: _stage_render_ru(st))
 
         # YouTube по умолчанию получает русскую версию (EN_YOUTUBE=off).
         # Если EN_YOUTUBE=on, _stage_english ниже переопределит её на EN.
@@ -1536,7 +1155,8 @@ def main(dry_run: bool = False, stage: str = "all"):
                 + ") — " + tail
             )
 
-        _stage_english(st, plan)
+        _enter_stage(st, "render_en")
+        _run_stage(st, "render_en", lambda: _stage_english(st, plan))
 
         if plan.en_wanted and st.youtube_ready and st.yt_lang == "en":
             gs_progress.ok(8, "Собираю английское видео (для YouTube)")
@@ -1558,8 +1178,8 @@ def main(dry_run: bool = False, stage: str = "all"):
         gs_progress.step(9, "Публикую",
                          hint=f"платформы: {', '.join(sorted(plan.platforms)) or 'нет'}")
 
-        st.current_stage = "publish"
-        _stage_publish(st, plan)
+        _enter_stage(st, "publish")
+        _run_stage(st, "publish", lambda: _stage_publish(st, plan))
 
         if stage in ("all", "publish") and not dry_run:
             if st.published_any:
@@ -1586,12 +1206,15 @@ def main(dry_run: bool = False, stage: str = "all"):
         log.exception("пайплайн упал")
         print(f"КРИТИЧНО: пайплайн упал — {type(e).__name__}: {e}")
         st.crashed = True
+        st.error = redact(str(e))
         mark_failed(st.run_id, st.current_stage, str(e))
         try:
             notify_failure(st.run_id, st.current_stage, str(e))
         except Exception as ne:
             log.exception("notify_failure упал: %s", ne)
     finally:
+        if st.video_duration_sec is None:
+            st.video_duration_sec = _video_duration_sec(st.clips)
         for c in st.clips + st.clips_en:
             try:
                 c.close()
@@ -1612,7 +1235,132 @@ def main(dry_run: bool = False, stage: str = "all"):
                 log.exception("save_used_topic упал: %s", e)
                 print(f"Журнал тем: не удалось сохранить ({type(e).__name__}: {e})")
 
-    return _report_result(st)
+    rc = _report_result(st)
+    _write_run_summary(
+        _build_run_summary(st, status=_summary_status(st, rc), exit_code=rc)
+    )
+    return rc
+
+
+def _main_publish_only(dry_run: bool = False, run_id: str | None = None,
+                       run_dir_path: str | None = None) -> int:
+    """--stage publish: публикация строго из манифеста, без генерации."""
+    global VK_MODE
+    _setup_logging()
+    started_at = _utc_iso()
+    started_mono = time.time()
+
+    gs_progress.banner(
+        [f"Запуск: {'DRY-RUN' if dry_run else 'publish-only'}",
+         "Публикую из манифеста (генерация/рендер пропущены)"],
+        emoji="📤",
+    )
+
+    try:
+        rid, rd, manifest = gs_manifest.resolve_run(
+            str(gs_cache.RUNS_DIR), run_id=run_id, run_dir_path=run_dir_path)
+    except gs_manifest.ManifestError as e:
+        print(f"Ошибка: {e}", file=sys.stderr)
+        log.error("publish-only: %s", e)
+        _write_run_summary(_early_exit_summary(
+            str(run_id or run_dir_path or ""), "", status="failed",
+            exit_code=1, stage="publish", started_at=started_at,
+            started_mono=started_mono, error=str(e),
+        ))
+        return 1
+
+    if run_id or run_dir_path:
+        print(f"[publish] run_id={rid} ({rd})")
+        log.info("publish-only: run_id=%s (%s)", rid, rd)
+    else:
+        print(f"[publish] выбран самый свежий прогон: run_id={rid} ({rd})")
+        log.info("publish-only: выбран самый свежий прогон: run_id=%s (%s)",
+                 rid, rd)
+
+    plan = _plan_from_manifest(manifest)
+    st = _state_from_manifest(
+        manifest, rd, dry_run=dry_run, started_at=started_at,
+        started_mono=started_mono)
+    st.run_id = rid
+
+    targets = manifest.get("targets") or {}
+    old_vk_mode = VK_MODE
+    old_mfk = getattr(gs_publish, "YT_MADE_FOR_KIDS", None)
+    try:
+        if targets.get("vk_mode"):
+            # Только для выбора ветки дубля vk_clip (VK-часть не трогаем).
+            VK_MODE = str(targets["vk_mode"])
+        if "yt_made_for_kids" in manifest:
+            gs_publish.YT_MADE_FOR_KIDS = bool(manifest["yt_made_for_kids"])
+
+        gs_progress.step(
+            9, "Публикую",
+            hint=f"из манифеста: {', '.join(sorted(plan.platforms)) or 'нет'}")
+
+        _enter_stage(st, "publish")
+        _run_stage(
+            st, "publish",
+            lambda: _stage_publish(st, plan, manifest=manifest))
+
+        if dry_run:
+            gs_progress.skip(9, "Публикую", reason="dry-run")
+            _write_run_summary(_build_run_summary(
+                st, status="ok", exit_code=0))
+            return 0
+
+        # Площадки, пропущенные как уже опубликованные, в state уже ok;
+        # отражаем это в сводке, иначе прогон выглядит как «ничего не
+        # опубликовано». В state повторно не пишем.
+        for key in _planned_publish_keys(st, plan):
+            if key in (st.publication_results or {}):
+                continue
+            if is_platform_published(st.run_id, key):
+                st.publication_results[key] = "ok"
+                print(f"[skip] {key}: уже опубликовано (по state) — пропускаю")
+            else:
+                st.publication_results[key] = "skipped"
+        if any(v == "ok" for v in st.publication_results.values()):
+            st.published_any = True
+
+        if st.published_any:
+            gs_progress.ok(9, "Публикую")
+        elif st.failures:
+            gs_progress.fail(9, "Публикую",
+                             err="; ".join(str(f)[:100] for f in st.failures))
+        elif st.manual_publications or st.ambiguous_publications:
+            parts = []
+            if st.manual_publications:
+                parts.append("вручную: " + ", ".join(st.manual_publications))
+            if st.ambiguous_publications:
+                parts.append(
+                    "не подтверждено: " + ", ".join(st.ambiguous_publications))
+            gs_progress.fail(
+                9, "Публикую",
+                err="нет подтверждённых публикаций; " + "; ".join(parts))
+        else:
+            gs_progress.skip(9, "Публикую", reason="все платформы пропущены")
+    except Exception as e:
+        log.exception("publish-only упал")
+        print(f"КРИТИЧНО: публикация упала — {type(e).__name__}: {e}")
+        st.crashed = True
+        st.error = redact(str(e))
+        try:
+            mark_failed(st.run_id, "publish", str(e))
+        except Exception as me:
+            log.exception("mark_failed упал: %s", me)
+        try:
+            notify_failure(st.run_id, "publish", str(e))
+        except Exception as ne:
+            log.exception("notify_failure упал: %s", ne)
+    finally:
+        VK_MODE = old_vk_mode
+        if old_mfk is not None:
+            gs_publish.YT_MADE_FOR_KIDS = old_mfk
+
+    rc = _report_result(st)
+    _write_run_summary(
+        _build_run_summary(st, status=_summary_status(st, rc), exit_code=rc))
+    return rc
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1624,12 +1372,27 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["all", "script", "publish"],
         help=(
             "all — полный прогон (по умолчанию); script — останов после сценария; "
-            "publish — полный прогон + публикация (публикация не отдельная стадия)"
+            "publish — только публикация из runs/<run_id>/manifest.json без "
+            "генерации и рендера (--run-id <id>, иначе самый свежий прогон)"
         ),
+    )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="run_id (runs/<id>) для --stage publish; по умолчанию самый свежий runs/* с manifest.json",
+    )
+    parser.add_argument(
+        "--run-dir",
+        dest="run_dir",
+        default=None,
+        help="папка прогона для --stage publish (приоритет над --run-id)",
     )
     return parser
 
 
 if __name__ == "__main__":
     args = _build_parser().parse_args()
-    sys.exit(main(dry_run=args.dry_run, stage=args.stage))
+    sys.exit(main(
+        dry_run=args.dry_run, stage=args.stage,
+        run_id=args.run_id, run_dir_path=args.run_dir,
+    ))

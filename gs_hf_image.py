@@ -34,7 +34,6 @@ import binascii
 import io
 import json
 import logging
-import os
 import re
 import time
 import urllib.error
@@ -45,9 +44,20 @@ from urllib.parse import quote, urljoin, urlparse
 import httpx
 from PIL import Image
 
-from gs_env import env_bool, env_float, env_int
+from gs_settings import get_bool, get_float, get_int, get_secret, get_str
 from gs_http import GradioTransport
 from gs_redact import redact
+import gs_hf_common as _hf_common
+from gs_hf_common import (
+    _ALLOWED_DOWNLOAD_HOSTS,  # noqa: F401  (реэкспорт для патчей тестов)
+    _ALLOWED_DOWNLOAD_SUFFIXES,  # noqa: F401  (реэкспорт для патчей тестов)
+    _QUOTA_MARKERS,  # noqa: F401  (реэкспорт для патчей тестов)
+    _SafeRedirectHandler,
+    _is_allowed_download_url,
+    _is_quota_error,
+    _space_base_url,
+    _trusted_download_hosts,
+)
 
 log = logging.getLogger(__name__)
 
@@ -60,17 +70,6 @@ _SPACE_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
 )
 
-# Однозначные маркеры исчерпания квоты (те же, что в gs_hf_animate.py).
-_QUOTA_MARKERS = (
-    "exceeded your gpu quota",
-    "gpu quota",
-    "quota exceeded",
-    "out of gpu",
-    "out of gpu capacity",
-)
-
-_ALLOWED_DOWNLOAD_SUFFIXES = (".hf.space", ".huggingface.co", ".hf.co")
-_ALLOWED_DOWNLOAD_HOSTS = ("huggingface.co", "hf.co")
 
 # Состояние в пределах процесса (одного прогона GitHub Actions).
 _quota_exhausted = False
@@ -98,7 +97,7 @@ def reset_hf_image_state():
 
 def hf_image_enabled() -> bool:
     """Включён ли Space-блок картинок (USE_HF_IMAGE=on, по умолчанию off)."""
-    return env_bool(
+    return get_bool(
         "USE_HF_IMAGE", False,
         on_invalid=lambda raw: log.warning(
             "USE_HF_IMAGE=%r не bool — считаю off", raw),
@@ -117,7 +116,7 @@ def hf_space_skip_reason(token: Optional[str] = None) -> str:
         return str(e)
     if not spaces:
         return "HF_IMAGE_SPACE пуст или отключён"
-    tok = (token if token is not None else os.getenv("HF_TOKEN") or "").strip()
+    tok = (token if token is not None else get_secret("HF_TOKEN")).strip()
     if not tok:
         return "нет HF_TOKEN"
     if _quota_exhausted:
@@ -127,73 +126,14 @@ def hf_space_skip_reason(token: Optional[str] = None) -> str:
     return ""
 
 def _spaces_list() -> list:
-    raw = os.getenv("HF_IMAGE_SPACE")
-    if raw is None:
-        raw = _DEFAULT_SPACE
-    cleaned = raw.strip().strip('"').strip("'")
-    if cleaned.lower() in ("off", "no", "0", "false", "none"):
-        return []
-    if not cleaned:
-        return []
-    spaces = []
-    for item in cleaned.split(","):
-        s = item.strip().strip('"').strip("'")
-        if not s:
-            continue
-        if not _SPACE_RE.match(s):
-            log.warning(
-                "HF_IMAGE_SPACE: элемент не owner/name — пропускаю: %r", s)
-            continue
-        spaces.append(s)
-    if not spaces:
-        raise HFImageSkipped(
-            f"HF_IMAGE_SPACE={raw!r} — нет валидных элементов (owner/name)")
-    return spaces
-
-
-def _space_base_url(space: str) -> str:
-    # HF subdomain: lower-case, разделители (/, ., _, …) → дефис.
-    # Пример: black-forest-labs/FLUX.1-schnell →
-    #         black-forest-labs-flux-1-schnell.hf.space
-    slug = re.sub(r"[^a-z0-9-]+", "-", space.lower().replace("/", "-"))
-    return f"https://{slug.strip('-')}.hf.space"
-
-
-def _trusted_download_hosts(spaces) -> set:
-    hosts = set()
-    for space in spaces:
-        try:
-            host = (urlparse(_space_base_url(space)).hostname or "").lower()
-        except Exception:
-            continue
-        if host:
-            hosts.add(host.rstrip("."))
-    return hosts
-
-
-def _is_allowed_download_url(url: str) -> bool:
-    """Только https и домены HF (токен не уйдёт на чужой хост/file://)."""
-    try:
-        p = urlparse(url)
-    except Exception:
-        return False
-    if p.scheme != "https":
-        return False
-    host = (p.hostname or "").lower().rstrip(".")
-    if not host:
-        return False
-    return host in _ALLOWED_DOWNLOAD_HOSTS or any(
-        host.endswith(s) for s in _ALLOWED_DOWNLOAD_SUFFIXES)
-
-
-def _is_quota_error(msg: str) -> bool:
-    low = (msg or "").lower()
-    return any(m in low for m in _QUOTA_MARKERS)
+    return _hf_common._spaces_list(
+        "HF_IMAGE_SPACE", _DEFAULT_SPACE, HFImageSkipped,
+        validator=_SPACE_RE.match, strip_item_quotes=True,
+    )
 
 
 def _mask(s: str, token: str) -> str:
-    s = redact(s)
-    return s.replace(token, "***") if token and token in s else s
+    return _hf_common._mask(redact(s), token)
 
 
 # ────────────────────────────────────────────────────── schema/payload
@@ -230,11 +170,11 @@ def _parse_schema(named: dict, endpoint: str) -> list:
 
 
 def _env_int_opt(name: str) -> Optional[int]:
-    raw = (os.getenv(name) or "").strip()
+    raw = get_str(name, "")
     if not raw:
         return None
     try:
-        return int(raw)
+        return get_int(name, 0)
     except ValueError:
         log.warning("%s=%r не число — беру дефолт схемы", name, raw)
         return None
@@ -263,7 +203,7 @@ def _build_payload(schema: list, prompt: str) -> list:
         elif "negative" in name:
             values.append(default if default is not None else "")
         elif "random" in name and "seed" in name:
-            values.append(env_bool("HF_IMAGE_RANDOMIZE_SEED", True))
+            values.append(get_bool("HF_IMAGE_RANDOMIZE_SEED", True))
         elif name == "seed" or name.endswith("_seed"):
             v = _env_int_opt("HF_IMAGE_SEED")
             if v is None:
@@ -281,10 +221,10 @@ def _build_payload(schema: list, prompt: str) -> list:
                 v = default if isinstance(default, int) and default > 0 else 4
             values.append(max(1, min(50, v)))
         elif "guidance" in name or name in ("cfg", "cfg_scale"):
-            raw = (os.getenv("HF_IMAGE_GUIDANCE_SCALE") or "").strip()
+            raw = get_str("HF_IMAGE_GUIDANCE_SCALE", "")
             if raw:
                 try:
-                    values.append(float(raw))
+                    values.append(get_float("HF_IMAGE_GUIDANCE_SCALE", 0.0))
                 except ValueError:
                     log.warning(
                         "HF_IMAGE_GUIDANCE_SCALE=%r не число — дефолт Space",
@@ -327,20 +267,6 @@ def _normalize_image(data: bytes) -> bytes:
             f"{redact(str(e))[:120]})") from e
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Не даёт редиректу увести Authorization на чужой хост."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _is_allowed_download_url(newurl):
-            raise urllib.error.HTTPError(
-                newurl, code, "redirect to disallowed host", headers, fp)
-        newreq = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if newreq is not None:
-            old_host = (urlparse(req.full_url).hostname or "").lower()
-            new_host = (urlparse(newurl).hostname or "").lower()
-            if old_host != new_host:
-                newreq.remove_header("Authorization")
-        return newreq
 
 
 _SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
@@ -379,11 +305,11 @@ def _download_image_bytes(url: str, token: str, trusted_hosts: set,
                         "скачивание результата превысило дедлайн пайплайна")
     except urllib.error.HTTPError as e:
         raise RuntimeError(
-            f"скачивание результата: HTTP {e.code}: {redact(str(e))[:120]}")
+            f"скачивание результата: HTTP {e.code}: {redact(str(e))[:120]}") from e
     except Exception as e:
         raise RuntimeError(
             f"скачивание результата не удалось ({type(e).__name__}: "
-            f"{redact(str(e))[:160]})")
+            f"{redact(str(e))[:160]})") from e
     return _normalize_image(b"".join(chunks))
 
 
@@ -391,13 +317,13 @@ def _decode_data_uri(uri: str) -> bytes:
     try:
         header, b64data = uri.split(",", 1)
     except ValueError:
-        raise RuntimeError("data:-URI без запятой")
+        raise RuntimeError("data:-URI без запятой") from None
     if ";base64" not in header.lower():
         raise RuntimeError("data:-URI не в base64 — не поддерживается")
     try:
         raw = base64.b64decode(b64data, validate=False)
     except (ValueError, binascii.Error) as e:
-        raise RuntimeError(f"data:-URI не декодируется ({e})")
+        raise RuntimeError(f"data:-URI не декодируется ({e})") from e
     return _normalize_image(raw)
 
 
@@ -534,7 +460,7 @@ class HFImageClient:
             if _is_quota_error(body):
                 raise HFImageQuotaExhausted(f"quota: {body}") from e
             raise RuntimeError(
-                f"POST Space → HTTP {e.response.status_code}: {body[:300]}")
+                f"POST Space → HTTP {e.response.status_code}: {body[:300]}") from e
         except RuntimeError:
             raise
         except Exception as e:
@@ -567,8 +493,8 @@ class HFImageClient:
                     if current_event == "error":
                         msg = redact(raw[:300])
                         if _is_quota_error(msg):
-                            raise HFImageQuotaExhausted(msg[:300])
-                        raise RuntimeError(f"SSE error: {msg[:300]}")
+                            raise HFImageQuotaExhausted(msg[:300]) from None
+                        raise RuntimeError(f"SSE error: {msg[:300]}") from None
                     continue
                 if current_event == "error":
                     msg = (parsed.get("error", parsed.get("message", parsed))
@@ -597,7 +523,7 @@ class HFImageClient:
             if _is_quota_error(body):
                 raise HFImageQuotaExhausted(f"quota: {body}") from e
             raise RuntimeError(
-                f"GET Space → HTTP {e.response.status_code}: {body[:300]}")
+                f"GET Space → HTTP {e.response.status_code}: {body[:300]}") from e
         except Exception as e:
             raise RuntimeError(
                 f"SSE-поток Space прервался ({type(e).__name__}: "
@@ -631,21 +557,23 @@ def generate(prompt: str, token: Optional[str] = None, *,
         raise HFImageSkipped("HF_IMAGE_SPACE пуст или отключён")
     if not (prompt or "").strip():
         raise RuntimeError("пустой промт для Space-картинки")
-    tok = (token if token is not None else os.getenv("HF_TOKEN") or "").strip()
+    tok = (token if token is not None else get_secret("HF_TOKEN")).strip()
     if not tok:
         raise HFImageSkipped("нет HF_TOKEN")
     if _quota_exhausted:
         raise HFImageQuotaExhausted(
             "дневная квота ZeroGPU уже исчерпана в этом прогоне")
 
-    deadline = time.time() + env_float("HF_IMAGE_DEADLINE_SEC", _DEFAULT_DEADLINE)
+    deadline = time.time() + get_float(
+        "HF_IMAGE_DEADLINE_SEC", _DEFAULT_DEADLINE,
+        on_invalid=lambda raw: None)
     if deadline_ts is not None:
         deadline = min(deadline, float(deadline_ts))
         if time.time() >= deadline:
             raise RuntimeError(
                 "HF Space image: дедлайн пайплайна истёк до запроса")
-    retries = env_int("HF_IMAGE_RETRY", 1)
-    delay = env_float("HF_IMAGE_RETRY_DELAY", 2.0)
+    retries = get_int("HF_IMAGE_RETRY", 1, on_invalid=lambda raw: None)
+    delay = get_float("HF_IMAGE_RETRY_DELAY", 2.0, on_invalid=lambda raw: None)
     clients = {}
     last_err = None
     try:

@@ -817,7 +817,7 @@ class TestStageDeadlines(unittest.TestCase):
                                   return_value=False), \
                 mock.patch.object(generate_short, "assemble_and_render",
                                   side_effect=slow_render) as ar, \
-                mock.patch.object(generate_short, "shutil") as shutil_m, \
+                mock.patch.object(generate_short, "shutil"), \
                 mock.patch.object(generate_short, "mark_stage") as mark, \
                 mock.patch.object(generate_short, "THUMB_ON", True), \
                 mock.patch.object(generate_short, "make_thumbnail") as thumb, \
@@ -851,7 +851,7 @@ class TestStageDeadlines(unittest.TestCase):
                 mock.patch.object(generate_short, "stage_done",
                                   return_value=False), \
                 mock.patch.object(generate_short, "assemble_and_render") as ar, \
-                mock.patch.object(generate_short, "shutil") as shutil_m, \
+                mock.patch.object(generate_short, "shutil"), \
                 mock.patch.object(generate_short, "mark_stage"), \
                 mock.patch.object(generate_short, "THUMB_ON", True), \
                 mock.patch.object(generate_short, "make_thumbnail",

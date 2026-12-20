@@ -13,7 +13,6 @@
 # Перенесено из gs_api.py; имена для импорта сохранены (gpt, _hf_gpt,
 # _yandex_gpt, _parse_gpt_response).
 
-import os
 import re
 import time
 from typing import Optional
@@ -27,14 +26,15 @@ from gs_http import (
     post_with_retry,
 )
 from gs_redact import redact
+from gs_settings import get_raw, get_secret
 
 # ── Переключатель бэкенда генерации ──────────────────────────────
 # GEN_BACKEND: "hf" (по умолчанию) — HF с откатом на Yandex;
 #              "yandex" — только Yandex.
-GEN_BACKEND = (os.environ.get("GEN_BACKEND") or "hf").strip().lower()
-HF_TOKEN = (os.environ.get("HF_TOKEN") or "").strip()
+GEN_BACKEND = (get_raw("GEN_BACKEND") or "hf").strip().lower()
+HF_TOKEN = get_secret("HF_TOKEN")
 # v13: текстовая модель — DeepSeek-V4-Pro (reasoning, сильный русский).
-HF_TEXT_MODEL = (os.environ.get("HF_TEXT_MODEL")
+HF_TEXT_MODEL = (get_raw("HF_TEXT_MODEL")
                  or "deepseek-ai/DeepSeek-V4-Pro").strip()
 HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
 
@@ -75,7 +75,7 @@ def parse_gpt_response(
     try:
         j = r.json()
     except ValueError:
-        raise ValueError("HTTP 200, но невалидный ответ API")
+        raise ValueError("HTTP 200, но невалидный ответ API") from None
     content = None
     finish = None
     if isinstance(j, dict) and "choices" in j:
@@ -83,7 +83,7 @@ def parse_gpt_response(
             content = j["choices"][0]["message"]["content"]
             finish = j["choices"][0].get("finish_reason")
         except (KeyError, IndexError, TypeError, AttributeError):
-            raise ValueError("HTTP 200, но невалидный ответ API")
+            raise ValueError("HTTP 200, но невалидный ответ API") from None
     elif isinstance(j, dict) and "result" in j:
         # Нативный YandexGPT: result.alternatives[0].message.text
         try:
@@ -93,7 +93,7 @@ def parse_gpt_response(
             if "TRUNCATED" in status:
                 finish = "length"
         except (KeyError, IndexError, TypeError, AttributeError):
-            raise ValueError("HTTP 200, но невалидный ответ API")
+            raise ValueError("HTTP 200, но невалидный ответ API") from None
     else:
         raise ValueError("HTTP 200, но невалидный ответ API")
     if content is None:
@@ -195,7 +195,7 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
                 raise
             if not _retry_wait(5, deadline_ts):
                 raise RuntimeError(
-                    "HF GPT: дедлайн пайплайна истёк — повтор после сетевой ошибки отменён")
+                    "HF GPT: дедлайн пайплайна истёк — повтор после сетевой ошибки отменён") from e
             continue
         if r.status_code == 200:
             try:

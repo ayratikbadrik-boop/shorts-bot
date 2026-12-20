@@ -973,11 +973,11 @@ class TestPublishVk(unittest.TestCase):
 
     def test_missing_tokens_raise(self):
         log = []
-        with self._patched(log, community="") as ns:
+        with self._patched(log, community=""):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.publish_vk(self.video, "T", "D")
         self.assertIn("VK_COMMUNITY_TOKEN", str(cm.exception))
-        with self._patched(log) as ns:
+        with self._patched(log):
             with patch.object(gs_publish, "GROUP", ""):
                 with self.assertRaises(RuntimeError) as cm:
                     gs_publish.publish_vk(self.video, "T", "D")
@@ -1020,7 +1020,7 @@ class TestPublishVk(unittest.TestCase):
         def save_fn(tok, p):
             return dict(self.SAVE_BASE, _tok=tok)
 
-        with self._patched(log, save_fn=save_fn, post_return=self._upload_ok()) as ns:
+        with self._patched(log, save_fn=save_fn, post_return=self._upload_ok()):
             with self.assertRaises(gs_publish.VkAmbiguous) as cm:
                 gs_publish.publish_vk(self.video, "T", "D")
         self.assertIn("post_id", str(cm.exception))
@@ -1029,7 +1029,7 @@ class TestPublishVk(unittest.TestCase):
     def test_post_id_not_found_ambiguous(self):
         log = []
         with self._patched(log, getbyid_fn=lambda tok, p: {"items": []},
-                           post_return=self._upload_ok()) as ns:
+                           post_return=self._upload_ok()):
             with self.assertRaises(gs_publish.VkAmbiguous):
                 gs_publish.publish_vk(self.video, "T", "D")
 
@@ -1039,7 +1039,7 @@ class TestPublishVk(unittest.TestCase):
         r.status_code = 400
         r.text = "bad file"
         r.raise_for_status.side_effect = requests.HTTPError("400 Client Error")
-        with self._patched(log, post_return=r) as ns:
+        with self._patched(log, post_return=r):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.publish_vk(self.video, "T", "D")
         self.assertNotIsInstance(cm.exception, gs_publish.VkAmbiguous)
