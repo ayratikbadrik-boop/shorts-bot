@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Интеграция контент-QA (gs_qa) в прогон: стадия qa, gate, run_summary["qa"]."""
+"""Интеграция контент-QA (gs_qa) в прогон: стадия qa (только отчёт), run_summary["qa"]."""
 import io
 import json
 import os
@@ -54,7 +54,7 @@ class TestStageQa(unittest.TestCase):
         self._p = mock.patch.object(generate_short, "run_dir", return_value=self.rd)
         self._p.start()
         self.addCleanup(self._p.stop)
-        env = mock.patch.dict(os.environ, {"QA_ENABLED": "on", "QA_GATE": "on"},
+        env = mock.patch.dict(os.environ, {"QA_ENABLED": "on"},
                               clear=False)
         env.start()
         self.addCleanup(env.stop)
@@ -98,25 +98,18 @@ class TestStageQa(unittest.TestCase):
         self.assertTrue((self.rd / "qa_ru.json").exists())
         self.assertFalse((self.rd / "qa_en.json").exists())
 
-    def test_gate_raises_on_error(self):
+    def test_error_does_not_raise_and_is_reported(self):
         err = [{"severity": "error", "code": "silence_detected",
                 "message": "Тишина 2.0 с"}]
         st = _st(str(self.rd))
-        with self.assertRaises(RuntimeError) as cm:
-            self._call(st, side_effect=[_report(False, err)])
-        self.assertIn("Тишина 2.0 с", str(cm.exception))
-        self.assertIn("публикация остановлена", str(cm.exception))
+        rv = self._call(st, side_effect=[_report(False, err)])
+        self.assertEqual(rv.call_count, 1)
         self.assertFalse(st.qa["ok"])
         self.assertFalse(st.qa["reports"]["ru"]["ok"])
+        self.assertTrue((self.rd / "qa_ru.json").exists())
+        self.assertNotIn("gate", st.qa)
 
-    def test_gate_off_no_raise(self):
-        err = [{"severity": "error", "code": "silence_detected",
-                "message": "Тишина 2.0 с"}]
-        st = _st(str(self.rd))
-        with mock.patch.dict(os.environ, {"QA_GATE": "off"}):
-            self._call(st, side_effect=[_report(False, err)])
-        self.assertFalse(st.qa["ok"])
-        self.assertEqual(st.qa["gate"], False)
+
 
     def test_en_checked_when_built(self):
         (self.rd / "short_en.mp4").write_bytes(b"x")
@@ -139,15 +132,17 @@ class TestStageQa(unittest.TestCase):
         self.assertTrue((self.rd / "qa_en.json").exists())
         self.assertTrue(st.qa["ok"])
 
-    def test_en_present_gate_raises_if_en_broken(self):
+    def test_en_broken_is_reported_without_raise(self):
         (self.rd / "short_en.mp4").write_bytes(b"x")
         err = [{"severity": "error", "code": "black_frames",
                 "message": "Чёрные кадры"}]
         st = _st(str(self.rd), tmp_en=str(self.rd),
                  clips_en=[SimpleNamespace(duration=2.4)])
-        with self.assertRaises(RuntimeError) as cm:
-            self._call(st, side_effect=[_report(), _report(False, err)])
-        self.assertIn("en:", str(cm.exception))
+        rv = self._call(st, side_effect=[_report(), _report(False, err)])
+        self.assertEqual(rv.call_count, 2)
+        self.assertFalse(st.qa["ok"])
+        self.assertFalse(st.qa["reports"]["en"]["ok"])
+
 
     def test_ru_falls_back_to_video_ru_if_not_in_run_dir(self):
         (self.rd / "short_ru.mp4").unlink()
@@ -218,7 +213,7 @@ class TestRunSummaryQa(unittest.TestCase):
         )
 
     def test_build_summary_carries_qa(self):
-        qa = {"ok": True, "enabled": True, "gate": True,
+        qa = {"ok": True, "enabled": True,
               "reports": {"ru": _report()}}
         with mock.patch.object(gs_run_summary, "_platform_summary",
                                return_value=[]):

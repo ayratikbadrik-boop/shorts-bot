@@ -80,7 +80,6 @@ class TestCheckConfigValid(unittest.TestCase):
             "KEEP_VIDEO": "off",
             "KEEP_TMP": "off",
             "QA_ENABLED": "on",
-            "QA_GATE": "on",
         }
         self.assertEqual(check_config(env), ([], []))
 

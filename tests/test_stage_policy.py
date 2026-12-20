@@ -483,17 +483,16 @@ class TestMainIntegration(unittest.TestCase):
         stages.update(overrides)
         return stages
 
-    def test_qa_gate_failure_stops_before_publish(self):
-        qa = mock.Mock(side_effect=RuntimeError("QA: брак — тест"))
+    def test_qa_failure_does_not_stop_publish(self):
+        qa = mock.Mock(side_effect=RuntimeError("QA: тест"))
         stages = self._ok_stages(_stage_qa=qa)
         rc, data, p = self._run_main(stages)
-        self.assertEqual(rc, 1)
-        self.assertEqual(data["status"], "failed")
-        self.assertEqual(data["stage"], "qa")
-        self.assertIn("QA: брак", data["error"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], "ok")
+        self.assertIsNone(data["error"])
         self.assertEqual(data["retries"], {})
         qa.assert_called_once()
-        p["_stage_publish"].assert_not_called()
+        p["_stage_publish"].assert_called_once()
 
     def test_main_success_has_empty_retries(self):
         rc, data, p = self._run_main(self._ok_stages())

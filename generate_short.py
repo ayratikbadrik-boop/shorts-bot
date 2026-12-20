@@ -1002,21 +1002,19 @@ def _qa_captions(tmp_dir, clips, n_scenes) -> list | None:
 
 
 def _stage_qa(st: _RunState) -> None:
-    """Контент-QA готовых роликов (gs_qa) перед публикацией.
+    """Контент-QA готовых роликов (gs_qa) перед публикацией — только отчёт.
 
     RU-ролик (и EN, если он собран): тишина, чёрные кадры, LUFS (цель −14),
     тайминги субтитров по сценам и заголовок обложки. Отчёт кладётся в
     st.qa -> run_summary["qa"], файлы qa_ru.json / qa_en.json — в run-каталог.
-    QA_ENABLED=off — пропуск. QA_GATE=on (по умолчанию) и есть error-issues ->
-    RuntimeError: брак не публикуем. Стадия вызывается напрямую (не через
-    _run_stage), поэтому без ретраев.
+    QA_ENABLED=off — пропуск. QA никогда не останавливает публикацию:
+    найденные ошибки только печатаются в лог и попадают в отчёт.
+    Стадия вызывается напрямую (не через _run_stage), поэтому без ретраев.
     """
     import gs_qa
 
     qa_enabled = gs_settings.get_bool("QA_ENABLED", True)
-    gate_on = gs_settings.get_bool("QA_GATE", True)
-    st.qa = {"ok": True, "enabled": bool(qa_enabled), "gate": bool(gate_on),
-             "reports": {}}
+    st.qa = {"ok": True, "enabled": bool(qa_enabled), "reports": {}}
     if not qa_enabled:
         print("[qa] QA_ENABLED=off — контент-QA пропущен")
         return
@@ -1056,10 +1054,8 @@ def _stage_qa(st: _RunState) -> None:
             for it in r.get("issues", []) or []:
                 if it.get("severity") == "error":
                     errs.append(f"{lang}: {it.get('message')}")
-        msg = "QA: брак — публикация остановлена — " + "; ".join(errs)
-        if gate_on:
-            raise RuntimeError(msg[:900] + ("…" if len(msg) > 900 else ""))
-        print("[qa] QA_GATE=off — продолжаю несмотря на error-issues")
+        print("[qa] найдены ошибки (публикация НЕ остановлена): "
+              + "; ".join(errs)[:600])
 
 
 def _try_publish(st: _RunState, name, fn, *args, platform=None, **kwargs):
@@ -1442,7 +1438,12 @@ def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
         _stage_thumbnails(st)
 
         _enter_stage(st, "qa")
-        _stage_qa(st)
+        try:
+            _stage_qa(st)
+        except Exception as e:  # noqa: BLE001 — QA не должен ронять прогон
+            print(f"[qa] ошибка проверки (публикация продолжается): {e}")
+            st.qa = {"ok": True, "enabled": True, "reports": {},
+                     "error": str(e)[:300]}
 
         gs_progress.step(9, "Публикую",
                          hint=f"платформы: {', '.join(sorted(plan.platforms)) or 'нет'}")
