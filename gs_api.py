@@ -147,8 +147,9 @@ def _sanitize_for_art(text: str) -> str:
     """Заменяет триггерные слова, которые блокирует Alice AI (Yandex ART).
 
     «Школьник» + «древний город» = HTTP 400. «Мальчик» + «древний город» = OK.
-    Применяется и к HF-промтам — замены безобидны и там, зато при откате
-    на Yandex промт уже чистый.
+    Применяется к Yandex ART и HF Inference-промтам. HF Space
+    (USE_HF_IMAGE=on) получает оригинал, переведённый на английский,
+    поэтому ART-эвфемизмы («комната» вместо «класс») его не портят.
     """
     if not text:
         return text
@@ -354,7 +355,9 @@ def _flux_safe(
     # Отдельный HF Space (ZeroGPU) — выключен по умолчанию.
     if hf_image_enabled():
         try:
-            full = _compose_prompt(scene_clean, master_clean, style_clean)
+            # Оригинал, а не ART-очищенный текст: HF-перевод должен сохранить
+            # смысл («класс», «школа»), а не эвфемизмы для модерации Яндекса.
+            full = _compose_prompt(scene, master, style)
             en_prompt = _translate_prompt_en(full)
             if not en_prompt:
                 raise HFImageSkipped(

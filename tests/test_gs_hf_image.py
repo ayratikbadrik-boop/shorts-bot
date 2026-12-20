@@ -361,6 +361,21 @@ class TestFluxSafeIntegration(unittest.TestCase):
         self.assertEqual(out, b"art")
         translate.assert_not_called()
 
+    def test_translation_uses_original_prompt_not_art_sanitized(self):
+        with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "_translate_prompt_en",
+                                  return_value="english prompt") as translate, \
+                mock.patch.object(gs_api, "_hf_space_image",
+                                  return_value=b"img"):
+            out = gs_api._flux_safe(
+                "ученик в классе", "учитель в школе", "стиль", label="кадр 1")
+        self.assertEqual(out, b"img")
+        sent = translate.call_args.args[0]
+        self.assertIn("классе", sent)
+        self.assertIn("школе", sent)
+        self.assertNotIn("комнате", sent)
+        self.assertNotIn("здании", sent)
+
     def test_translate_prompt_en_returns_clean_english(self):
         with mock.patch.object(
             gs_api, "gpt",
