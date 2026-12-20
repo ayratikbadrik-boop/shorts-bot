@@ -360,7 +360,8 @@ jobs:
           path: token-artifact
 
       - name: Install pynacl
-        run: python -m pip install --quiet --only-binary=:all: --require-hashes -r .github/requirements-rotate.txt
+        run: |
+          python -m pip install --quiet --only-binary=:all: --require-hashes -r .github/requirements-rotate.txt
 
       - name: Rotate VK refresh token
         env:
