@@ -279,7 +279,7 @@ def is_platform_published(run_id: str, platform: str) -> bool:
             if _ok(run.get("youtube_en")):
                 return True
             rec = run.get("youtube")
-            if _ok(rec):
+            if isinstance(rec, dict) and _ok(rec):
                 # RU-запись с lang="ru" не мешает дозапустить EN-версию.
                 # Старый формат язык не хранил — считаем, что EN уже мог
                 # уйти: лучше пропустить, чем задублировать ролик.

@@ -467,7 +467,7 @@ def _filler_scenes(topic, char, need, existing):
         "А теперь внимание, вопрос на засыпку!",
     ]
     seen = {plain_text(t).strip().lower() for t in existing}
-    out = []
+    out: list[dict] = []
     for t in fillers:
         if len(out) >= need:
             break

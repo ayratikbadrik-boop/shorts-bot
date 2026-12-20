@@ -38,7 +38,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
@@ -73,8 +73,8 @@ _SPACE_RE = re.compile(
 
 # Состояние в пределах процесса (одного прогона GitHub Actions).
 _quota_exhausted = False
-_dead_spaces = set()
-_fail_streak = {}
+_dead_spaces: set[str] = set()
+_fail_streak: dict[str, int] = {}
 _last_ok_space = None  # последний успешный Space (приоритет на след. вызов)
 
 
@@ -143,7 +143,7 @@ def _mask(s: str, token: str) -> str:
 def _choose_endpoint(named: dict) -> Optional[str]:
     """Выбрать эндпоинт генерации картинки по /gradio_api/info."""
     preferred = ("infer", "generate_image", "generate", "predict", "run")
-    by_stripped = {}
+    by_stripped: dict[str, str] = {}
     for n in named:
         key = n.strip("/").lower()
         by_stripped.setdefault(key, n)
@@ -194,7 +194,7 @@ def _clamp_size(v, default: int) -> int:
 
 def _build_payload(schema: list, prompt: str) -> list:
     """Собрать data[] строго в порядке параметров, объявленных Space."""
-    values = []
+    values: list[Any] = []
     has_prompt = False
     for p in schema:
         name = (p.get("name") or "").lower()
@@ -256,10 +256,10 @@ def _normalize_image(data: bytes) -> bytes:
             im.load()
             if im.size[0] < 50 or im.size[1] < 50:
                 raise RuntimeError(f"картинка меньше 50 px ({im.size})")
-            if im.mode not in ("RGB", "RGBA", "L", "LA"):
-                im = im.convert("RGB")
+            out_im = (im.convert("RGB")
+                      if im.mode not in ("RGB", "RGBA", "L", "LA") else im)
             buf = io.BytesIO()
-            im.save(buf, format="PNG")
+            out_im.save(buf, format="PNG")
             return buf.getvalue()
     except RuntimeError:
         raise
@@ -424,8 +424,8 @@ class HFImageClient:
         self.headers = self.transport.headers
         self._client = self.transport._client
         self._deadline_ts = deadline_ts
-        self.endpoint = None
-        self._schema = []
+        self.endpoint: str | None = None
+        self._schema: list[dict] = []
         self._load_schema()
 
     def close(self):
@@ -453,9 +453,12 @@ class HFImageClient:
         if time.time() > deadline_ts:
             raise RuntimeError("дедлайн Space-картинки истёк до запроса")
         data = _build_payload(self._schema, prompt)
-        url = f"{self.base_url}/gradio_api/call/{self.endpoint.strip('/')}"
+        endpoint = self.endpoint
+        if endpoint is None:
+            raise RuntimeError("эндпоинт Space не выбран (_load_schema не отработал)")
+        url = f"{self.base_url}/gradio_api/call/{endpoint.strip('/')}"
         try:
-            r = self.transport.submit(self.endpoint, data, deadline_ts)
+            r = self.transport.submit(endpoint, data, deadline_ts)
             r.raise_for_status()
         except httpx.HTTPStatusError as e:
             body = redact(e.response.text[:500])
@@ -499,13 +502,13 @@ class HFImageClient:
                         raise RuntimeError(f"SSE error: {msg[:300]}") from None
                     continue
                 if current_event == "error":
-                    msg = (parsed.get("error", parsed.get("message", parsed))
-                           if isinstance(parsed, dict)
-                           and "error" in parsed else parsed)
-                    msg = str(msg)
-                    if _is_quota_error(msg):
-                        raise HFImageQuotaExhausted(msg[:300])
-                    raise RuntimeError(f"SSE error: {msg[:300]}")
+                    raw_msg = (parsed.get("error", parsed.get("message", parsed))
+                               if isinstance(parsed, dict)
+                               and "error" in parsed else parsed)
+                    err_msg = str(raw_msg)
+                    if _is_quota_error(err_msg):
+                        raise HFImageQuotaExhausted(err_msg[:300])
+                    raise RuntimeError(f"SSE error: {err_msg[:300]}")
                 # complete-событие Gradio: [image_ref, seed]. Служебные
                 # dict/list прогресса (generating/heartbeat) без ссылки
                 # на картинку пропускаем до complete.
@@ -577,7 +580,7 @@ def generate(prompt: str, token: Optional[str] = None, *,
     retries = get_int("HF_IMAGE_RETRY", 1, on_invalid=lambda raw: None)
     delay = get_float("HF_IMAGE_RETRY_DELAY", 2.0, on_invalid=lambda raw: None)
     clients = {}
-    last_err = None
+    last_err: Exception | None = None
     # Детерминированный приоритет: последний успешный Space первым,
     # мёртвые исключены, остальные — в порядке HF_IMAGE_SPACE.
     candidates = _hf_common.order_spaces(
@@ -693,6 +696,7 @@ def _self_test(verbose: bool = True) -> bool:
     ]}}
     ep = _choose_endpoint(named)
     check(ep == "/infer", "эндпоинт /infer не выбран")
+    assert ep is not None
     schema = _parse_schema(named, ep)
     try:
         payload = _build_payload(schema, "кот")

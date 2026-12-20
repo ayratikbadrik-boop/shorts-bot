@@ -93,7 +93,7 @@
 |---|---|---|
 | high | Управление хронометражом: бюджет слов от фактической скорости TTS, проверка каждой сцены, fail/перегенерация при > 58 с | ≥95% RU-роликов в диапазоне 38–50 с (сделано; волна 5: `tts_words_per_sec`/`words_budget`, `_stage_tts` с ранним fail) |
 | high | Автоматический контент-QA: тишина/сбои TTS, чёрные кадры, LUFS, рассинхрон субтитров, переполнение текста на обложке | отчёт QA в артефактах; брак не публикуется (сделано; волна 5: `gs_qa.py`, стадия `qa` + gate `QA_GATE`) |
-| high | Ускорение пайплайна: кэш изображений/TTS/анимации между CI-запусками, параллельная генерация в пределах лимитов, трекинг времени стадий | p95 полного прогона ≤ 20 мин (частично; волна 5: счётчики кэш-хитов и `timings` в `run_summary.json`) |
+| high | Ускорение пайплайна: кэш изображений/TTS/анимации между CI-запусками, параллельная генерация в пределах лимитов, трекинг времени стадий | p95 полного прогона ≤ 20 мин (сделано; волна 5: счётчики кэш-хитов и `timings` в `run_summary.json`; волна 7: параллельное оживление HF-сцен — env `HF_ANIM_PARALLEL`, дефолт 2, до 4) |
 | medium | Убрать предупреждение moviepy о последнем кадре анимации; упорядочить выбор HF Space | чистые логи, без заморозки последнего кадра (сделано; волна 5: last-frame moviepy, порядок HF Space) |
 | medium | Закрепить Kaggle-раннер (пин WanGP и его зависимостей), проверить fallback-режим | воспроизводимый Kaggle-путь |
 | medium | Паритет EN-версии (условно: только при `EN_YOUTUBE=on`): длительность, заголовки, теги, обложки | EN не уступает RU по качеству |
@@ -133,7 +133,7 @@
 | high | Мультиканальность/мультиязычность (RU, EN + 1–2 языка), конфиг на каждый канал | запуск второго канала без форка кода |
 | high | SLO и runbook: 99% успешных запусков, восстановление после сбоя, хранение и ротация секретов, rollback | инциденты закрываются по инструкции за часы, не дни |
 | medium | Оптимизация стоимости: бюджет на ролик, маршрутизация моделей, отчёт по расходам | стоимость на ролик снижается и контролируется |
-| medium | Архитектурная чистка: конфиг-схема с валидацией, типизация, CLI, при необходимости — разбиение на пакеты (частично сделано в волнах 2b–3a: `gs_settings`/`gs_env`, `gs_manifest`, `gs_stage_policy`, publish-only, разгрузка `gs_publish` и HF-модулей; `generate_short.py` остаётся крупным) | проще тестировать и развивать |
+| medium | Архитектурная чистка: конфиг-схема с валидацией, типизация, CLI, при необходимости — разбиение на пакеты (частично сделано в волнах 2b–3a и волне 8: `gs_settings`/`gs_env`, `gs_manifest`, `gs_stage_policy`, publish-only, разгрузка `gs_publish` и HF-модулей; волна 8 — валидация конфига `gs_config_check.py` + `--check-config`, mypy 1.19.1 в CI (36 модулей), CLI `gs_cli.py` с русским `--help`; разбиение на пакеты не делалось, `generate_short.py` остаётся крупным) | проще тестировать и развивать |
 | medium | Полная документация и передача знаний | новый разработчик запускает проект по README за < 1 дня |
 | low | Открытый шаблон/форк-инструкция | проект можно переиспользовать как шаблон |
 
@@ -226,6 +226,34 @@ gantt
 **Файлы:** новые — `gs_styles.py`, `prompts/styles.json`, `tests/test_gs_styles.py`, `tests/test_gs_styles_integration.py`; изменённые — `gs_script.py`, `gs_state.py`, `generate_short.py`, `gs_run_summary.py`, `.env.example`, `README.md`, `ROADMAP.md`, `docs/verification.md`.
 
 **Проверка:** `python -X utf8 -m unittest discover -s tests` → `Ran 1031 tests`, `OK (skipped=23)`; `python -m ruff check .` → `All checks passed!` (см. [docs/verification.md](docs/verification.md), раздел 7). Живые TTS/ffmpeg/сеть/платные API не вызывались — только mocked unit-тесты.
+
+## Волна 7 — Параллельное оживление HF-сцен (20.12.2026)
+
+**Что сделано:**
+
+- `gs_hf_animate.py`: `hf_animate_scenes_batch` оживляет сцены параллельно — `ThreadPoolExecutor`, число воркеров из env `HF_ANIM_PARALLEL` (дефолт 2, максимум 4; `1` — прежний последовательный путь в главном потоке; нечисловое → 2, ≤0 → 1). Результат — список той же длины и порядка (`out_paths[i]` для `items[i]`, `None` для неудачных).
+- Потокобезопасность: `dead`, `fail_streak`, `last_ok`, `clients`, признак исчерпания квоты и лог дедлайна — под `Lock`; у каждого потока свой HTTP-клиент Gradio на Space (закрываются в `finally`); `_PROMPT_EN_CACHE` защищён своим lock'ом.
+- `HFQuotaExhausted` — новые сцены не запускаются, уже запущенные дорабатывают и сохраняют результат; `deadline_ts` — новые сцены/повторы/Space не начинаются при остатке < `_HF_PIPELINE_MIN_LEFT`; per-scene дедлайн = `min(now + HF_ANIM_DEADLINE_SEC, deadline_ts)`.
+- При >1 Space и неизвестном `last_ok` первая сцена идёт синхронно «разведкой» (задаёт `last_ok`), остальные — через пул.
+- Исключение в сцене/потоке → лог и `None`, батч не падает. Логика «Space мёртв после `_DEAD_STREAK=2` неудач подряд» сохранена.
+- `gs_config.py`: `USE_KAGGLE` по умолчанию `off` (Kaggle не используется; в CI и раньше передавался `off`).
+
+**Файлы:** изменённые — `gs_hf_animate.py`, `gs_config.py`, `ROADMAP.md`, `README.md`; новый — `tests/test_hf_anim_parallel.py` (21 тест).
+
+**Проверка:** `python -X utf8 -m unittest discover -s tests` → `Ran 1052 tests`, `OK (skipped=23)`; `python -m ruff check .` → `All checks passed!`; `scripts/check_lock.py` → OK.
+
+## Волна 8 — Архитектурная чистка (20.12.2026)
+
+**Что сделано:**
+
+- Валидация конфига (`gs_config_check.py`): `check_config(env=None) -> (errors, warnings)` проверяет `PLATFORMS`, `GEN_BACKEND`, `VK_MODE`, `TTS_BACKEND`, числа (`MAX_TOTAL_SEC`, `STAGE_RETRIES`, `STAGE_RETRY_BACKOFF_SEC`, `STAGE_TIMEOUT_SEC`, `HF_ANIM_PARALLEL`, `HF_ANIM_DEADLINE_SEC`) и 20 булевых флагов; `format_report()` — отчёт без секретов («задан/не задан»). При ошибках `main()` пишет «Конфигурация: …» и выходит кодом 2 до создания прогона.
+- CLI (`gs_cli.py`): `--help` с русским описанием и примерами (работает без moviepy), флаги `--dry-run`, `--stage all|script|publish`, `--run-id`, `--run-dir` и новый `--check-config` (код 0 — ошибок нет, 1 — есть).
+- Типизация: `mypy==1.19.1` в CI (шаг «Type-check with Mypy» в `tests.yml`), настройки `[tool.mypy]` в `pyproject.toml`, список из 36 модулей; аннотации/сужения типов в 17 модулях без изменения поведения.
+- Тесты: новый `tests/test_config_check.py` (79 тестов).
+
+**Файлы:** новые — `gs_config_check.py`, `gs_cli.py`, `tests/test_config_check.py`; изменённые — `generate_short.py`, `pyproject.toml`, `.github/workflows/tests.yml`, 17 модулей (типы), 4 тестовых хелпера.
+
+**Проверка:** `python -X utf8 -m unittest discover -s tests` → `Ran 1131 tests`, `OK (skipped=23)`; `python -m ruff check .` → `All checks passed!`; `python -m mypy` → `Success: no issues found in 36 source files`; `scripts/check_lock.py` → OK.
 
 ---
 

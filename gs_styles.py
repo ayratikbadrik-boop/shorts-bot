@@ -186,6 +186,9 @@ def choose_style(topic="", mode=None, last_id=None, *, rng=None, path=None):
     elif kind == "random":
         chosen = rnd.choice(styles)
 
+    # Выше chosen присваивается в каждой ветке (id/auto/random), но для mypy
+    # сужаем Optional явно — поведение не меняется.
+    assert chosen is not None
     global _LAST_CHOICE
     _LAST_CHOICE = {
         "id": chosen["id"],

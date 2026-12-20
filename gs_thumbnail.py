@@ -30,7 +30,7 @@ def _thumb_from_scene(img0_path, tmp, bias=0.20):
         new_w = max(THUMB_W, int(round(img.width * scale)))
         new_h = max(THUMB_H, int(round(img.height * scale)))
         if (new_w, new_h) != img.size:
-            img = img.resize((new_w, new_h), Image.LANCZOS)
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
         left = (new_w - THUMB_W) // 2
         top = int((new_h - THUMB_H) * bias)
         top = max(0, min(new_h - THUMB_H, top))
@@ -114,7 +114,7 @@ def _add_thumb_caption(src_jpg, dst_dir, caption_text, tag="ru"):
             if len(lines) <= 2:
                 chosen_font, chosen_lines, chosen_size = font, lines, size
                 break
-        if chosen_font is None:
+        if chosen_font is None or chosen_lines is None:
             chosen_font = load_thumb_font(60)
             chosen_lines = wrap_words(text.split(), chosen_font, max_w=max_w)
             if len(chosen_lines) > 2:

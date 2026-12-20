@@ -88,8 +88,8 @@ class GradioHttpClient:
         self.timeout = timeout
         self.headers = self.transport.headers
         self._client = self.transport._client
-        self.endpoint = None       # например "/generate" или "/generate_video"
-        self._schema = []          # [{"name": ..., "default": ...}, ...]
+        self.endpoint: str | None = None  # например "/generate" или "/generate_video"
+        self._schema: list[dict] = []     # [{"name": ..., "default": ...}, ...]
         self._load_schema()
 
     def close(self):
@@ -212,9 +212,12 @@ class GradioHttpClient:
         data = [self._value_for(s["name"], s.get("default"), params)
                 for s in self._schema]
 
-        url = f"{self.base_url}/gradio_api/call/{self.endpoint.strip('/')}"
+        endpoint = self.endpoint
+        if endpoint is None:
+            raise RuntimeError("эндпоинт генерации не выбран (_load_schema не отработал)")
+        url = f"{self.base_url}/gradio_api/call/{endpoint.strip('/')}"
         try:
-            r = self.transport.submit(self.endpoint, data, deadline_ts)
+            r = self.transport.submit(endpoint, data, deadline_ts)
             r.raise_for_status()
         except httpx.HTTPStatusError as e:
             body = e.response.text[:500]

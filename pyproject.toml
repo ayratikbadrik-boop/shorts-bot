@@ -16,3 +16,56 @@ select = ["E4", "E7", "E9", "F", "B"]
 # read environment variables at import time.
 [tool.ruff.lint.per-file-ignores]
 "generate_short.py" = ["E402"]
+
+[tool.mypy]
+# Постепенная типизация: mypy в CI проверяет явно перечисленные модули.
+# Проверяются тела функций без аннотаций, но сами аннотации не обязательны.
+python_version = "3.12"
+check_untyped_defs = true
+disallow_untyped_defs = false
+# Сторонние пакеты без type stubs (moviepy, requests и т.п.) не повод падать.
+ignore_missing_imports = true
+# follow_imports = "silent": импортируемые модули вне списка files тоже
+# разбираются для типов, но их ошибки не выводятся — иначе проверка
+# «листовых» модулей затягивала бы generate_short.py и т.п.
+follow_imports = "silent"
+# Набор модулей для проверки: leaf- и близкие к ним модули без циклических
+# зависимостей. Расширять список по мере типизации (см. ROADMAP, Фаза 4).
+files = [
+    "gs_animate_batch.py",
+    "gs_api.py",
+    "gs_cache.py",
+    "gs_captions.py",
+    "gs_clips.py",
+    "gs_config.py",
+    "gs_dotenv.py",
+    "gs_duration_fit.py",
+    "gs_env.py",
+    "gs_gradio_client.py",
+    "gs_hf_animate.py",
+    "gs_hf_common.py",
+    "gs_hf_image.py",
+    "gs_http.py",
+    "gs_imaging.py",
+    "gs_llm.py",
+    "gs_logging.py",
+    "gs_manifest.py",
+    "gs_notify.py",
+    "gs_pil_compat.py",
+    "gs_progress.py",
+    "gs_redact.py",
+    "gs_render.py",
+    "gs_run_summary.py",
+    "gs_script.py",
+    "gs_settings.py",
+    "gs_sound.py",
+    "gs_stage_policy.py",
+    "gs_state.py",
+    "gs_styles.py",
+    "gs_thumbnail.py",
+    "gs_token_seal.py",
+    "gs_topic_choice.py",
+    "gs_topics.py",
+    "gs_tts.py",
+    "gs_utils.py",
+]

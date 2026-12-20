@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import time
 import wave
+from typing import Any
+
 import numpy as np
 from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        SILERO_SPEAKER2, SILERO_SPEAKER2_EN, SILERO_SPEAKER_EN, SLOWDOWN,
@@ -140,7 +142,7 @@ def get_silero(lang):
     return _silero_models[lang]
 
 
-_silero_models = {}
+_silero_models: dict[str, Any] = {}
 
 
 def _wav_duration(path):
@@ -545,6 +547,7 @@ def _tts_silero(text, path, timing_path=None, lang="ru"):
             audio = torch.cat([audio, pause, tease_pause, part])
         else:
             audio = torch.cat([audio, pause, part])
+    assert audio is not None
     audio_np = (audio.cpu().numpy() * 32767).astype(np.int16)
     with wave.open(path, "wb") as w:
         w.setnchannels(1)
@@ -627,7 +630,7 @@ def _tts_yandex(text, path, timing_path=None, lang="ru"):
         return idx, None, RuntimeError("SpeechKit: unreachable")
 
     max_workers = max(1, min(4, len(lines)))
-    results = [None] * len(lines)
+    results: list[Any] = [None] * len(lines)
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         for idx, part, err in ex.map(_synth, range(len(lines))):
             results[idx] = (part, err)

@@ -909,6 +909,9 @@ class TestMainIntegration(unittest.TestCase):
             "mark_failed": mock.Mock(),
             "notify_failure": mock.Mock(),
             "_write_run_summary": mock.Mock(),
+            # Валидация конфигурации проверяется отдельно (tests/test_config_check.py),
+            # здесь она всегда успешна и не зависит от окружения машины.
+            "check_config": mock.Mock(return_value=([], [])),
         }
         defaults.update(overrides)
         return _patch_generate_short(defaults)

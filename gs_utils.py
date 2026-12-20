@@ -74,8 +74,8 @@ def safe_videoclip(path, **kwargs):
     return sub
 
 
-def dialogue_lines(text):
-    out = []
+def dialogue_lines(text: str) -> list[tuple[str | None, str]]:
+    out: list[tuple[str | None, str]] = []
     for line in text.splitlines():
         line = line.strip()
         if not line:

@@ -2,7 +2,7 @@
 """Вынесено из generate_short.py: поведение и имена сохранены."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from generate_short import _RunState
@@ -177,7 +177,7 @@ def _summary_status(st: _RunState, exit_code: int) -> str:
     return "ok"
 
 
-def _timings_summary(st: _RunState, raw: dict | None = None) -> dict:
+def _timings_summary(st: _RunState | None, raw: dict | None = None) -> dict:
     """Длительности стадий по монотонному perf_counter: {стадия: сек}."""
     timings: dict = {}
     try:
@@ -199,7 +199,7 @@ def _timings_summary(st: _RunState, raw: dict | None = None) -> dict:
 
 def _cache_summary() -> dict:
     """Хиты/промахи кэшей (TTS, картинки) за прогон; нули, если данных нет."""
-    out = {
+    out: dict[str, Any] = {
         "tts": {"hits": 0, "misses": 0},
         "images": {"hits": 0, "misses": 0},
         "hits": 0,

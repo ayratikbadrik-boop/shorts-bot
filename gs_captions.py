@@ -148,7 +148,8 @@ def chunk_text(text, max_words=CAPTION_WORDS):
 def wrap_words(words, font, max_w=None):
     if max_w is None:
         max_w = CAPTION_MAX_W
-    lines, cur = [], []
+    lines: list[list[str]] = []
+    cur: list[str] = []
     for w in words:
         test = " ".join(cur + [w]).upper()
         if cur and font.getlength(test) > max_w:
@@ -352,7 +353,7 @@ def load_segments(timing_path, dur):
 def build_caption_clips(segs, tmp, tag, dur):
     pad = XF if XF > 0 else 0
     font = load_font(CAPTION_SIZE)
-    frame_cache = {}
+    frame_cache: dict[tuple, Image.Image] = {}
 
     def _cached_frame(words, idx):
         key = (tuple(words), idx)
@@ -413,7 +414,7 @@ def build_caption_clips(segs, tmp, tag, dur):
                 img = _cached_frame(list(words_t), idx)
                 if scale > 1.0:
                     img = img.resize((max(1, int(img.width * scale)),
-                                      max(1, int(img.height * scale))), Image.LANCZOS)
+                                      max(1, int(img.height * scale))), Image.Resampling.LANCZOS)
                 canvas = Image.new("RGBA", base_size, (0, 0, 0, 0))
                 # paste с alpha-каналом как маской, а не alpha_composite:
                 # при pop-скейле img может вылезти за base_size, а
@@ -453,7 +454,7 @@ def watermark_clip(dur, tmp):
         with Image.open(LOGO_PATH) as im:
             logo = im.convert("RGBA")
         target = WATERMARK_SIZE
-        logo = logo.resize((target, max(1, int(logo.height * target / logo.width))), Image.LANCZOS)
+        logo = logo.resize((target, max(1, int(logo.height * target / logo.width))), Image.Resampling.LANCZOS)
         alpha = logo.split()[3].point(lambda a: int(a * WATERMARK_OPACITY))
         logo.putalpha(alpha)
         path = os.path.join(tmp, "wm.png")

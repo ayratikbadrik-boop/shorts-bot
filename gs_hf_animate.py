@@ -66,11 +66,13 @@ import base64
 import logging
 import os
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from gs_redact import redact
@@ -99,8 +101,13 @@ from gs_hf_common import (  # noqa: F401  (реэкспорт для патче�
 
 log = logging.getLogger(__name__)
 
+# Опциональный импорт: при недоступном gs_llm промты идут без перевода.
+gpt: Optional[Callable[..., Any]]
+translate_prompt_en: Optional[Callable[..., Any]]
 try:
-    from gs_llm import gpt, translate_prompt_en
+    from gs_llm import gpt as _gpt_impl, translate_prompt_en as _translate_impl
+    gpt = _gpt_impl
+    translate_prompt_en = _translate_impl
 except Exception as e:  # gs_llm может отсутствовать в тестовом окружении
     gpt = None
     translate_prompt_en = None
@@ -134,6 +141,8 @@ class HFAnimSkipped(Exception):
 # ------------------------------------------------------------- промты EN
 
 _PROMPT_EN_CACHE: "OrderedDict[str, str]" = OrderedDict()
+# Кеш промтов общий для потоков-воркеров параллельного оживления сцен.
+_PROMPT_EN_LOCK = threading.Lock()
 
 
 def _en_prompt(prompt: str) -> str:
@@ -148,10 +157,11 @@ def _en_prompt(prompt: str) -> str:
     p = (prompt or "").strip()
     if not p:
         return p
-    cached = _PROMPT_EN_CACHE.get(p)
-    if cached is not None:
-        _PROMPT_EN_CACHE.move_to_end(p)
-        return cached
+    with _PROMPT_EN_LOCK:
+        cached = _PROMPT_EN_CACHE.get(p)
+        if cached is not None:
+            _PROMPT_EN_CACHE.move_to_end(p)
+            return cached
     if gpt is None or translate_prompt_en is None:
         return p
     # Общий RU→EN переводчик (gs_llm.translate_prompt_en), тот же, что у
@@ -161,10 +171,11 @@ def _en_prompt(prompt: str) -> str:
         # Не дублируем motion-хвост, если модель его уже добавила.
         if _MOTION_TAIL.lower() not in en.lower():
             en = en + _MOTION_TAIL
-        _PROMPT_EN_CACHE[p] = en
-        _PROMPT_EN_CACHE.move_to_end(p)
-        while len(_PROMPT_EN_CACHE) > _PROMPT_EN_CACHE_MAX:
-            _PROMPT_EN_CACHE.popitem(last=False)
+        with _PROMPT_EN_LOCK:
+            _PROMPT_EN_CACHE[p] = en
+            _PROMPT_EN_CACHE.move_to_end(p)
+            while len(_PROMPT_EN_CACHE) > _PROMPT_EN_CACHE_MAX:
+                _PROMPT_EN_CACHE.popitem(last=False)
         log.info("HF: промт переведён: %s", en[:120])
         return en
     log.warning("HF: перевод промта не удался/странный — шлю оригинал")
@@ -387,20 +398,50 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
 _HF_PIPELINE_MIN_LEFT = 5.0
 
 
+# Сколько сцен оживлять одновременно (env HF_ANIM_PARALLEL).
+_HF_ANIM_PARALLEL_DEFAULT = 2
+_HF_ANIM_PARALLEL_MAX = 4
+
+
+def _hf_anim_parallel() -> int:
+    """Число потоков-воркеров оживления HF из env HF_ANIM_PARALLEL.
+
+    Дефолт 2; 1 — прежнее последовательное поведение; максимум 4.
+    Нечисловое значение трактуется как дефолт, неположительное — как 1,
+    слишком большое ограничивается максимумом.
+    """
+    try:
+        n = int(_env_int("HF_ANIM_PARALLEL", _HF_ANIM_PARALLEL_DEFAULT))
+    except (TypeError, ValueError):
+        n = _HF_ANIM_PARALLEL_DEFAULT
+    if n < 1:
+        return 1
+    return min(n, _HF_ANIM_PARALLEL_MAX)
+
+
 def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
     """Батч-оживление через ZeroGPU Space (прямой HTTP к Gradio API).
 
     items: list[(image_path, prompt)]
     out_dir: куда сохранять scene{i}_anim.mp4
-    Возвращает: list[str | None] длины len(items).
+    Возвращает: list[str | None] длины len(items) — out[i] для items[i].
 
     Space из HF_I2V_SPACE пробуются по порядку. Space с _DEAD_STREAK
     подряд неоживлёнными сценами помечается мёртвым на этот прогон —
     сцены сразу идут на следующий Space (автопадение). Квота общая:
-    при исчерпании батч останавливается полностью.
+    при исчерпании новые сцены не начинаются, уже запущенные дожидаются,
+    их результаты сохраняются.
     deadline_ts (опционально, epoch-секунды): абсолютный дедлайн пайплайна —
     при истёкшем/исходящем (< _HF_PIPELINE_MIN_LEFT с) не создаём новых
     клиентов и не начинаем сцены/повторы; дедлайн сцены не позже него.
+
+    Сцены оживляются параллельно: число воркеров — env HF_ANIM_PARALLEL
+    (дефолт 2, 1 — последовательно, максимум 4). Порядок результатов
+    соответствует items. Общие dead/fail_streak/last_ok/clients защищены
+    Lock; у каждого потока свой GradioHttpClient на Space (httpx-клиент
+    не разделяется между потоками). Если Space несколько и живой ещё не
+    известен, первая сцена идёт отдельно (разведка) и задаёт last_ok,
+    затем остальные сцены оживляются параллельно.
     """
     if not items:
         return []
@@ -421,135 +462,228 @@ def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
     os.makedirs(out_dir, exist_ok=True)
     per_scene_sec = _env_float("HF_ANIM_DEADLINE_SEC", _DEFAULT_DEADLINE)
     force_reanimate = _env_bool("HF_FORCE_REANIMATE", False)
-    out_paths = [None] * len(items)
+    workers = _hf_anim_parallel()
+    out_paths: list[str | None] = [None] * len(items)
 
-    clients = {}        # space -> GradioHttpClient | None (не поднялся)
-    dead = set()        # Space, помеченные мёртвыми на этот прогон
-    fail_streak = {}    # space -> сколько сцен подряд не оживилось
-    pipeline_expired = False
-    last_ok = None      # последний успешный Space — первым на след. сценах
+    # Общие структуры батча: воркеры обращаются к ним только под _lock.
+    _lock = threading.Lock()
+    # (thread_id, space) -> GradioHttpClient | None (не поднялся).
+    # Свой клиент на поток и Space: httpx-клиент не делится между потоками.
+    clients: dict[tuple[int, str], Optional[GradioHttpClient]] = {}
+    dead: set[str] = set()  # Space, помеченные мёртвыми на этот прогон
+    fail_streak: dict[str, int] = {}  # space -> сколько сцен подряд не оживилось
+    last_ok: str | None = None  # последний успешный Space — первым на след. сценах
+    quota_hit = threading.Event()  # квота исчерпана — новые сцены не начинаем
+    expired_logged = False         # лог «дедлайн истёк» печатаем один раз
 
     log.info("HF: Space по порядку: %s",
              ", ".join(_hf_common.order_spaces(spaces)))
+    log.info("HF: параллельное оживление: воркеров %d, сцен %d", workers, len(items))
 
     def _get_client(space):
-        if space not in clients:
-            try:
-                clients[space] = GradioHttpClient(space, token)
-                log.info("HF: HTTP-клиент готов для Space %s", space)
-            except Exception as e:
-                log.error("HF: Space %s не поднялся (%s: %s)",
-                          space, type(e).__name__, _mask(str(e)[:160], token))
-                clients[space] = None
+        key = (threading.get_ident(), space)
+        with _lock:
+            if space in dead:
+                return None
+            if key in clients:
+                return clients[key]
+        try:
+            client = GradioHttpClient(space, token)
+            log.info("HF: HTTP-клиент готов для Space %s", space)
+        except Exception as e:
+            log.error("HF: Space %s не поднялся (%s: %s)",
+                      space, type(e).__name__, _mask(str(e)[:160], token))
+            with _lock:
+                clients[key] = None
                 dead.add(space)
-        return clients[space]
+            return None
+        with _lock:
+            clients[key] = client
+            # Пока клиент поднимался, другой поток мог признать Space мёртвым.
+            if space in dead:
+                return None
+        return client
+
+    def _pick_space(tried):
+        """Следующий Space для сцены по актуальному порядку приоритета."""
+        with _lock:
+            ordered = _hf_common.order_spaces(
+                spaces, last_ok=last_ok, dead=set(dead))
+        for cand in ordered:
+            if cand not in tried:
+                return cand
+        return None
+
+    def _note_failure(space, *, log_dead):
+        """Учесть неудачу Space; вернуть длину серии неудач подряд."""
+        with _lock:
+            streak = fail_streak.get(space, 0) + 1
+            fail_streak[space] = streak
+            became_dead = streak >= _DEAD_STREAK
+            if became_dead:
+                dead.add(space)
+        if became_dead and log_dead:
+            log.warning("HF: Space %s помечен мёртвым — сцены уходят на следующий по списку", space)
+        return streak
+
+    def _note_success(space):
+        nonlocal last_ok
+        with _lock:
+            fail_streak.pop(space, None)
+            last_ok = space
+
+    def _note_quota(i, exc):
+        """Зафиксировать исчерпание квоты (один лог на батч)."""
+        with _lock:
+            first = not quota_hit.is_set()
+            quota_hit.set()
+        if first:
+            log.error(
+                "HF: дневная квота ZeroGPU исчерпана (%s) — новые сцены не запускаю "
+                "(сцена %d и дальше), уже запущенные дожидаюсь. Квота общая для всех "
+                "Space и обновится через 24 ч после первого обращения к GPU.",
+                _mask(str(exc)[:120], token), i,
+            )
+
+    def _log_expired(i):
+        nonlocal expired_logged
+        with _lock:
+            if expired_logged:
+                return
+            expired_logged = True
+        log.warning("HF: дедлайн пайплайна истёк — сцены %d..%d останутся статичными",
+                    i, len(items) - 1)
+
+    def _animate_inner(i, img_path, prompt, final_dst):
+        if quota_hit.is_set():
+            return None
+        if (pipeline_deadline is not None
+                and pipeline_deadline - time.time() < _HF_PIPELINE_MIN_LEFT):
+            _log_expired(i)
+            return None
+        if not os.path.exists(img_path):
+            log.warning("HF: сцена %d — нет входного изображения %s", i, img_path)
+            return None
+        log.info("HF: сцена %d", i)
+        t0 = time.time()
+        tried: set[str] = set()
+        while True:
+            if quota_hit.is_set():
+                return None
+            space = _pick_space(tried)
+            if space is None:
+                return None
+            tried.add(space)
+            if (pipeline_deadline is not None
+                    and pipeline_deadline - time.time() < _HF_PIPELINE_MIN_LEFT):
+                log.warning("HF: дедлайн пайплайна истёк — сцена %d пропущена", i)
+                return None
+            client = _get_client(space)
+            if client is None:
+                continue
+            scene_deadline = time.time() + per_scene_sec
+            if pipeline_deadline is not None:
+                scene_deadline = min(scene_deadline, float(pipeline_deadline))
+            if scene_deadline - time.time() < _HF_PIPELINE_MIN_LEFT:
+                log.warning("HF: дедлайн истёк — сцена %d пропущена", i)
+                return None
+            log.info("HF: сцена %d, Space %s", i, space)
+            try:
+                video_ref = _scene_with_retry(
+                    client, img_path, prompt, scene_deadline, token)
+            except HFQuotaExhausted as e:
+                _note_quota(i, e)
+                return None
+            if video_ref is None:
+                streak = _note_failure(space, log_dead=True)
+                log.error("HF: сцена %d не оживлена в %s за %.0f с (серия неудач: %d/%d)",
+                          i, space, time.time() - t0, streak, _DEAD_STREAK)
+                continue
+            saved = _save_video_ref(
+                video_ref, final_dst, token, deadline_ts=scene_deadline)
+            if saved:
+                _note_success(space)
+                log.info("HF: сцена %d готова за %.0f с → %s",
+                         i, time.time() - t0, saved)
+                return saved
+            log.error("HF: сцена %d: video_ref не сохранился (%s)",
+                      i, str(video_ref)[:120])
+            _note_failure(space, log_dead=False)
+
+    def _animate_one(i, img_path, prompt):
+        """Оживить одну сцену; вернуть путь к клипу или None.
+
+        Исключение в сцене не должно ронять батч: логируем и отдаём None.
+        """
+        try:
+            final_dst = os.path.join(out_dir, f"scene{i}_anim.mp4")
+            if not force_reanimate and _is_valid_mp4(final_dst):
+                log.info("HF: сцена %d уже готова — пропускаю (%s)", i, final_dst)
+                return final_dst
+            return _animate_inner(i, img_path, prompt, final_dst)
+        except HFQuotaExhausted as e:
+            _note_quota(i, e)
+            return None
+        except Exception as e:
+            log.error("HF: сцена %d — непредвиденная ошибка (%s: %s)",
+                      i, type(e).__name__, _mask(str(e)[:200], token))
+            return None
 
     try:
+        pending = []
         for i, (img_path, prompt) in enumerate(items):
             final_dst = os.path.join(out_dir, f"scene{i}_anim.mp4")
-
             if not force_reanimate and _is_valid_mp4(final_dst):
-                log.info("HF: сцена %d уже готова — пропускаю (%s)",
-                         i, final_dst)
+                log.info("HF: сцена %d уже готова — пропускаю (%s)", i, final_dst)
                 out_paths[i] = final_dst
-                continue
+            else:
+                pending.append((i, img_path, prompt))
 
-            if pipeline_deadline is not None and (
-                    pipeline_deadline - time.time() < _HF_PIPELINE_MIN_LEFT):
-                log.warning("HF: дедлайн пайплайна истёк — сцены %d..%d "
-                            "останутся статичными", i, len(items) - 1)
-                pipeline_expired = True
-                break
-
-            if not os.path.exists(img_path):
-                log.warning("HF: сцена %d — нет входного изображения %s",
-                            i, img_path)
-                continue
-
-            log.info("HF: сцена %d", i)
-            t0 = time.time()
-
-            for space in _hf_common.order_spaces(
-                    spaces, last_ok=last_ok, dead=dead):
-                if space in dead:
-                    continue
-                if pipeline_deadline is not None and (
-                        pipeline_deadline - time.time() < _HF_PIPELINE_MIN_LEFT):
-                    log.warning("HF: дедлайн пайплайна истёк — сцена %d "
-                                "пропущена", i)
-                    pipeline_expired = True
-                    break
-                client = _get_client(space)
-                if client is None:
-                    continue
-
-                scene_deadline = time.time() + per_scene_sec
-                if pipeline_deadline is not None:
-                    scene_deadline = min(scene_deadline, float(pipeline_deadline))
-                    if scene_deadline - time.time() < _HF_PIPELINE_MIN_LEFT:
-                        log.warning("HF: дедлайн пайплайна истёк — сцена %d "
-                                    "пропущена", i)
-                        pipeline_expired = True
-                        break
-                log.info("HF: сцена %d, Space %s", i, space)
-
-                try:
-                    video_ref = _scene_with_retry(
-                        client, img_path, prompt, scene_deadline, token
-                    )
-                except HFQuotaExhausted as e:
-                    log.error(
-                        "HF: дневная квота ZeroGPU исчерпана (%s) — сцены "
-                        "%d..%d останутся статичными. Квота общая для всех "
-                        "Space и обновится через 24 ч после первого "
-                        "обращения к GPU.",
-                        _mask(str(e)[:120], token), i, len(items) - 1,
-                    )
-                    return out_paths  # дальше по Space идти бессмысленно
-
-                if video_ref is None:
-                    fail_streak[space] = fail_streak.get(space, 0) + 1
-                    log.error("HF: сцена %d не оживлена в %s за %.0f с "
-                              "(серия неудач: %d/%d)",
-                              i, space, time.time() - t0,
-                              fail_streak[space], _DEAD_STREAK)
-                    if fail_streak[space] >= _DEAD_STREAK:
-                        dead.add(space)
-                        log.warning("HF: Space %s помечен мёртвым — "
-                                    "сцены уходят на следующий по списку",
-                                    space)
-                    continue  # пробуем следующий Space для этой сцены
-
-                saved = _save_video_ref(video_ref, final_dst, token,
-                                        deadline_ts=scene_deadline)
+        if workers <= 1 or len(pending) <= 1:
+            # HF_ANIM_PARALLEL=1 (или одна сцена) — прежний последовательный путь
+            # в текущем потоке, без пула.
+            for i, img_path, prompt in pending:
+                saved = _animate_one(i, img_path, prompt)
                 if saved:
                     out_paths[i] = saved
-                    fail_streak.pop(space, None)
-                    last_ok = space
-                    log.info("HF: сцена %d готова за %.0f с → %s",
-                             i, time.time() - t0, saved)
-                    break
-                else:
-                    log.error("HF: сцена %d: video_ref не сохранился (%s)",
-                              i, str(video_ref)[:120])
-                    fail_streak[space] = fail_streak.get(space, 0) + 1
-                    if fail_streak[space] >= _DEAD_STREAK:
-                        dead.add(space)
-            if pipeline_expired:
-                break
+        else:
+            # Пока живой Space не известен, не шлём несколько сцен на один и тот
+            # же непроверенный Space: первая сцена идёт отдельно и задаёт
+            # last_ok, остальные — параллельно через пул воркеров.
+            if len(spaces) > 1 and last_ok is None and pending:
+                i, img_path, prompt = pending.pop(0)
+                saved = _animate_one(i, img_path, prompt)
+                if saved:
+                    out_paths[i] = saved
+            if pending:
+                with ThreadPoolExecutor(max_workers=workers,
+                                        thread_name_prefix="hf-anim") as pool:
+                    futures = [pool.submit(_animate_one, i, img_path, prompt)
+                               for i, img_path, prompt in pending]
+                    for (i, _img, _prompt), fut in zip(pending, futures, strict=True):
+                        try:
+                            saved = fut.result()
+                        except Exception as e:
+                            log.error("HF: сцена %d — поток завершился с ошибкой (%s: %s)",
+                                      i, type(e).__name__, _mask(str(e)[:200], token))
+                            saved = None
+                        if saved:
+                            out_paths[i] = saved
     finally:
-        for c in clients.values():
-            if c is not None:
-                try:
-                    c.close()
-                except Exception:
-                    pass
+        # Клиенты закрываем после завершения всех потоков-воркеров.
+        with _lock:
+            to_close = [c for c in clients.values() if c is not None]
+            clients.clear()
+        for c in to_close:
+            try:
+                c.close()
+            except Exception as e:
+                log.debug("HF: ошибка закрытия HTTP-клиента: %s", e)
 
     ok_n = sum(1 for p in out_paths if p)
     log.info("HF: итого клипов %d из %d (мёртвые Space: %s)",
-             ok_n, len(items), ", ".join(dead) or "нет")
+             ok_n, len(items), ", ".join(sorted(dead)) or "нет")
     return out_paths
-
 
 # ---------- самопроверка (python gs_hf_animate.py --self-test) ----------
 

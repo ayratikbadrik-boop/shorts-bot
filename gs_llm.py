@@ -15,7 +15,7 @@
 
 import re
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import requests
 
@@ -180,7 +180,7 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
     attempt = 0
     while attempt < 3:
         attempt += 1
-        timeout = 120
+        timeout: float = 120
         if deadline_ts is not None:
             left = deadline_ts - time.time()
             if left <= 0:
@@ -259,7 +259,7 @@ def _yandex_gpt(
     deadline_ts (опционально): общий дедлайн post_with_retry ограничен
     остатком до абсолютного дедлайна пайплайна (не больше HARD_DEADLINE_SEC).
     """
-    deadline_sec = HARD_DEADLINE_SEC
+    deadline_sec: float = HARD_DEADLINE_SEC
     if deadline_ts is not None:
         left = deadline_ts - time.time()
         if left <= 0:
@@ -430,7 +430,7 @@ def translate_prompt_en(prompt: str, *, kind: str = "image",
         user = f"Russian prompt to translate:\n{text}"
         max_tokens = 600 if max_tokens is None else max_tokens
         temperature = 0.1 if temperature is None else temperature
-    kwargs = {"max_tokens": max_tokens, "temperature": temperature}
+    kwargs: dict[str, Any] = {"max_tokens": max_tokens, "temperature": temperature}
     if deadline_ts is not None:
         kwargs["deadline_ts"] = deadline_ts
     try:

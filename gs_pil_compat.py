@@ -6,5 +6,9 @@ MoviePy 1.0.3 обращается к Image.ANTIALIAS, который удалё
 """
 import PIL.Image
 
+# Типы Pillow не объявляют устаревший алиас ANTIALIAS, а на Pillow < 9.1
+# у Image нет перечисления Resampling — берём LANCZOS оттуда, где он есть.
+_pil_lanczos = getattr(PIL.Image, "Resampling", PIL.Image).LANCZOS
 if not hasattr(PIL.Image, "ANTIALIAS"):
-    PIL.Image.ANTIALIAS = PIL.Image.LANCZOS
+    # Алиаса ANTIALIAS нет в типах Pillow — присваиваем его точечно.
+    PIL.Image.ANTIALIAS = _pil_lanczos  # type: ignore[attr-defined]

@@ -433,6 +433,8 @@ class TestMainIntegration(unittest.TestCase):
             "KEEP_TMP": False,
             "save_used_topic": mock.Mock(),
             "log": mock.MagicMock(),
+            # Валидация конфигурации — отдельно (tests/test_config_check.py).
+            "check_config": mock.Mock(return_value=([], [])),
         }
         defaults.update(overrides)
         stack = contextlib.ExitStack()

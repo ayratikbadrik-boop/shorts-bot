@@ -27,7 +27,7 @@ import binascii
 import io
 import re
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import requests
 from PIL import Image
@@ -406,10 +406,10 @@ def _yandex_flux(prompt: str, master: str = "", style: str = "",
         print(f"  промт {len(full)}/{limit} симв.")
         return data
 
-    extra = {}
+    extra: dict[str, Any] = {}
     if deadline_ts is not None:
         left = _deadline_left(deadline_ts)
-        if left <= 0:
+        if left is None or left <= 0:
             raise RuntimeError("Alice AI ART: дедлайн пайплайна истёк — "
                                "запрос не отправляю")
         extra["deadline_sec"] = min(HARD_DEADLINE_SEC, max(1.0, left))

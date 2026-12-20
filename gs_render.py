@@ -14,6 +14,8 @@ import os
 import shutil
 import subprocess
 import time
+from typing import Any
+
 from PIL import Image
 from gs_imaging import cover_crop
 from gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
@@ -216,7 +218,7 @@ def _build_audio_mix_sidechain(clips, starts, durs, tmp, total, out_wav,
     """
     args = ["-y", "-loglevel", "error"]
     full_samples = int(total * 44100)
-    voice_inputs = []
+    voice_inputs: list[tuple[int, Any, Any]] = []
     for c, s, d in zip(clips, starts, durs, strict=False):
         wav = getattr(c, "_wav_path", None)
         if not (wav and os.path.exists(wav)):

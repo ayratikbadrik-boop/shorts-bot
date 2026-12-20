@@ -138,6 +138,8 @@ class _ManifestBase(unittest.TestCase):
             "TG": "bot-token",
             "TG_CHAT": "chat-id",
             "VK_MODE": "wall",
+            # Валидация конфигурации — отдельно (tests/test_config_check.py).
+            "check_config": mock.Mock(return_value=([], [])),
         })
 
     def _apply(self, mapping):

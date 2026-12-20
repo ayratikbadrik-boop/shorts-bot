@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from gs_settings import get_raw, get_str
 
@@ -139,7 +140,7 @@ def record_cache_miss(kind: str) -> None:
 
 
 def get_cache_stats() -> dict:
-    stats = {
+    stats: dict[str, Any] = {
         kind: {"hits": int(v["hits"]), "misses": int(v["misses"])}
         for kind, v in _CACHE_STATS.items()
     }

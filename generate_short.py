@@ -85,8 +85,21 @@ from datetime import datetime, timezone
 import gs_dotenv
 gs_dotenv.load_env_file()  # .env: override=False, тихий no-op если файла/пакета нет
 
+if __name__ == "__main__" and any(
+    arg in ("-h", "--help", "--check-config") for arg in sys.argv[1:]
+):
+    # --help и --check-config не должны требовать moviepy и прочих
+    # зависимостей рендера: отвечаем на них до тяжёлых импортов ниже.
+    import gs_cli
+
+    def _cli_only_runner(**_kwargs):  # pragma: no cover - сюда не попадаем
+        return 0
+
+    sys.exit(gs_cli.main(sys.argv[1:], runner=_cli_only_runner))
+
 import gs_api
 import gs_cache
+import gs_cli
 import gs_manifest
 import gs_progress
 import gs_settings
@@ -96,6 +109,7 @@ import gs_styles
 
 from gs_cache import mark_stage, run_dir, stage_done
 from gs_clips import _prepare_image, build_anim_clip, make_clip
+from gs_config_check import check_config
 from gs_env import env_bool
 from gs_redact import redact
 from gs_config import (
@@ -1212,6 +1226,39 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan,
         )
 
 
+def _print_stderr(text: str) -> None:
+    """Напечатать в stderr, не падая, если поток недоступен (pythonw и т.п.)."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        print(text, file=stream)
+    except (OSError, UnicodeError):
+        pass
+
+
+def _validate_config_or_exit() -> int | None:
+    """Проверить конфигурацию до создания прогона/стадий.
+
+    Предупреждения уходят в лог. Если есть ошибки — печатает «Конфигурация: ...»
+    в лог и stderr и возвращает 2 (вызывающий код сразу выходит: ничего не
+    генерируется и не создаётся, включая runs/<id>). Если ошибок нет — None.
+    """
+    errors, warnings = check_config()
+    for text in warnings:
+        log.warning("Конфигурация: %s", text)
+    if not errors:
+        return None
+    for text in errors:
+        log.error("Конфигурация: %s", text)
+        _print_stderr(f"Конфигурация: {text}")
+    _print_stderr(
+        f"Конфигурация: ошибок {len(errors)} — запуск остановлен, ничего не создано. "
+        "Исправьте .env/окружение (подробный отчёт: python generate_short.py --check-config)."
+    )
+    return 2
+
+
 def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
          run_dir_path: str | None = None):
     if stage == "publish":
@@ -1222,6 +1269,9 @@ def main(dry_run: bool = False, stage: str = "all", run_id: str | None = None,
     _setup_logging()
     started_at = _utc_iso()
     started_mono = time.time()
+    config_rc = _validate_config_or_exit()
+    if config_rc is not None:
+        return config_rc
 
     gs_progress.banner(
         [f"Запуск: {'DRY-RUN' if dry_run else stage}",
@@ -1458,6 +1508,9 @@ def _main_publish_only(dry_run: bool = False, run_id: str | None = None,
     _setup_logging()
     started_at = _utc_iso()
     started_mono = time.time()
+    config_rc = _validate_config_or_exit()
+    if config_rc is not None:
+        return config_rc
 
     gs_progress.banner(
         [f"Запуск: {'DRY-RUN' if dry_run else 'publish-only'}",
@@ -1573,35 +1626,9 @@ def _main_publish_only(dry_run: bool = False, run_id: str | None = None,
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dry-run", action="store_true", help="без публикации")
-    parser.add_argument(
-        "--stage",
-        default="all",
-        choices=["all", "script", "publish"],
-        help=(
-            "all — полный прогон (по умолчанию); script — останов после сценария; "
-            "publish — только публикация из runs/<run_id>/manifest.json без "
-            "генерации и рендера (--run-id <id>, иначе самый свежий прогон)"
-        ),
-    )
-    parser.add_argument(
-        "--run-id",
-        default=None,
-        help="run_id (runs/<id>) для --stage publish; по умолчанию самый свежий runs/* с manifest.json",
-    )
-    parser.add_argument(
-        "--run-dir",
-        dest="run_dir",
-        default=None,
-        help="папка прогона для --stage publish (приоритет над --run-id)",
-    )
-    return parser
+    """Аргументы CLI (описание и примеры — см. gs_cli.build_parser)."""
+    return gs_cli.build_parser()
 
 
 if __name__ == "__main__":
-    args = _build_parser().parse_args()
-    sys.exit(main(
-        dry_run=args.dry_run, stage=args.stage,
-        run_id=args.run_id, run_dir_path=args.run_dir,
-    ))
+    sys.exit(gs_cli.main(sys.argv[1:], runner=main))

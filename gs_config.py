@@ -115,7 +115,7 @@ HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 # Константа ниже оставлена для обратной совместимости (импорт/баннер) и
 # трактует "on" по умолчанию как прежний _flag; для решения использовать
 # сырой env. Workflow передаёт 'off' — Kaggle полностью выключен.
-USE_KAGGLE = _flag("USE_KAGGLE", "on")
+USE_KAGGLE = _flag("USE_KAGGLE", "off")
 
 KEEP_TMP = _flag("KEEP_TMP", "off")
 KEEP_VIDEO = _flag("KEEP_VIDEO", "off")

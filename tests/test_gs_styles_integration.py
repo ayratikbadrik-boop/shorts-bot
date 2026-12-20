@@ -314,6 +314,8 @@ class TestWriteScriptAndMain(_BaseStylesTest):
             "_write_run_summary": mock.Mock(),
             # Не трогаем боевой state.json из теста main().
             "set_last_prompt_style": mock.Mock(),
+            # Валидация конфигурации — отдельно (tests/test_config_check.py).
+            "check_config": mock.Mock(return_value=([], [])),
         }
         defaults.update(overrides)
         return _patch_generate_short(defaults)
