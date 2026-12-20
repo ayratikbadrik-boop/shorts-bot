@@ -967,27 +967,37 @@ def _qa_captions(tmp_dir, clips, n_scenes) -> list | None:
 
     Для каждой сцены i: cap_t{i}.json масштабируется под фактическую
     длительность клипа clips[i-1].duration (gs_captions.load_segments), затем
-    сегменты сдвигаются на сумму длительностей предыдущих клипов.
+    сегменты сдвигаются на реальное начало сцены в тайм-линии рендера:
+    starts[i] = starts[i-1] + dur - xf_eff (кроссфейд между сценами, как в
+    gs_render._timeline_xf), а не на сумму длительностей клипов.
     None — если таймингов нет ни у одной сцены.
     """
     import gs_captions
+    import gs_render
+
+    durs = []
+    for i in range(n_scenes):
+        dur = (float(getattr(clips[i], "duration", 0.0) or 0.0)
+               if i < len(clips) else 0.0)
+        durs.append(max(0.0, dur))
+    xf_eff = gs_render._timeline_xf(durs) if durs else 0.0
+    starts = [0.0]
+    for d in durs[:-1]:
+        starts.append(starts[-1] + d - xf_eff)
 
     segs: list = []
-    offset = 0.0
     for i in range(1, n_scenes + 1):
-        dur = (float(getattr(clips[i - 1], "duration", 0.0) or 0.0)
-               if i <= len(clips) else 0.0)
+        dur = durs[i - 1]
         timing_path = os.path.join(str(tmp_dir or ""), f"cap_t{i}.json")
         if dur <= 0 or not tmp_dir or not os.path.exists(timing_path):
-            offset += max(0.0, dur)
             continue
+        offset = starts[i - 1]
         for seg in gs_captions.load_segments(timing_path, dur) or []:
             segs.append({
                 "text": seg.get("text", ""),
                 "start": round(offset + float(seg.get("start", 0.0)), 4),
                 "dur": round(float(seg.get("dur", 0.0)), 4),
             })
-        offset += dur
     return segs or None
 
 

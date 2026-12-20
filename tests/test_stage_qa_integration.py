@@ -167,11 +167,29 @@ class TestQaCaptions(unittest.TestCase):
         self.assertEqual(len(caps), 4)
         self.assertEqual(caps[0]["start"], 0.0)
         self.assertAlmostEqual(caps[1]["start"], 1.3091, places=3)
-        self.assertEqual(caps[2]["start"], 2.4)
-        self.assertAlmostEqual(caps[3]["start"], 3.0545, places=3)
-        self.assertAlmostEqual(caps[3]["start"] + caps[3]["dur"], 3.6,
+        # Вторая сцена начинается раньше суммы длительностей на кроссфейд XF=0.25
+        self.assertEqual(caps[2]["start"], 2.15)
+        self.assertAlmostEqual(caps[3]["start"], 2.8045, places=3)
+        self.assertAlmostEqual(caps[3]["start"] + caps[3]["dur"], 3.35,
                                places=3)
         self.assertEqual([c["text"] for c in caps], ["а", "б", "а", "б"])
+
+    def test_captions_fit_render_timeline_with_crossfades(self):
+        # Регрессия прогона #152: сумма сцен 42.2 с, а тайм-линия рендера
+        # с кроссфейдами 40.95 с — субтитры должны кончаться в её пределах.
+        durs = [6.0, 8.6, 7.2, 7.4, 7.1, 5.9]
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(1, len(durs) + 1):
+                _timing(os.path.join(td, f"cap_t{i}.json"))
+            caps = generate_short._qa_captions(
+                td, [SimpleNamespace(duration=d) for d in durs], len(durs))
+        self.assertIsNotNone(caps)
+        import gs_render
+        base = gs_render.base_timeline_seconds(durs)
+        self.assertAlmostEqual(base, 40.95, places=3)
+        self.assertAlmostEqual(caps[10]["start"], 35.05, places=3)
+        self.assertLessEqual(max(c["start"] + c["dur"] for c in caps), base + 1e-6)
+        self.assertAlmostEqual(caps[-1]["start"] + caps[-1]["dur"], base, places=3)
 
     def test_missing_timings_is_none(self):
         with tempfile.TemporaryDirectory() as td:

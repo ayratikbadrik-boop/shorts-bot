@@ -144,6 +144,8 @@ class TestRunVideoQaClean(unittest.TestCase):
         self.assertEqual(len(ffmpeg_calls), 1)
         cmd = " ".join(ffmpeg_calls[0])
         self.assertIn("blackdetect=", cmd)
+        # pix_th — порог яркости пикселя (0.1), pic_th — доля чёрных пикселей (0.98)
+        self.assertIn("pix_th=0.1:pic_th=0.98", cmd)
         self.assertIn("silencedetect=", cmd)
         self.assertIn("ebur128=peak=true", cmd)
         self.assertIn("-f null -", cmd)
@@ -165,11 +167,12 @@ class TestRunVideoQaClean(unittest.TestCase):
             "QA_SILENCE_MIN_SEC": "0.7", "QA_SILENCE_DB": "-35",
             "QA_BLACK_MIN_SEC": "0.25", "QA_LUFS_TARGET": "-14",
             "QA_LUFS_TOLERANCE": "2",
+            "QA_BLACK_PIX_TH": "0.2", "QA_BLACK_PIC_TH": "0.9",
         })
         self.assertTrue(report["ok"])
         cmd = " ".join(calls[-1])
         self.assertIn("silencedetect=noise=-35dB:d=0.7", cmd)
-        self.assertIn("blackdetect=d=0.25", cmd)
+        self.assertIn("blackdetect=d=0.25:pix_th=0.2:pic_th=0.9", cmd)
         self.assertEqual(report["metrics"]["thresholds"]["silence_min_sec"], 0.7)
         self.assertEqual(report["metrics"]["lufs_target"], -14.0)
         self.assertEqual(report["metrics"]["lufs_tolerance"], 2.0)

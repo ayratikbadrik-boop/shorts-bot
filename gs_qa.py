@@ -28,7 +28,8 @@ Env-пороги читаются через gs_settings в момент выз�
     QA_SILENCE_MIN_SEC=1.5                минимальная длительность тишины (с)
     QA_SILENCE_DB=-45                     порог silencedetect (дБ)
     QA_BLACK_MIN_SEC=0.4                  минимальная длительность чёрного участка (с)
-    QA_BLACK_PIX_TH=0.98                  доля чёрных пикселей для blackdetect
+    QA_BLACK_PIX_TH=0.10                  порог яркости пикселя «чёрный» (pix_th, 0..1; как у ffmpeg)
+    QA_BLACK_PIC_TH=0.98                  доля чёрных пикселей в кадре (pic_th, 0..1)
     QA_LUFS_TARGET=-14                    целевая интегрированная громкость (LUFS)
     QA_LUFS_TOLERANCE=3                   допуск ±LUFS
     QA_CAPTION_END_TOLERANCE_SEC=0.35     допуск конца последнего субтитра (с)
@@ -54,7 +55,8 @@ log = logging.getLogger(__name__)
 DEFAULT_SILENCE_MIN_SEC = 1.5
 DEFAULT_SILENCE_DB = -45.0
 DEFAULT_BLACK_MIN_SEC = 0.4
-DEFAULT_BLACK_PIX_TH = 0.98
+DEFAULT_BLACK_PIX_TH = 0.10   # pix_th: порог яркости пикселя (что считать чёрным)
+DEFAULT_BLACK_PIC_TH = 0.98   # pic_th: доля чёрных пикселей в кадре
 DEFAULT_LUFS_TARGET = -14.0
 DEFAULT_LUFS_TOLERANCE = 3.0
 DEFAULT_CAPTION_END_TOLERANCE_SEC = 0.35
@@ -130,6 +132,7 @@ def _load_thresholds(timeout=None):
         "silence_db": _env_float("QA_SILENCE_DB", DEFAULT_SILENCE_DB),
         "black_min_sec": _pos(_env_float("QA_BLACK_MIN_SEC", DEFAULT_BLACK_MIN_SEC), 0.05),
         "black_pix_th": min(1.0, _pos(_env_float("QA_BLACK_PIX_TH", DEFAULT_BLACK_PIX_TH), 0.0)),
+        "black_pic_th": min(1.0, _pos(_env_float("QA_BLACK_PIC_TH", DEFAULT_BLACK_PIC_TH), 0.0)),
         "lufs_target": _env_float("QA_LUFS_TARGET", DEFAULT_LUFS_TARGET),
         "lufs_tolerance": _pos(_env_float("QA_LUFS_TOLERANCE", DEFAULT_LUFS_TOLERANCE), 0.0),
         "caption_end_tolerance_sec": _pos(
@@ -598,7 +601,8 @@ def _build_ffmpeg_args(ffmpeg, video_path, *, use_video, use_audio, th):
     args = [ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-i", str(video_path)]
     if use_video:
         args += ["-vf", f"blackdetect=d={_fmt_num(th['black_min_sec'])}"
-                        f":pix_th={_fmt_num(th['black_pix_th'])}"]
+                        f":pix_th={_fmt_num(th['black_pix_th'])}"
+                        f":pic_th={_fmt_num(th['black_pic_th'])}"]
     if use_audio:
         args += ["-af", (f"silencedetect=noise={_fmt_num(th['silence_db'])}dB"
                          f":d={_fmt_num(th['silence_min_sec'])}"
