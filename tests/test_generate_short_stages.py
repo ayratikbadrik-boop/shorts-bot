@@ -261,6 +261,61 @@ class TestTryPublish(unittest.TestCase):
         self.log.exception.assert_called_once_with("%s: ОШИБКА", "VK")
 
 
+class TestRuYoutubeTarget(unittest.TestCase):
+    def _state(self):
+        return generate_short._RunState(
+            topic="Тема", run_id="run",
+            title_ru="Русский заголовок",
+            desc="Русское описание",
+            tags_ru="#ru #тема",
+        )
+
+    def test_sets_ru_target_when_youtube_ready(self):
+        st = self._state()
+        plan = generate_short._PlatformPlan(
+            yt_env=True, yt_ready=True, platforms={"youtube", "vk"}
+        )
+        self.assertFalse(st.youtube_ready)
+        generate_short._set_ru_youtube_target(st, plan)
+        self.assertTrue(st.youtube_ready)
+        self.assertEqual(st.yt_video, "short_ru.mp4")
+        self.assertEqual(st.yt_title, "Русский заголовок")
+        self.assertEqual(st.yt_desc, "Русское описание")
+        self.assertEqual(st.yt_tags, "#ru #тема")
+        self.assertEqual(st.yt_lang, "ru")
+
+    def test_not_set_without_youtube(self):
+        cases = [
+            dict(yt_env=False, yt_ready=True, platforms={"youtube"}),
+            dict(yt_env=True, yt_ready=False, platforms={"youtube"}),
+            dict(yt_env=True, yt_ready=True, platforms={"vk", "telegram"}),
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs):
+                st = self._state()
+                plan = generate_short._PlatformPlan(**kwargs)
+                generate_short._set_ru_youtube_target(st, plan)
+                self.assertFalse(st.youtube_ready)
+                self.assertEqual(st.yt_lang, "ru")
+
+    def test_ru_thumbnail_not_built_when_en_disabled(self):
+        st = self._state()
+        st.tmp_ru = "/tmp/ru"
+        st.tmp_en = "/tmp/en"
+        st.thumb_base = "/tmp/thumb.png"
+        st.youtube_ready = True
+        st.yt_lang = "ru"
+        with _patch_generate_short({
+            "_add_thumb_caption": mock.Mock(return_value="thumb_ru.png"),
+        }) as p:
+            generate_short._stage_thumbnails(st)
+        p["_add_thumb_caption"].assert_called_once_with(
+            "/tmp/thumb.png", "/tmp/ru", "Русский заголовок", "ru"
+        )
+        self.assertEqual(st.thumb_ru, "thumb_ru.png")
+        self.assertIsNone(st.thumb_en)
+
+
 class TestStagePublish(unittest.TestCase):
     def _state(self, **overrides):
         values = dict(
@@ -341,6 +396,26 @@ class TestStagePublish(unittest.TestCase):
         p["notify_success"].assert_called_once_with(
             "run42", "Тема", manual=None, ambiguous=None
         )
+
+    def test_ru_youtube_publishes_ru_version_and_ru_thumb(self):
+        st = self._state(
+            youtube_ready=True,
+            yt_video="short_ru.mp4",
+            yt_title="Русский заголовок",
+            yt_desc="Русское описание",
+            yt_tags="#ru",
+            yt_lang="ru",
+            thumb_ru="thumb_ru.png",
+            thumb_en="thumb_en.png",
+        )
+        plan = generate_short._PlatformPlan(platforms={"youtube"})
+        with _publish_patches() as p, contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        p["upload_youtube"].assert_called_once_with(
+            "short_ru.mp4", "Русский заголовок", "Русское описание",
+            "#ru", "ru", "thumb_ru.png",
+        )
+        self.assertTrue(st.published_any)
 
     def test_vk_clip_duplicate_when_vk_mode_clip(self):
         st = self._state()
@@ -435,24 +510,35 @@ class TestStageEnglish(unittest.TestCase):
     def test_make_scenes_en_exception_is_swallowed(self):
         st = generate_short._RunState(
             topic="Тема", run_id="run", scenes=[{"text": "a"}],
+            title_ru="Русский заголовок", desc="Русское описание",
+            tags_ru="#ru",
             t_pipeline=0.0, budget_sec=1800,
         )
         plan = generate_short._PlatformPlan(
-            platforms={"youtube"}, en_wanted=True
+            platforms={"youtube"}, yt_env=True, yt_ready=True,
+            en_wanted=True,
         )
+        generate_short._set_ru_youtube_target(st, plan)
         with _patch_generate_short({
             "make_scenes_en": mock.Mock(side_effect=RuntimeError("boom")),
             "log": mock.MagicMock(),
             "tempfile": mock.MagicMock(),
         }) as p, contextlib.redirect_stdout(io.StringIO()) as out:
             generate_short._stage_english(st, plan)
-        self.assertFalse(st.youtube_ready)
+        # EN не собралась — YouTube остаётся на русской версии.
+        self.assertTrue(st.youtube_ready)
+        self.assertEqual(st.yt_video, "short_ru.mp4")
+        self.assertEqual(st.yt_title, "Русский заголовок")
+        self.assertEqual(st.yt_desc, "Русское описание")
+        self.assertEqual(st.yt_tags, "#ru")
+        self.assertEqual(st.yt_lang, "ru")
         self.assertIsNone(st.tmp_en)
         p["tempfile"].mkdtemp.assert_not_called()
         p["log"].exception.assert_called_once_with(
-            "EN-версия не собралась — YouTube пропущен"
+            "EN-версия не собралась — YouTube получит русскую версию"
         )
         self.assertIn("(RuntimeError: boom)", out.getvalue())
+        self.assertIn("публикую русскую версию", out.getvalue())
 
     def test_budget_abort_closes_partial_en_clips(self):
         clip = _FakeClip()
@@ -841,6 +927,7 @@ class TestMainIntegration(unittest.TestCase):
             st.yt_title = "EN title"
             st.yt_desc = "EN desc"
             st.yt_tags = "#en"
+            st.yt_lang = "en"
 
         def fake_publish(st, plan):
             st.published_any = True

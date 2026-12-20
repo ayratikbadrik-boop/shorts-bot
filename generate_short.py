@@ -470,7 +470,7 @@ class _RunState:
     yt_title: str | None = None
     yt_desc: str | None = None
     yt_tags: str | None = None
-    yt_lang: str = "en"
+    yt_lang: str = "ru"
     stage: str = "all"
     dry_run: bool = False
     crashed: bool = False
@@ -742,24 +742,42 @@ def _plan_platforms() -> _PlatformPlan:
     )
 
 
+def _set_ru_youtube_target(st: _RunState, plan: _PlatformPlan):
+    """Русская версия — штатный контент для YouTube.
+
+    EN-версия (если EN_YOUTUBE=on и все токены на месте) потом
+    переопределит эти поля в _stage_english.
+    """
+    if plan.yt_env and plan.yt_ready and "youtube" in plan.platforms:
+        st.yt_video = "short_ru.mp4"
+        st.yt_title = st.title_ru
+        st.yt_desc = st.desc
+        st.yt_tags = st.tags_ru
+        st.yt_lang = "ru"
+        st.youtube_ready = True
+
+
 def _stage_english(st: _RunState, plan: _PlatformPlan):
     if plan.en_wanted:
         try:
             scenes_en = make_scenes_en(st.scenes)
             if not scenes_en:
                 log.warning(
-                    "make_scenes_en вернул пусто — YouTube пропущен "
-                    "(русскую версию в YouTube не публикуем)"
+                    "make_scenes_en вернул пусто — EN-версия не собрана, "
+                    "YouTube получит русскую версию"
                 )
                 print(
-                    "YouTube: пропущен — EN-перевод сцен не получен, "
-                    "русскую версию в YouTube не публикуем"
+                    "YouTube: EN-перевод сцен не получен — "
+                    "публикую русскую версию"
                 )
             elif time.time() - st.t_pipeline > st.budget_sec:
-                log.warning("пайплайн: бюджет исчерпан — EN-версию пропускаем")
+                log.warning(
+                    "пайплайн: бюджет исчерпан — EN-версию пропускаем, "
+                    "YouTube получит русскую версию"
+                )
                 print(
-                    "YouTube: пропущен — бюджет пайплайна исчерпан до EN, "
-                    "русскую версию в YouTube не публикуем"
+                    "EN-версия: пропущена по бюджету — "
+                    "YouTube получит русскую версию"
                 )
             else:
                 st.tmp_en = tempfile.mkdtemp()
@@ -771,7 +789,10 @@ def _stage_english(st: _RunState, plan: _PlatformPlan):
                         log.warning(
                             "пайплайн: бюджет исчерпан — EN прерываю на сцене %d", i
                         )
-                        print(f"EN-версия: прервана по бюджету на сцене {i + 1}")
+                        print(
+                            f"EN-версия: прервана по бюджету на сцене {i + 1} — "
+                            "YouTube получит русскую версию"
+                        )
                         break
                     if i == len(scenes_en) - 1 and i > 0 and _is_cta(s):
                         reuse_en = os.path.join(st.tmp_ru, f"img{i - 1}.png")
@@ -797,8 +818,8 @@ def _stage_english(st: _RunState, plan: _PlatformPlan):
                             pass
                     st.clips_en = []
                     print(
-                        "YouTube: пропущен — EN-версия прервана по бюджету, "
-                        "русскую версию в YouTube не публикуем"
+                        "EN-версия прервана по бюджету — "
+                        "YouTube получит русскую версию"
                     )
                 else:
                     for i, ap in enumerate(st.anim_paths or []):
@@ -846,11 +867,13 @@ def _stage_english(st: _RunState, plan: _PlatformPlan):
                     st.youtube_ready = True
                     print("Английская версия готова: short_en.mp4")
         except Exception as e:
-            log.exception("EN-версия не собралась — YouTube пропущен")
+            log.exception(
+                "EN-версия не собралась — YouTube получит русскую версию"
+            )
             print(
-                f"YouTube: пропущен — EN-версия не собралась "
-                f"({type(e).__name__}: {str(e)[:120]}), "
-                f"русскую версию в YouTube не публикуем"
+                f"YouTube: EN-версия не собралась "
+                f"({type(e).__name__}: {str(e)[:120]}) — "
+                f"публикую русскую версию"
             )
 
 
@@ -861,7 +884,8 @@ def _stage_thumbnails(st: _RunState):
         else None
     )
     st.thumb_en = None
-    if st.youtube_ready and st.thumb_base and st.tmp_en:
+    if (st.youtube_ready and st.yt_lang == "en"
+            and st.thumb_base and st.tmp_en):
         st.thumb_en = _add_thumb_caption(
             st.thumb_base, st.tmp_en, st.yt_title, "en"
         )
@@ -905,7 +929,10 @@ def _try_publish(st: _RunState, name, fn, *args, **kwargs):
 def _stage_publish(st: _RunState, plan: _PlatformPlan):
     if st.stage in ("all", "publish") and not st.dry_run:
         if st.youtube_ready:
-            yt_thumb = st.thumb_en
+            if st.yt_lang == "ru":
+                yt_thumb = st.thumb_ru
+            else:
+                yt_thumb = st.thumb_en or st.thumb_ru
             if _try_publish(
                 st,
                 "YouTube",
@@ -920,8 +947,7 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
                 st.published_any = True
         elif "youtube" in plan.platforms:
             print(
-                "YouTube: пропущен — нет готовой EN-версии "
-                "(русская версия в YouTube не публикуется)"
+                "YouTube: пропущен — русская версия не готова"
             )
 
         if "vk" in plan.platforms and COMMUNITY_TOKEN:
@@ -1150,6 +1176,9 @@ def main(dry_run: bool = False, stage: str = "all"):
             _stage_render_ru(st)
 
         plan = _plan_platforms()
+        # YouTube по умолчанию получает русскую версию (EN_YOUTUBE=off).
+        # Если EN_YOUTUBE=on, _stage_english ниже переопределит её на EN.
+        _set_ru_youtube_target(st, plan)
 
         # ── ЭТАП 8: английское видео ─────────────────────────────
         gs_progress.step(8, "Собираю английское видео (для YouTube)",
@@ -1165,19 +1194,30 @@ def main(dry_run: bool = False, stage: str = "all"):
                 reasons.append("нет YT_* токенов")
             if "youtube" not in plan.platforms:
                 reasons.append("'youtube' не в PLATFORMS")
+            tail = (
+                "YouTube получит русскую версию"
+                if st.youtube_ready and st.yt_lang == "ru"
+                else "YouTube будет пропущен"
+            )
             print(
                 "EN-версия: не собирается ("
                 + ", ".join(reasons)
-                + ") — YouTube будет пропущен, русская версия в YouTube не идёт"
+                + ") — " + tail
             )
 
         _stage_english(st, plan)
 
-        if plan.en_wanted and st.youtube_ready:
+        if plan.en_wanted and st.youtube_ready and st.yt_lang == "en":
             gs_progress.ok(8, "Собираю английское видео (для YouTube)")
         elif plan.en_wanted and not st.youtube_ready:
             gs_progress.skip(8, "Собираю английское видео (для YouTube)",
-                             reason="EN не собралось — YouTube пропущен")
+                             reason="EN не собралось — YouTube получит русскую версию")
+        elif plan.en_wanted:
+            gs_progress.skip(8, "Собираю английское видео (для YouTube)",
+                             reason="EN не собралось — YouTube получит русскую версию")
+        elif st.youtube_ready and st.yt_lang == "ru":
+            gs_progress.skip(8, "Собираю английское видео (для YouTube)",
+                             reason="EN отключён — YouTube получит русскую версию")
         else:
             gs_progress.skip(8, "Собираю английское видео (для YouTube)",
                              reason="EN не требуется (EN_YOUTUBE=off / нет токенов / YouTube не в PLATFORMS)")

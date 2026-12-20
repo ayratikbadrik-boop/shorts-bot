@@ -58,8 +58,9 @@ SILERO_SPEAKER = _clean_env("SILERO_SPEAKER") or "eugene"
 SILERO_SPEAKER2 = _clean_env("SILERO_SPEAKER2") or "xenia"
 
 # EN_YOUTUBE используется только в generate_short.py (гейт EN-версии).
-# Дефолт "on" — если не задан, EN-версия включена.
-EN_YOUTUBE = _flag("EN_YOUTUBE", "on")
+# Дефолт "off" — YouTube получает русскую версию (short_ru.mp4).
+# "on" — делать отдельную EN-версию для YouTube (если все токены на месте).
+EN_YOUTUBE = _flag("EN_YOUTUBE", "off")
 
 SILERO_SPEAKER_EN = _clean_env("SILERO_SPEAKER_EN") or "en_0"
 SILERO_SPEAKER2_EN = _clean_env("SILERO_SPEAKER2_EN") or "en_1"

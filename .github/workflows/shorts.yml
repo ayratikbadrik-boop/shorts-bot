@@ -207,7 +207,9 @@ jobs:
           # здесь жёстко 0, чтобы даже старый код не опубликовал текст без ролика.
           VK_DEBUG_NO_ATTACH: '0'
           YT_UPLOAD: ${{ vars.YT_UPLOAD || 'on' }}
-          EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'on' }}
+          # EN_YOUTUBE=off (дефолт) — отдельная английская версия не собирается,
+          # YouTube получает русскую версию (short_ru.mp4, RU-заголовок/описание/обложка).
+          EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'off' }}
           PLATFORMS: ${{ vars.PLATFORMS || 'vk,telegram,youtube' }}
           YT_MADE_FOR_KIDS: ${{ vars.YT_MADE_FOR_KIDS || 'on' }}
           THUMBNAIL: ${{ vars.THUMBNAIL || 'on' }}

@@ -503,6 +503,7 @@ class TestWorkflowSchedule(unittest.TestCase):
             "1 13 * * *", "1 15 * * *",
         ])
         self.assertIn("USE_HF_IMAGE: ${{ vars.USE_HF_IMAGE || 'off' }}", yml)
+        self.assertIn("EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'off' }}", yml)
         self.assertIn("HF_IMAGE_SPACE: ${{ vars.HF_IMAGE_SPACE || "
                       "'black-forest-labs/FLUX.1-schnell' }}", yml)
         self.assertIn("python gs_hf_image.py --self-test", yml)
@@ -510,6 +511,7 @@ class TestWorkflowSchedule(unittest.TestCase):
     def test_env_example_disabled_by_default(self):
         env = (_ROOT / ".env.example").read_text(encoding="utf-8")
         self.assertIn("USE_HF_IMAGE=off", env)
+        self.assertIn("EN_YOUTUBE=off", env)
         self.assertIn("HF_IMAGE_SPACE=black-forest-labs/FLUX.1-schnell", env)
 
 
