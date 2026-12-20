@@ -5,6 +5,7 @@
 блокирующий порог High/Critical с ignore-list, отдельную проверку torch,
 кэш pip и paths-ignore в тестовом workflow, синхронность тестовых пинов.
 """
+import importlib.util
 import re
 import unittest
 from pathlib import Path
@@ -128,26 +129,28 @@ class TestTestsWorkflowSync(unittest.TestCase):
         self.assertIn("  pull_request:", TESTS)
 
     def test_test_pins_satisfy_requirements(self):
+        # tests.yml не хардкодит версии: шаг установки берёт точные пины
+        # из requirements.txt через scripts/test_requirements.py, поэтому
+        # бампы Dependabot (requirements.txt) не ломают Unit Tests.
+        self.assertIn("scripts/test_requirements.py", TESTS)
+        self.assertIn("pip install -r", TESTS)
+        self.assertIn("scripts/check_lock.py", TESTS)
+        spec = importlib.util.spec_from_file_location(
+            "test_requirements", ROOT / "scripts" / "test_requirements.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
         reqs = _requirement_lines(REQS)
-        line = [ln for ln in TESTS.splitlines() if "pip install" in ln and "requests==" in ln]
-        self.assertEqual(len(line), 1)
-        for token in re.findall(r'["\']([^"\']+)["\']', line[0]):
-            if "==" not in token:
-                continue
-            name, ver = token.split("==", 1)
+        pins = mod.select_test_pins(REQS)
+        self.assertEqual(
+            [pin.split("==")[0] for pin in pins],
+            ["requests", "pillow", "httpx", "numpy", "pynacl"])
+        for pin in pins:
+            name, ver = pin.split("==", 1)
             self.assertIn(name.lower(), reqs, "тестовый пин вне requirements")
-            spec = reqs[name.lower()]
-            if spec.startswith("=="):
-                self.assertEqual(spec[2:], ver)
-            else:
-                v = _version_tuple(ver)
-                for part in spec.split(","):
-                    part = part.strip()
-                    if part.startswith(">="):
-                        self.assertGreaterEqual(v, _version_tuple(part[2:]))
-                    elif part.startswith("<"):
-                        self.assertLess(v, _version_tuple(part[1:]))
-        self.assertNotIn("httpx==0.28.1", TESTS)
+            spec_req = reqs[name.lower()]
+            if spec_req.startswith("=="):
+                spec_req = spec_req[2:]
+            self.assertEqual(spec_req, ver)
 
 
 if __name__ == "__main__":

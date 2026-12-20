@@ -1,7 +1,10 @@
 # Dependabot: еженедельные PR на обновления Python-зависимостей и GitHub Actions.
-# Lock-файл requirements.lock перегенерируется вручную/в CI командой из его
-# заголовка (uv pip compile ...); Dependabot обновляет requirements.txt и
-# actions/* в .github/workflows.
+# Dependabot обновляет requirements.txt и actions/* в .github/workflows, а
+# requirements.lock: для его PR перегенерируется автоматически workflow
+# .github/workflows/dependabot-lock.yml (uv pip compile, scripts/update_lock.py);
+# вручную — python -X utf8 scripts/update_lock.py.
+# Мажорные апгрейды (moviepy 2.x, numpy 2.x, huggingface_hub 1.x+) игнорируются:
+# они ломают API, их делать только вручную вместе с миграцией кода.
 version: 2
 updates:
   - package-ecosystem: "pip"
@@ -24,9 +27,16 @@ updates:
           - "minor"
           - "patch"
     ignore:
+      # Мажорные версии — только вручную вместе с миграцией кода:
+      # moviepy 2.x удалил moviepy.editor, numpy 2.x ломает совместимость,
+      # huggingface_hub 1.x+ меняет API клиента.
+      - dependency-name: "moviepy"
+        versions: [">=2.0.0"]
+      - dependency-name: "numpy"
+        versions: [">=2.0.0"]
+      - dependency-name: "huggingface_hub"
+        versions: [">=1.0.0"]
       # torch==2.2.2+cpu ставится с отдельного индекса
-      # https://download.pytorch.org/whl/cpu и проверяется вручную с silero_tts;
-      # Dependabot не умеет локальные версии +cpu.
       - dependency-name: "torch"
       # decorator==4.4.2 — ограничение moviepy 1.0.3 (<5); обновление только
       # вместе с moviepy.
