@@ -494,13 +494,12 @@ class TestClientSSE(unittest.TestCase):
 
 
 class TestWorkflowSchedule(unittest.TestCase):
-    def test_five_runs_and_image_block_disabled(self):
+    def test_four_runs_and_image_block_disabled(self):
         yml = (_ROOT / ".github" / "workflows" / "shorts.yml").read_text(
             encoding="utf-8")
         crons = re.findall(r'-\s*cron:\s*"([^"]+)"', yml)
         self.assertEqual(crons, [
-            "1 6 * * *", "1 8 * * *", "1 11 * * *",
-            "1 13 * * *", "1 15 * * *",
+            "1 6 * * *", "1 9 * * *", "1 12 * * *", "1 15 * * *",
         ])
         self.assertIn("USE_HF_IMAGE: ${{ vars.USE_HF_IMAGE || 'off' }}", yml)
         self.assertIn("EN_YOUTUBE: ${{ vars.EN_YOUTUBE || 'off' }}", yml)
