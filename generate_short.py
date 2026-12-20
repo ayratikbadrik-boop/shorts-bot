@@ -37,8 +37,20 @@
 #   * HF-оживление добавлено как основной путь. Kaggle оставлен
 #     fallback-веткой и включается через USE_KAGGLE=on.
 #   * _animate_batch: сначала HF, при неудаче/пустом результате —
-#     Kaggle. Перед fallback бюджет сбрасывается (time.time()),
-#     чтобы время ожидания HF не съело окно Kaggle.
+#     Kaggle. Исторически перед fallback бюджет сбрасывался
+#     (time.time()); с v17 сброс действует только без абсолютного
+#     дедлайна — в пайплайне передан deadline_ts, и бюджет за него
+#     не выходит.
+#
+# FIX (2026-12-20, v17):
+#   * USE_KAGGLE — трёхзначный (off/0/false/no → запрещён; on/1/true/yes →
+#     при секретах; не задано → авто: fallback только при use_hf+секретах).
+#     Читается из сырого env в _kaggle_policy на момент вызова.
+#   * Абсолютный дедлайн пайплайна: _pipeline_deadline(st) =
+#     t_pipeline + budget_sec; передаётся в gs_api/gs_hf_image/gs_llm и
+#     _animate_batch; стадии проверяют остаток до сетевых вызовов,
+#     обложки и финального рендера. Английская версия и так проверяет
+#     бюджет между сценами, а t_pipeline больше не откатывается вперёд.
 #   * Импорт Kaggle-функции переименован в kaggle_animate_scenes_batch,
 #     чтобы не конфликтовать с hf_animate_scenes_batch.
 #
@@ -57,6 +69,7 @@
 
 import argparse
 import hashlib
+import inspect
 import logging
 import os
 import re
@@ -68,6 +81,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+import gs_api
 import gs_progress
 
 from gs_cache import mark_stage, run_dir, stage_done
@@ -156,9 +170,7 @@ def _setup_logging():
         msg = str(args[0])
         if any(msg.startswith(p) for p in _NOISE_PREFIXES):
             return
-        safe_args = tuple(
-            redact(a) if isinstance(a, str) else a for a in args
-        )
+        safe_args = tuple(redact(a) for a in args)
         _orig_print(*safe_args, **kwargs)
 
     builtins.print = _clean_print
@@ -265,25 +277,95 @@ def _upscale_anim(paths):
     return out
 
 
-def _animate_batch(items, tmp, t_pipeline):
+# Минимальный остаток до абсолютного дедлайна пайплайна (с), с которым
+# ещё имеет смысл начинать сетевой этап/оживление. Трата времени на
+# попытку с остатком меньше порога только выходит за лимит.
+_MIN_PIPELINE_LEFT = 5.0
+
+
+def _kaggle_policy(use_hf):
+    """Трёхзначная логика USE_KAGGLE по сырому env на момент вызова.
+
+    Возвращает (kaggle_enabled, kaggle_fallback):
+      * off/0/false/no  — Kaggle запрещён полностью (даже с секретами);
+      * on/1/true/yes   — разрешён, только если есть KAGGLE_USERNAME+KEY;
+      * не задано/пусто — авто: fallback допустим лишь если use_hf и секреты.
+    """
+    raw = (os.getenv("USE_KAGGLE") or "").strip().lower()
+    creds = bool(
+        (os.getenv("KAGGLE_USERNAME") or "").strip()
+        and (os.getenv("KAGGLE_KEY") or "").strip()
+    )
+    if raw in ("off", "0", "false", "no"):
+        return False, False
+    if raw in ("on", "1", "true", "yes"):
+        return bool(creds), bool(creds)
+    return False, bool(use_hf and creds)
+
+
+def _kaggle_mode_label():
+    """Подпись для баннера: on / off / auto (сырой USE_KAGGLE)."""
+    raw = (os.getenv("USE_KAGGLE") or "").strip().lower()
+    if raw in ("off", "0", "false", "no"):
+        return "off"
+    if raw in ("on", "1", "true", "yes"):
+        return "on"
+    return "auto"
+
+
+def _accepts_deadline(fn) -> bool:
+    """Принимает ли функция keyword deadline_ts (или **kwargs)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "deadline_ts" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _animate_batch(items, tmp, t_pipeline, *, deadline_ts=None):
+    """Оживление: HF Space → (fallback) Kaggle.
+
+    deadline_ts (абсолютный epoch-дедлайн пайплайна) опционален: без него
+    поведение прежнее (elapsed HF/Kaggle прибавляется к t_pipeline, перед
+    Kaggle бюджет сбрасывается). С ним HF/Kaggle не запускаются, если до
+    дедлайна меньше _MIN_PIPELINE_LEFT секунд, а t_pipeline НЕ изменяется
+    вовсе: дедлайн остаётся привязан к старту пайплайна, и потраченное на
+    анимацию время не сдвигает лимит для следующих стадий.
+    """
     if not items:
         return None, t_pipeline
 
     use_hf = (os.getenv("USE_HF_ANIM", "on") or "on").lower() == "on"
-    use_kaggle_var = bool(USE_KAGGLE)
-    kaggle_creds = bool(
-        (os.getenv("KAGGLE_USERNAME") or "").strip()
-        and (os.getenv("KAGGLE_KEY") or "").strip()
-    )
-    # USE_KAGGLE=off в Variables не должен превращать сбой HF в тихую
-    # статику: если Kaggle-секреты есть, пробуем Kaggle как последний
-    # шанс. Без секретов animate_scenes_batch сразу бросит KaggleSkipped.
-    kaggle_fallback = use_kaggle_var or (use_hf and kaggle_creds)
+    use_kaggle_var, kaggle_fallback = _kaggle_policy(use_hf)
 
     if not use_hf and not use_kaggle_var:
         print(
             "Оживление отключено (USE_HF_ANIM=off, USE_KAGGLE=off) — "
             "все сцены останутся статичными"
+        )
+        return None, t_pipeline
+
+    def _anim_left():
+        if deadline_ts is None:
+            return None
+        return deadline_ts - time.time()
+
+    def _anim_expired(margin=_MIN_PIPELINE_LEFT):
+        left = _anim_left()
+        return left is not None and left < margin
+
+    def _call_anim(fn, sub):
+        # deadline_ts передаём только тем реализациям, что его принимают:
+        # обёртки/моки с сигнатурой (items, out_dir) не ломаем.
+        if deadline_ts is not None and _accepts_deadline(fn):
+            return fn(sub, tmp, deadline_ts=deadline_ts)
+        return fn(sub, tmp)
+
+    if _anim_expired():
+        print(
+            "Оживление: дедлайн пайплайна истёк — HF/Kaggle не запускаю"
         )
         return None, t_pipeline
 
@@ -293,26 +375,27 @@ def _animate_batch(items, tmp, t_pipeline):
         nonlocal t_pipeline
         sub = [items[i] for i in indices]
         t_k = time.time()
-        paths = kaggle_animate_scenes_batch(sub, tmp) or []
+        paths = _call_anim(kaggle_animate_scenes_batch, sub) or []
         paths = _upscale_anim(paths)
         for idx, p in zip(indices, paths):
             if p:
                 result[idx] = p
         elapsed = time.time() - t_k
-        t_pipeline += elapsed
+        # С абсолютным дедлайном t_pipeline не трогаем: elapsed не должен
+        # сдвигать старт/дедлайн для последующих стадий.
+        if deadline_ts is None:
+            t_pipeline += elapsed
         print(
             f"Kaggle-батч занял {elapsed / 60:.1f} мин — "
             f"бюджет пайплайна компенсирован"
         )
 
     def _kaggle_attempt(indices):
-        if not kaggle_fallback:
+        if not kaggle_fallback or not indices:
             return
-        if not use_kaggle_var:
-            print(
-                "USE_KAGGLE=off, но Kaggle-секреты заданы — "
-                "использую Kaggle как fallback"
-            )
+        if _anim_expired():
+            print("Kaggle: дедлайн пайплайна истёк — fallback не запускаю")
+            return
         try:
             _run_kaggle(indices)
         except KaggleSkipped as e:
@@ -324,52 +407,69 @@ def _animate_batch(items, tmp, t_pipeline):
 
     # ── Основной путь: Hugging Face ──────────────────────────
     if use_hf:
-        print(f"Оживление: HF Space на {len(items)} кадров")
-        t_k = time.time()
-        try:
-            anim_paths = hf_animate_scenes_batch(items, tmp) or []
-            if any(anim_paths):
-                anim_paths = _upscale_anim(anim_paths)
-                for i, p in enumerate(anim_paths[:len(items)]):
-                    if p:
-                        result[i] = p
-                elapsed = time.time() - t_k
-                t_pipeline += elapsed
+        if _anim_expired():
+            print("HF: дедлайн пайплайна истёк — HF-оживление не запускаю")
+        else:
+            print(f"Оживление: HF Space на {len(items)} кадров")
+            t_k = time.time()
+            try:
+                anim_paths = _call_anim(hf_animate_scenes_batch, items) or []
+                if any(anim_paths):
+                    anim_paths = _upscale_anim(anim_paths)
+                    for i, p in enumerate(anim_paths[:len(items)]):
+                        if p:
+                            result[i] = p
+                    elapsed = time.time() - t_k
+                    # С абсолютным дедлайном t_pipeline не увеличиваем:
+                    # HF-время не продлевает лимит пайплайна.
+                    if deadline_ts is None:
+                        t_pipeline += elapsed
+                    print(
+                        f"HF-оживление заняло {elapsed / 60:.1f} мин — "
+                        f"бюджет пайплайна компенсирован"
+                    )
+                    missing = [i for i in range(len(items)) if not result[i]]
+                    if not missing:
+                        return result, t_pipeline
+                    print(
+                        f"HF: оживлено {len(items) - len(missing)}/{len(items)} "
+                        f"сцен — остальные пробую Kaggle (fallback)"
+                    )
+                    # Без абсолютного дедлайна — прежний сброс окна Kaggle.
+                    # С дедлайном t_pipeline не трогаем: дедлайн остаётся
+                    # привязан к старту пайплайна.
+                    if deadline_ts is None:
+                        t_pipeline = time.time()
+                    _kaggle_attempt(missing)
+                    return (result if any(result) else None), t_pipeline
+                print("HF не дал анимаций — пробую Kaggle (fallback)")
+            except HFAnimSkipped as e:
+                print(f"HF: пропущен ({e}) — пробую Kaggle (fallback)")
+            except Exception as e:
                 print(
-                    f"HF-оживление заняло {elapsed / 60:.1f} мин — "
-                    f"бюджет пайплайна компенсирован"
+                    f"HF-оживление не удалось ({type(e).__name__}: {str(e)[:120]}) — "
+                    f"пробую Kaggle (fallback)"
                 )
-                missing = [i for i in range(len(items)) if not result[i]]
-                if not missing:
-                    return result, t_pipeline
-                print(
-                    f"HF: оживлено {len(items) - len(missing)}/{len(items)} "
-                    f"сцен — остальные пробую Kaggle (fallback)"
-                )
-                # HF-время не должно съедать окно Kaggle — как и раньше.
+            if deadline_ts is None:
+                # HF не помог — прежний сброс бюджета, чтобы время
+                # ожидания HF не съело окно Kaggle.
                 t_pipeline = time.time()
-                _kaggle_attempt(missing)
-                return (result if any(result) else None), t_pipeline
-            print("HF не дал анимаций — пробую Kaggle (fallback)")
-        except HFAnimSkipped as e:
-            print(f"HF: пропущен ({e}) — пробую Kaggle (fallback)")
-        except Exception as e:
-            print(
-                f"HF-оживление не удалось ({type(e).__name__}: {str(e)[:120]}) — "
-                f"пробую Kaggle (fallback)"
-            )
-        # HF не помог — сбрасываем бюджет, чтобы время ожидания HF
-        # не съело окно Kaggle.
-        t_pipeline = time.time()
+            # С абсолютным дедлайном t_pipeline не меняем: потраченное
+            # HF-время не сдвигает абсолютный лимит.
 
     # ── Fallback: Kaggle ─────────────────────────────────────
     if kaggle_fallback:
-        print(
-            f"Оживление: Kaggle-батч (fallback) на {len(items)} кадров — "
-            f"один запуск ядра"
-        )
-        _kaggle_attempt(list(range(len(items))))
-        return (result if any(result) else None), time.time()
+        if _anim_expired():
+            print("Kaggle: дедлайн пайплайна истёк — fallback не запускаю")
+        else:
+            print(
+                f"Оживление: Kaggle-батч (fallback) на {len(items)} кадров — "
+                f"один запуск ядра"
+            )
+            _kaggle_attempt(list(range(len(items))))
+            if deadline_ts is None:
+                return (result if any(result) else None), time.time()
+            return (result if any(result) else None), t_pipeline
 
     print(
         "Оживление: ни HF, ни Kaggle не дали анимаций — "
@@ -583,32 +683,54 @@ def _pipeline_budget_sec():
         return 1800
 
 
+def _pipeline_deadline(st: _RunState) -> float:
+    """Абсолютный дедлайн прогона (epoch-секунды): старт + бюджет."""
+    return float(st.t_pipeline) + float(st.budget_sec)
+
+
+def _pipeline_left(st: _RunState) -> float:
+    """Сколько секунд осталось до абсолютного дедлайна (может быть < 0)."""
+    return _pipeline_deadline(st) - time.time()
+
+
 def _stage_images(st: _RunState):
     st.items_ru = []
-    for i, s in enumerate(st.scenes):
-        if time.time() - st.t_pipeline > st.budget_sec:
-            log.warning(
-                "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
-                st.budget_sec,
-                i,
-                len(st.scenes) - 1,
-            )
-            print(
-                f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
-                f"сцены {i + 1}/{len(st.scenes)} не генерим"
-            )
-            break
-        reuse = None
-        if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
-            reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
-        img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse)
-        prompt = f"{s.get('prompt') or st.master}, {st.master}, {st.style}"
-        st.items_ru.append((img, prompt))
+    deadline = _pipeline_deadline(st)
+    # gs_clips не принимает deadline_ts: объявляем абсолютный дедлайн в
+    # gs_api, чтобы _flux_safe/перевод/gpt не ретраили за его пределами.
+    gs_api.set_pipeline_deadline(deadline)
+    try:
+        for i, s in enumerate(st.scenes):
+            if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
+                log.warning(
+                    "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
+                    st.budget_sec,
+                    i,
+                    len(st.scenes) - 1,
+                )
+                print(
+                    f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
+                    f"сцены {i + 1}/{len(st.scenes)} не генерим"
+                )
+                break
+            reuse = None
+            if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
+                reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
+            if _accepts_deadline(_prepare_image):
+                img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse,
+                                     deadline_ts=deadline)
+            else:
+                img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse)
+            prompt = f"{s.get('prompt') or st.master}, {st.master}, {st.style}"
+            st.items_ru.append((img, prompt))
+    finally:
+        gs_api.set_pipeline_deadline(None)
 
 
 def _stage_animate(st: _RunState):
     st.anim_paths, st.t_pipeline = _animate_batch(
-        st.items_ru, st.tmp_ru, st.t_pipeline
+        st.items_ru, st.tmp_ru, st.t_pipeline,
+        deadline_ts=_pipeline_deadline(st),
     )
     if st.anim_paths:
         print(f"Анимация: {sum(1 for p in st.anim_paths if p)} клипов")
@@ -621,33 +743,42 @@ def _stage_animate(st: _RunState):
 
 def _stage_clips(st: _RunState):
     clips_by_idx = {}
-    for i, s in enumerate(st.scenes):
-        if time.time() - st.t_pipeline > st.budget_sec:
-            log.warning(
-                "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
-                st.budget_sec,
+    deadline = _pipeline_deadline(st)
+    gs_api.set_pipeline_deadline(deadline)
+    try:
+        for i, s in enumerate(st.scenes):
+            if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
+                log.warning(
+                    "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
+                    st.budget_sec,
+                    i,
+                    len(st.scenes) - 1,
+                )
+                print(
+                    f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
+                    f"сцены {i + 1}/{len(st.scenes)} не генерим"
+                )
+                break
+            if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
+                reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
+            else:
+                reuse = None
+            clip_kwargs = {}
+            if _accepts_deadline(make_clip):
+                clip_kwargs["deadline_ts"] = deadline
+            clip = make_clip(
+                s,
                 i,
-                len(st.scenes) - 1,
+                st.tmp_ru,
+                st.style,
+                st.master,
+                reuse_image=reuse,
+                is_last=(i == len(st.scenes) - 1),
+                **clip_kwargs,
             )
-            print(
-                f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
-                f"сцены {i + 1}/{len(st.scenes)} не генерим"
-            )
-            break
-        if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
-            reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
-        else:
-            reuse = None
-        clip = make_clip(
-            s,
-            i,
-            st.tmp_ru,
-            st.style,
-            st.master,
-            reuse_image=reuse,
-            is_last=(i == len(st.scenes) - 1),
-        )
-        clips_by_idx[i] = clip
+            clips_by_idx[i] = clip
+    finally:
+        gs_api.set_pipeline_deadline(None)
     clips = [clips_by_idx[i] for i in sorted(clips_by_idx)]
     st.clips = clips
     if not clips:
@@ -683,6 +814,17 @@ def _stage_render_ru(st: _RunState):
         print(f"[cache] render_ru уже готов — использую {ru_out}")
         shutil.copyfile(ru_out, "short_ru.mp4")
     else:
+        if _pipeline_left(st) <= 0:
+            # Абсолютный дедлайн пайплайна: новый рендер (ffmpeg/moviepy)
+            # уже не запускаем — иначе прогон выходит за PIPELINE_BUDGET_SEC.
+            log.error(
+                "пайплайн: бюджет %d с исчерпан — финальный рендер не запускаю",
+                st.budget_sec,
+            )
+            raise RuntimeError(
+                f"бюджет пайплайна ({st.budget_sec} с) исчерпан — "
+                f"финальный рендер не запускаю"
+            )
         assemble_and_render(st.clips, st.tmp_ru, "short_ru.mp4")
         shutil.copyfile("short_ru.mp4", ru_out)
         mark_stage(st.run_id, "render_ru")
@@ -690,18 +832,32 @@ def _stage_render_ru(st: _RunState):
 
     st.thumb_base = None
     if THUMB_ON:
-        try:
-            st.thumb_base = make_thumbnail(
-                st.topic,
-                st.char,
-                st.master,
-                st.style,
-                st.tmp_ru,
-                fallback_image=os.path.join(st.tmp_ru, "img0.png"),
+        if _pipeline_left(st) <= 0:
+            # Обложка ходит в сеть (HF/Yandex) — за исчерпанным бюджетом
+            # её не генерим; ролик уже готов, прогон не роняем.
+            log.warning(
+                "обложка: бюджет %d с исчерпан — генерацию пропускаю",
+                st.budget_sec,
             )
-        except Exception as e:
-            log.warning("обложка не собралась: %s", e)
-            print(f"Обложка не собралась ({str(e)[:80]})")
+            print("Обложка: бюджет пайплайна исчерпан — пропускаю генерацию")
+        else:
+            # Обложка идёт через gs_api._flux_safe: ограничиваем её
+            # абсолютным дедлайном прогона.
+            gs_api.set_pipeline_deadline(_pipeline_deadline(st))
+            try:
+                st.thumb_base = make_thumbnail(
+                    st.topic,
+                    st.char,
+                    st.master,
+                    st.style,
+                    st.tmp_ru,
+                    fallback_image=os.path.join(st.tmp_ru, "img0.png"),
+                )
+            except Exception as e:
+                log.warning("обложка не собралась: %s", e)
+                print(f"Обложка не собралась ({str(e)[:80]})")
+            finally:
+                gs_api.set_pipeline_deadline(None)
 
     st.title_ru = make_title(st.topic)
     st.tags_ru = make_hashtags(st.topic, "ru")
@@ -1105,7 +1261,7 @@ def main(dry_run: bool = False, stage: str = "all"):
         [f"Запуск: {'DRY-RUN' if dry_run else stage}",
          f"Всего этапов: {gs_progress.TOTAL_STEPS}",
          f"HF: {(os.getenv('USE_HF_ANIM', 'on') or 'on').lower()}, "
-         f"Kaggle: {'on' if USE_KAGGLE else 'off'}"],
+         f"Kaggle: {_kaggle_mode_label()}"],
         emoji="🚀",
     )
 

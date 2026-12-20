@@ -325,7 +325,13 @@ _SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 
 def _download_image_bytes(url: str, token: str, trusted_hosts: set,
-                          timeout: float = 120.0) -> bytes:
+                          timeout: float = 120.0, *,
+                          deadline_ts: Optional[float] = None) -> bytes:
+    if deadline_ts is not None:
+        left = deadline_ts - time.time()
+        if left <= 0:
+            raise RuntimeError("скачивание результата: дедлайн пайплайна истёк")
+        timeout = max(1.0, min(timeout, left))
     if not _is_allowed_download_url(url):
         raise RuntimeError(
             f"URL результата отклонён (не https/HF): {str(url)[:160]}")
@@ -346,6 +352,9 @@ def _download_image_bytes(url: str, token: str, trusted_hosts: set,
                 if total > _MAX_IMAGE_BYTES:
                     raise RuntimeError(
                         f"картинка слишком большая (> {_MAX_IMAGE_BYTES} байт)")
+                if deadline_ts is not None and time.time() > deadline_ts:
+                    raise RuntimeError(
+                        "скачивание результата превысило дедлайн пайплайна")
     except urllib.error.HTTPError as e:
         raise RuntimeError(
             f"скачивание результата: HTTP {e.code}: {redact(str(e))[:120]}")
@@ -371,12 +380,14 @@ def _decode_data_uri(uri: str) -> bytes:
 
 
 def _image_ref_to_bytes(ref, base_url: str, token: str,
-                        trusted_hosts: set) -> bytes:
+                        trusted_hosts: set, *,
+                        deadline_ts: Optional[float] = None) -> bytes:
     """Достать картинку из ответа Space: URL / FileData / data: / путь."""
     if isinstance(ref, dict):
         if isinstance(ref.get("image"), (str, dict)):
             return _image_ref_to_bytes(
-                ref["image"], base_url, token, trusted_hosts)
+                ref["image"], base_url, token, trusted_hosts,
+                deadline_ts=deadline_ts)
         url = ref.get("url")
         path = ref.get("path")
         if isinstance(url, str) and url.strip():
@@ -385,17 +396,20 @@ def _image_ref_to_bytes(ref, base_url: str, token: str,
                 return _decode_data_uri(url)
             if url.startswith("/"):
                 url = urljoin(base_url + "/", url.lstrip("/"))
-            return _download_image_bytes(url, token, trusted_hosts)
+            return _download_image_bytes(url, token, trusted_hosts,
+                                         deadline_ts=deadline_ts)
         if isinstance(path, str) and path.strip():
             path = path.strip()
             if path.startswith("data:"):
                 return _decode_data_uri(path)
             if path.startswith("http://") or path.startswith("https://"):
-                return _download_image_bytes(path, token, trusted_hosts)
+                return _download_image_bytes(path, token, trusted_hosts,
+                                             deadline_ts=deadline_ts)
             if path.startswith("/") and not path.startswith("/tmp/"):
                 # относительная ссылка Gradio на файл этого же Space
                 rel = base_url + "/gradio_api/file=" + quote(path, safe="/:@-._~")
-                return _download_image_bytes(rel, token, trusted_hosts)
+                return _download_image_bytes(rel, token, trusted_hosts,
+                                             deadline_ts=deadline_ts)
             raise RuntimeError(
                 f"FileData без URL/с локальным путём отклонён: {str(path)[:120]}")
         raise RuntimeError("FileData без url/path")
@@ -404,10 +418,12 @@ def _image_ref_to_bytes(ref, base_url: str, token: str,
         if s.startswith("data:"):
             return _decode_data_uri(s)
         if s.startswith("https://") or s.startswith("http://"):
-            return _download_image_bytes(s, token, trusted_hosts)
+            return _download_image_bytes(s, token, trusted_hosts,
+                                         deadline_ts=deadline_ts)
         if s.startswith("/"):
             rel = base_url + "/gradio_api/file=" + quote(s, safe="/:@-._~")
-            return _download_image_bytes(rel, token, trusted_hosts)
+            return _download_image_bytes(rel, token, trusted_hosts,
+                                         deadline_ts=deadline_ts)
         raise RuntimeError(
             f"строковый результат не URL/data: — отклонён: {str(s)[:120]}")
     raise RuntimeError(f"неожиданный тип ссылки на картинку: {type(ref).__name__}")
@@ -590,12 +606,14 @@ class HFImageClient:
         if ref is None:
             raise RuntimeError("SSE-поток завершился без результата")
         trusted = _trusted_download_hosts([self.space])
-        return _image_ref_to_bytes(ref, self.base_url, self.token, trusted)
+        return _image_ref_to_bytes(ref, self.base_url, self.token, trusted,
+                                   deadline_ts=deadline_ts)
 
 
 # ───────────────────────────────────────────────────────── top-level
 
-def generate(prompt: str, token: Optional[str] = None) -> bytes:
+def generate(prompt: str, token: Optional[str] = None, *,
+             deadline_ts: Optional[float] = None) -> bytes:
     """Сгенерировать картинку через ZeroGPU Space (по умолчанию выключено).
 
     Возвращает PNG-байты. Бросает HFImageSkipped / HFImageQuotaExhausted /
@@ -603,6 +621,9 @@ def generate(prompt: str, token: Optional[str] = None) -> bytes:
       * исчерпание квоты — все следующие картинки сразу HFImageQuotaExhausted;
       * Space с _DEAD_STREAK подряд неудачными картинками помечается мёртвым
         и пропускается до конца процесса (следующие Space пробуются).
+    deadline_ts (опционально): абсолютный epoch-дедлайн пайплайна — итоговый
+    дедлайн Space не позже него; за истёкшим дедлайном новый Space/клиент
+    не создаётся и клиент.generate не вызывается.
     """
     global _quota_exhausted
     if not hf_image_enabled():
@@ -620,6 +641,11 @@ def generate(prompt: str, token: Optional[str] = None) -> bytes:
             "дневная квота ZeroGPU уже исчерпана в этом прогоне")
 
     deadline = time.time() + env_float("HF_IMAGE_DEADLINE_SEC", _DEFAULT_DEADLINE)
+    if deadline_ts is not None:
+        deadline = min(deadline, float(deadline_ts))
+        if time.time() >= deadline:
+            raise RuntimeError(
+                "HF Space image: дедлайн пайплайна истёк до запроса")
     retries = env_int("HF_IMAGE_RETRY", 1)
     delay = env_float("HF_IMAGE_RETRY_DELAY", 2.0)
     clients = {}
@@ -628,6 +654,9 @@ def generate(prompt: str, token: Optional[str] = None) -> bytes:
         for space in spaces:
             if space in _dead_spaces:
                 continue
+            if time.time() >= deadline:
+                last_err = RuntimeError("дедлайн картинки истёк")
+                break
             try:
                 if space not in clients:
                     clients[space] = HFImageClient(space, tok)
@@ -638,9 +667,11 @@ def generate(prompt: str, token: Optional[str] = None) -> bytes:
                 log.warning("HF Space image: %s не поднялся (%s: %s)",
                             space, type(e).__name__, _mask(str(e)[:160], tok))
                 continue
+            deadline_hit = False
             for attempt in range(retries + 1):
-                if time.time() > deadline:
+                if time.time() >= deadline:
                     last_err = RuntimeError("дедлайн картинки истёк")
+                    deadline_hit = True
                     break
                 try:
                     data = client.generate(prompt, deadline_ts=deadline)
@@ -660,6 +691,13 @@ def generate(prompt: str, token: Optional[str] = None) -> bytes:
                         _mask(str(e)[:200], tok))
                     if attempt < retries and time.time() + delay < deadline:
                         time.sleep(delay)
+                    elif time.time() >= deadline:
+                        deadline_hit = True
+                        break
+            if deadline_hit:
+                # Дедлайн истёк — не помечаем Space мёртвым и не идём
+                # к следующему: любой новый клиент/запрос выйдет за лимит.
+                break
             _fail_streak[space] = _fail_streak.get(space, 0) + 1
             if _fail_streak[space] >= _DEAD_STREAK:
                 _dead_spaces.add(space)

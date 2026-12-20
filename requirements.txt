@@ -110,6 +110,7 @@ still-motion>=0.1.2,<1.0
 pyyaml>=6.0
 python-dotenv>=1.0
 
-# pynacl (nacl) убран из requirements.txt: ротация VK refresh-токена вынесена
-# в отдельный job `rotate-token` в shorts.yml, который сам ставит pynacl.
-# В коде проекта pynacl не используется.
+# pynacl (nacl) — для SealedBox-шифрования одноразового VK refresh-токена
+# в `gs_token_seal.py` (generate шифрует перед upload, rotate-token
+# расшифровывает). Пин тот же, что ставит отдельный job rotate-token.
+pynacl==1.6.2

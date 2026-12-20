@@ -67,8 +67,9 @@ jobs:
           # httpx, а не gradio_client.
           #
           # kaggle оставлен — fallback-ветка.
-          # pynacl (nacl) больше не нужен здесь — ротация VK refresh-токена
-          # вынесена в отдельный job rotate-token.
+          # pynacl (nacl) для шифрования VK refresh-токена ставится из
+          # requirements.txt (нужен шагу Encrypt rotated VK refresh token
+          # после генератора).
           missing = [m for m in ("kaggle", "httpx", "moviepy", "still_motion")
                      if not importlib.util.find_spec(m)]
           if missing:
@@ -277,34 +278,56 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Ensure token artifact exists
+      - name: Encrypt rotated VK refresh token
         if: always()
+        env:
+          # Публичный ключ X25519 для SealedBox; приватный ключ лежит только
+          # в GitHub secret VK_TOKEN_SEAL_KEY (доступен только rotate-token).
+          VK_TOKEN_SEAL_PUBKEY: "JltPenoP9uhedyfzPDiZ+VWmw/5hgOYs64o4c25n1y4="
         run: |
-          # Пустой файл = ротации не было. Так upload/download артефакта
-          # не могут тихо потеряться: ошибка передачи валит job.
-          [ -f vk_new_refresh.txt ] || : > vk_new_refresh.txt
+          python - <<'PY'
+          import json, os, pathlib
+          from gs_token_seal import seal_token
 
-      - name: Upload rotated VK refresh token
+          src = pathlib.Path("vk_new_refresh.txt")
+          dst = pathlib.Path("vk_refresh_sealed.json")
+          if not src.exists() or not src.read_text(encoding="utf-8").strip():
+              dst.write_text(json.dumps({"empty": True}), encoding="utf-8")
+              print("VK refresh: ротации не было — пустой маркер")
+          else:
+              token = src.read_text(encoding="utf-8").strip()
+              dst.write_text(
+                  json.dumps({"empty": False,
+                              "sealed": seal_token(token, os.environ["VK_TOKEN_SEAL_PUBKEY"])}),
+                  encoding="utf-8",
+              )
+              print("VK refresh: новый токен зашифрован для rotate-token")
+          PY
+          chmod 600 vk_refresh_sealed.json
+
+      - name: Remove plaintext VK refresh token
+        if: always()
+        run: rm -f vk_new_refresh.txt
+
+      - name: Upload sealed VK refresh token
         # always() — новый токен валиден, даже если генератор упал уже ПОСЛЕ
-        # сохранения в vk_new_refresh.txt. Секрет передаём в отдельный job
-        # rotate-token приватным артефактом: GH_PAT с правом записи секретов
-        # не должен лежать в env этого job (здесь исполняется внешний код).
-        # Размещён последним шагом generate, чтобы сократить окно, в течение
-        # которого токен доступен в публичном артефакте.
+        # сохранения в vk_new_refresh.txt. В артефакт попадает только шифртекст:
+        # публичный репозиторий не должен видеть одноразовый refresh открытым.
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vk-refresh-token
-          path: vk_new_refresh.txt
+          path: vk_refresh_sealed.json
           retention-days: 1
           if-no-files-found: error
 
   # Ротация VK refresh-токена вынесена из generate: GH_PAT (право записи
   # секретов) не должен находиться в env job'а, который ставит зависимости
   # и исполняет внешний код (Silero trust_repo=True, Kaggle). Токен приходит
-  # приватным артефактом из generate; если ротации не было — job выходит 0.
-  # always() — чтобы не потерять уже сохранённый токен при падении генератора
-  # после записи файла.
+  # зашифрованным артефактом из generate (SealedBox); приватный ключ —
+  # секрет VK_TOKEN_SEAL_KEY только у rotate-token. Если ротации не было —
+  # job выходит 0. always() — чтобы не потерять уже сохранённый токен при
+  # падении генератора после записи файла.
   rotate-token:
     needs: generate
     if: always()
@@ -319,9 +342,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Download rotated refresh token
-        # Артефакт может отсутствовать, если generate упал/отменён до upload.
-        # Тогда ротация просто пропускается, а не создаёт вторичный failed job.
+      - name: Checkout
+        # Нужен только gs_token_seal.py для расшифровки; без credentials,
+        # чтобы job с GH_PAT не мог коммитить от имени репозитория.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download sealed VK refresh token
+        # Если артефакта нет (generate упал/отменён до upload), ротация не
+        # выполняется; но отсутствие файла ниже трактуется как ошибка доставки,
+        # а не как «ротации не было».
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -334,16 +365,39 @@ jobs:
       - name: Rotate VK refresh token
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
+          VK_TOKEN_SEAL_KEY: ${{ secrets.VK_TOKEN_SEAL_KEY }}
         run: |
           set -euo pipefail
-          if [ ! -s token-artifact/vk_new_refresh.txt ]; then
-            echo "Ротации не было — пропуск"
-            exit 0
-          fi
           python - <<'PY'
-          import base64, json, os, time, urllib.request
+          import base64, json, os, pathlib, time, urllib.request
           from nacl import encoding, public
-          token = open("token-artifact/vk_new_refresh.txt").read().strip()
+          from gs_token_seal import open_token
+
+          sealed_path = pathlib.Path("token-artifact/vk_refresh_sealed.json")
+          if not sealed_path.is_file():
+              print("::error::Артефакт vk-refresh-token не скачан — нельзя подтвердить отсутствие ротации; проверь доставку артефакта")
+              raise SystemExit(1)
+          try:
+              payload = json.loads(sealed_path.read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              print("::error::Повреждённый vk_refresh_sealed.json")
+              raise SystemExit(1)
+          if payload.get("empty") is True:
+              print("Ротации не было — пропуск")
+              raise SystemExit(0)
+          sealed = payload.get("sealed")
+          if not isinstance(sealed, str) or not sealed:
+              print("::error::В vk_refresh_sealed.json нет шифртекста токена")
+              raise SystemExit(1)
+          priv = (os.environ.get("VK_TOKEN_SEAL_KEY") or "").strip()
+          if not priv:
+              print("::error::Не задан секрет VK_TOKEN_SEAL_KEY — не могу расшифровать VK refresh")
+              raise SystemExit(1)
+          try:
+              token = open_token(sealed, priv)
+          except Exception as e:
+              print(f"::error::Не удалось расшифровать VK refresh ({type(e).__name__})")
+              raise SystemExit(1)
           repo = os.environ["GITHUB_REPOSITORY"]
           pat = os.environ["GH_PAT"]
           def api(path, method="GET", body=None):
@@ -367,22 +421,25 @@ jobs:
                   ok = True
                   break
               except Exception as e:
-                  print(f"Ротация: попытка {attempt + 1}/3 не удалась: "
-                        f"{type(e).__name__}: {str(e)[:150]}")
+                  # Не печатаем тело исключения: оно может содержать токен/URL.
+                  print(f"Ротация: попытка {attempt + 1}/3 не удалась: {type(e).__name__}")
                   if attempt < 2:
                       time.sleep(5)
           if not ok:
-              print("!!! РОТАЦИЯ НЕ УДАЛАСЬ. Новый refresh-токен погиб вместе с job —")
-              print("!!! СЛЕДУЮЩИЙ ЗАПУСК ПОТРЕБУЕТ ПОВТОРНОЙ АВТОРИЗАЦИИ VK ID.")
-              print("!!! Проверь секрет GH_PAT: срок действия и права на запись секретов.")
+              print("!!! РОТАЦИЯ НЕ УДАЛАСЬ. Зашифрованный артефакт не удалён —")
+              print("!!! повтори обновление секрета из него в течение retention (1 сутки).")
+              print("!!! Если не выйдет — следующий запуск потребует повторной авторизации VK ID.")
               raise SystemExit(1)
+          sealed_path.unlink(missing_ok=True)
+          print("VK refresh: артефакт больше не нужен")
           PY
-          rm -f token-artifact/vk_new_refresh.txt
 
       - name: Delete token artifact
-        # В публичном репозитории артефакты доступны на чтение всем.
-        # Удаляем сразу после использования, не дожидаясь retention-days.
-        if: always()
+        # Удаляем только после успешной ротации или штатного «ротации не было»
+        # (шаг выше завершился успешно). При сбое шифртекст остаётся до
+        # retention для восстановления секрета. Plaintext в артефакт не попадает,
+        # но в публичном репо артефакты всё равно доступны на чтение всем.
+        if: success()
         env:
           # Для удаления артефакта достаточно штатного GITHUB_TOKEN
           # с правом actions: write (оно выдано job'у выше).
@@ -487,17 +544,37 @@ jobs:
           git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           pushed=0
           for attempt in 1 2 3; do
-            git fetch --quiet origin main || true
-            git pull --rebase --autostash origin main || true
-            if git push origin HEAD:main; then
-              pushed=1
-              break
+            if ! git fetch --quiet origin main; then
+              echo "::warning::fetch origin main не удался, попытка ${attempt}/3"
+              sleep $((attempt * 5))
+              continue
             fi
-            echo "push: попытка ${attempt}/3 не удалась, повтор..."
+            if ! git pull --rebase --autostash origin main; then
+              # Раньше здесь было `|| true`: конфликт оставлял коммит вне
+              # main, а git push возвращал 0 с «Everything up-to-date» —
+              # job выглядел зелёным, хотя state терялся. Теперь явно
+              # прерываем попытку и падаем, если сохранить state не вышло.
+              git rebase --abort 2>/dev/null || true
+              echo "::warning::rebase state не удался (конфликт), попытка ${attempt}/3"
+              sleep $((attempt * 5))
+              continue
+            fi
+            if git push origin HEAD:main; then
+              remote_sha="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+              local_sha="$(git rev-parse HEAD)"
+              if [ "$remote_sha" = "$local_sha" ]; then
+                echo "state сохранён: ${local_sha}"
+                pushed=1
+                break
+              fi
+              echo "::warning::push вернул 0, но HEAD не совпал с origin/main (${local_sha} != ${remote_sha}), попытка ${attempt}/3"
+            else
+              echo "push: попытка ${attempt}/3 не удалась, повтор..."
+            fi
             sleep $((attempt * 5))
           done
           if [ "$pushed" -ne 1 ]; then
-            echo "::error::Не удалось сохранить state/used_topics в репозиторий — тема может повториться в следующем запуске"
+            echo "::error::Не удалось сохранить state/used_topics в репозиторий (конфликт rebase или push не подтверждён) — тема может повториться в следующем запуске. State остаётся в артефакте bot-state этого запуска."
             exit 1
           fi
 

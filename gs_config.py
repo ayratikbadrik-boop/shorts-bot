@@ -109,11 +109,16 @@ YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "off")
 # gs_hf_animate.py.
 HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 
-# USE_KAGGLE: включает fallback-ветку оживления через Kaggle GPU.
-# Читается в generate_short._animate_batch (legacy animate_first_scene удалён).
-# Дефолт "on" для совместимости со старым поведением; workflow передаёт
-# 'off' по умолчанию — HF Space основной, Kaggle включается только
-# когда нужен fallback (USE_KAGGLE=on в Settings → Variables).
+# USE_KAGGLE: трёхзначный переключатель Kaggle-fallback (оживление через
+# Kaggle GPU). Фактическое решение принимает generate_short._animate_batch,
+# читая сырое значение os.getenv("USE_KAGGLE") в момент вызова:
+#   off/0/false/no     — Kaggle запрещён полностью (даже при наличии секретов);
+#   on/1/true/yes      — Kaggle разрешён, если заданы KAGGLE_USERNAME и KAGGLE_KEY;
+#   не задано (None)   — авто-режим: Kaggle только как fallback, если включён
+#                        HF (USE_HF_ANIM=on) и есть Kaggle-секреты.
+# Константа ниже оставлена для обратной совместимости (импорт/баннер) и
+# трактует "on" по умолчанию как прежний _flag; для решения использовать
+# сырой env. Workflow передаёт 'off' — Kaggle полностью выключен.
 USE_KAGGLE = _flag("USE_KAGGLE", "on")
 
 KEEP_TMP = _flag("KEEP_TMP", "off")

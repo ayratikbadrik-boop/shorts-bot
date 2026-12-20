@@ -708,9 +708,35 @@ def _pull_output(api, user, slug, dst):
 
 # ---------- Публичный API ----------
 
-def animate_scenes_batch(items, out_dir):
+# Минимальный остаток до абсолютного дедлайна пайплайна (с), с которым
+# ещё имеет смысл запускать Kaggle-ядро (оно стартует и считается минутами).
+_KAGGLE_PIPELINE_MIN_LEFT = 60.0
+
+
+def animate_scenes_batch(items, out_dir, *, deadline_ts=None):
+    """Оживление через Kaggle-ядро.
+
+    deadline_ts (опционально, epoch-секунды) — абсолютный дедлайн пайплайна:
+    при истёкшем/малом остатке ядро не запускается (KaggleSkipped), окно
+    ожидания и preflight-пауза ограничиваются остатком, повтор после отмены
+    не планируется, если пауза + запуск не укладываются в дедлайн.
+    """
     if not items:
         return []
+
+    def _kaggle_left():
+        if deadline_ts is None:
+            return None
+        return deadline_ts - time.time()
+
+    def _kaggle_deadline_hit():
+        left = _kaggle_left()
+        return left is not None and left <= _KAGGLE_PIPELINE_MIN_LEFT
+
+    if _kaggle_deadline_hit():
+        raise KaggleSkipped(
+            "дедлайн пайплайна истёк — Kaggle-оживление не запускаю")
+
     api, user = _api()
     # FIX (v5): санитизируем slug — kernels_push падает с 400 на невалидных
     # символах в id ядра.
@@ -735,21 +761,47 @@ def animate_scenes_batch(items, out_dir):
     max_attempts = max(1, _env_int("KAGGLE_RETRY_ATTEMPTS", 2))
     cancelled_delay_sec = max(120, _env_int("KAGGLE_RETRY_DELAY_SEC", 300))
     preflight_wait_sec = max(0, _env_int("KAGGLE_PREFLIGHT_WAIT_SEC", 300))
+    preflight_configured = preflight_wait_sec
+    deadline_stopped = False
 
     status = "cancelled"
     for attempt in range(1, max_attempts + 1):
+        left = _kaggle_left()
+        if left is not None:
+            if left <= _KAGGLE_PIPELINE_MIN_LEFT:
+                if attempt == 1:
+                    raise KaggleSkipped(
+                        "дедлайн пайплайна истёк — Kaggle-ядро не запускаю")
+                deadline_stopped = True
+                break
+            preflight_wait_sec = min(preflight_configured, max(0, int(left)))
+            deadline_min = max(1, min(deadline_min, int(left // 60) or 1))
         _wait_slug_cleared(api, user, slug, max_wait_sec=preflight_wait_sec)
+        if _kaggle_deadline_hit():
+            deadline_stopped = True
+            break
         _push_kernel(api, user, slug, code)
         status = _wait_kernel(api, user, slug, deadline_min)
 
         if status != "cancelled":
             break
         if attempt < max_attempts:
+            left = _kaggle_left()
+            if left is not None and left <= cancelled_delay_sec + _KAGGLE_PIPELINE_MIN_LEFT:
+                print("Kaggle: дедлайн пайплайна не позволяет ждать "
+                      f"{cancelled_delay_sec} с — повтор не запускаю")
+                deadline_stopped = True
+                break
             print(f"Kaggle: ядро отменено (cancel_acknowledged/cancelled) — "
                   f"жду {cancelled_delay_sec} с и перезапускаю "
                   f"({attempt + 1}/{max_attempts}). Если и это не поможет — "
                   f"смените KAGGLE_KERNEL_SLUG в Settings → Variables")
             time.sleep(cancelled_delay_sec)
+
+    if deadline_stopped:
+        raise KaggleSkipped(
+            "дедлайн пайплайна истёк во время Kaggle-батча — "
+            "ожидание/повтор ядра остановлены")
 
     if status == "cancelled":
         raise RuntimeError(
@@ -770,6 +822,11 @@ def animate_scenes_batch(items, out_dir):
     if status != "complete":
         raise RuntimeError(
             f"ядро завершилось со статусом {status} — см. лог ядра выше")
+
+    if _kaggle_left() is not None and _kaggle_left() <= 0:
+        raise RuntimeError(
+            "Kaggle: дедлайн пайплайна истёк — результат готов, но "
+            "скачивание output уже не начинаю")
 
     with tempfile.TemporaryDirectory() as od:
         _pull_output(api, user, slug, od)

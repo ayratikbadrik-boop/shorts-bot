@@ -754,6 +754,11 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
             log.warning("HF: попытка %d/%d не удалась (%s)",
                         attempt + 1, retries + 1, last_err)
             if attempt < retries:
+                left = deadline_ts - time.time()
+                if left <= delay:
+                    log.warning("HF: дедлайн истекает через %.0f с — пауза "
+                                "%.0f с и повтор отменены", left, delay)
+                    return None
                 time.sleep(delay)
     log.warning("HF: сцена исчерпала ретраи (%s)", last_err)
     return None
@@ -761,7 +766,12 @@ def _scene_with_retry(client, img_path, prompt, deadline_ts, token):
 
 # ---------------------------------------------------------------- batch
 
-def hf_animate_scenes_batch(items, out_dir):
+# Минимальный остаток до абсолютного дедлайна пайплайна (с), с которым
+# ещё имеет смысл создавать HTTP-клиент Space и начинать сцену.
+_HF_PIPELINE_MIN_LEFT = 5.0
+
+
+def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
     """Батч-оживление через ZeroGPU Space (прямой HTTP к Gradio API).
 
     items: list[(image_path, prompt)]
@@ -772,9 +782,17 @@ def hf_animate_scenes_batch(items, out_dir):
     подряд неоживлёнными сценами помечается мёртвым на этот прогон —
     сцены сразу идут на следующий Space (автопадение). Квота общая:
     при исчерпании батч останавливается полностью.
+    deadline_ts (опционально, epoch-секунды): абсолютный дедлайн пайплайна —
+    при истёкшем/исходящем (< _HF_PIPELINE_MIN_LEFT с) не создаём новых
+    клиентов и не начинаем сцены/повторы; дедлайн сцены не позже него.
     """
     if not items:
         return []
+
+    pipeline_deadline = deadline_ts
+    if (pipeline_deadline is not None
+            and pipeline_deadline - time.time() < _HF_PIPELINE_MIN_LEFT):
+        raise HFAnimSkipped("дедлайн пайплайна истёк — HF-оживление не запускаю")
 
     spaces = _spaces_list()
     if not spaces:
@@ -792,6 +810,7 @@ def hf_animate_scenes_batch(items, out_dir):
     clients = {}        # space -> GradioHttpClient | None (не поднялся)
     dead = set()        # Space, помеченные мёртвыми на этот прогон
     fail_streak = {}    # space -> сколько сцен подряд не оживилось
+    pipeline_expired = False
 
     log.info("HF: Space по порядку: %s", ", ".join(spaces))
 
@@ -817,6 +836,13 @@ def hf_animate_scenes_batch(items, out_dir):
                 out_paths[i] = final_dst
                 continue
 
+            if pipeline_deadline is not None and (
+                    pipeline_deadline - time.time() < _HF_PIPELINE_MIN_LEFT):
+                log.warning("HF: дедлайн пайплайна истёк — сцены %d..%d "
+                            "останутся статичными", i, len(items) - 1)
+                pipeline_expired = True
+                break
+
             if not os.path.exists(img_path):
                 log.warning("HF: сцена %d — нет входного изображения %s",
                             i, img_path)
@@ -828,16 +854,29 @@ def hf_animate_scenes_batch(items, out_dir):
             for space in spaces:
                 if space in dead:
                     continue
+                if pipeline_deadline is not None and (
+                        pipeline_deadline - time.time() < _HF_PIPELINE_MIN_LEFT):
+                    log.warning("HF: дедлайн пайплайна истёк — сцена %d "
+                                "пропущена", i)
+                    pipeline_expired = True
+                    break
                 client = _get_client(space)
                 if client is None:
                     continue
 
-                deadline_ts = time.time() + per_scene_sec
+                scene_deadline = time.time() + per_scene_sec
+                if pipeline_deadline is not None:
+                    scene_deadline = min(scene_deadline, float(pipeline_deadline))
+                    if scene_deadline - time.time() < _HF_PIPELINE_MIN_LEFT:
+                        log.warning("HF: дедлайн пайплайна истёк — сцена %d "
+                                    "пропущена", i)
+                        pipeline_expired = True
+                        break
                 log.info("HF: сцена %d, Space %s", i, space)
 
                 try:
                     video_ref = _scene_with_retry(
-                        client, img_path, prompt, deadline_ts, token
+                        client, img_path, prompt, scene_deadline, token
                     )
                 except HFQuotaExhausted as e:
                     log.error(
@@ -875,6 +914,8 @@ def hf_animate_scenes_batch(items, out_dir):
                     fail_streak[space] = fail_streak.get(space, 0) + 1
                     if fail_streak[space] >= _DEAD_STREAK:
                         dead.add(space)
+            if pipeline_expired:
+                break
     finally:
         for c in clients.values():
             if c is not None:

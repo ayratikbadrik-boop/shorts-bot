@@ -114,8 +114,26 @@ _parse_gpt_response = parse_gpt_response
 
 # ── HF: текст ────────────────────────────────────────────────────
 
+def _retry_wait(delay: float, deadline_ts: Optional[float]) -> bool:
+    """Пауза перед повтором с учётом абсолютного дедлайна.
+
+    Без deadline_ts — прежний time.sleep(delay), всегда True.
+    С дедлайном: если до него осталось <= delay, пауза только вышла бы
+    за лимит — возвращаем False (повтор начинать нельзя).
+    """
+    if deadline_ts is None:
+        time.sleep(delay)
+        return True
+    left = deadline_ts - time.time()
+    if left <= delay:
+        return False
+    time.sleep(delay)
+    return True
+
+
 def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
-            strict_truncation: bool) -> str:
+            strict_truncation: bool,
+            *, deadline_ts: Optional[float] = None) -> str:
     """Генерация текста через HF Inference Providers (кредиты Pro).
 
     v13: DeepSeek-V4-Pro — reasoning-модель, размышления расходуют тот же
@@ -127,9 +145,14 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
     v16: thinking отключается штатным полем "thinking": {"type": "disabled"}
     (DeepSeek API). Если бэкенд поле не знает (HTTP 400) — запрос
     повторяется без него.
+    deadline_ts (опционально, epoch-секунды): не начинаем попытку/паузу
+    за пределами абсолютного дедлайна пайплайна, таймаут запроса
+    ограничен остатком (не больше 120 с).
     """
     if not HF_TOKEN:
         raise RuntimeError("HF_TOKEN не задан")
+    if deadline_ts is not None and time.time() >= deadline_ts:
+        raise RuntimeError("HF GPT: дедлайн пайплайна истёк — запрос не отправляю")
     # Размышления reasoning-модели идут внутри того же лимита токенов:
     # без запаса content приходит null (finish_reason=length). Запас и
     # ретраи остаются как страховка на случай, если модель всё же «думает».
@@ -156,13 +179,22 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
     attempt = 0
     while attempt < 3:
         attempt += 1
+        timeout = 120
+        if deadline_ts is not None:
+            left = deadline_ts - time.time()
+            if left <= 0:
+                raise RuntimeError(
+                    "HF GPT: дедлайн пайплайна истёк — новые попытки не начинаю")
+            timeout = min(120, max(1.0, left))
         try:
-            r = requests.post(HF_ROUTER_URL, headers=headers, json=payload, timeout=120)
+            r = requests.post(HF_ROUTER_URL, headers=headers, json=payload, timeout=timeout)
         except requests.RequestException as e:
             print(f"  HF GPT: попытка {attempt}/3 — сеть ({type(e).__name__})")
             if attempt == 3:
                 raise
-            time.sleep(5)
+            if not _retry_wait(5, deadline_ts):
+                raise RuntimeError(
+                    "HF GPT: дедлайн пайплайна истёк — повтор после сетевой ошибки отменён")
             continue
         if r.status_code == 200:
             try:
@@ -171,11 +203,12 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
                 # Пустой content или обрезка: reasoning съел лимит —
                 # перезапрашиваем с удвоенным запасом.
                 if attempt < 3:
+                    if not _retry_wait(2, deadline_ts):
+                        raise
                     budget *= 2
                     payload["max_tokens"] = budget
                     print(f"  HF GPT: {redact(str(e))[:100]} — повтор с "
                           f"max_tokens={budget} (попытка {attempt + 1}/3)")
-                    time.sleep(2)
                     continue
                 raise
         if r.status_code == 429:
@@ -184,13 +217,18 @@ def _hf_gpt(system: str, prompt: str, max_tokens: int, temperature: float,
                 raise RuntimeError(
                     f"HF GPT: HTTP 429 после 3 попыток: {redact(r.text[:200])}"
                 )
-            time.sleep(10)
+            if not _retry_wait(10, deadline_ts):
+                raise RuntimeError(
+                    "HF GPT: дедлайн пайплайна истёк — повтор после 429 отменён")
             continue
         if r.status_code >= 500:
             print(f"  HF GPT: HTTP {r.status_code} (попытка {attempt}/3)")
             if attempt == 3:
                 raise RuntimeError(f"HF GPT: HTTP {r.status_code}: {redact(r.text[:200])}")
-            time.sleep(5)
+            if not _retry_wait(5, deadline_ts):
+                raise RuntimeError(
+                    "HF GPT: дедлайн пайплайна истёк — повтор после HTTP "
+                    f"{r.status_code} отменён")
             continue
         # 4xx — реальный отказ (модель недоступна, нет прав и т.п.).
         # Исключение: бэкенд за роутером может не знать поле thinking —
@@ -213,8 +251,20 @@ def _yandex_gpt(
     temperature: float = 0.7,
     *,
     strict_truncation: bool = False,
+    deadline_ts: Optional[float] = None,
 ) -> str:
-    """Вызов YandexGPT с автоматическим fallback между эндпоинтами."""
+    """Вызов YandexGPT с автоматическим fallback между эндпоинтами.
+
+    deadline_ts (опционально): общий дедлайн post_with_retry ограничен
+    остатком до абсолютного дедлайна пайплайна (не больше HARD_DEADLINE_SEC).
+    """
+    deadline_sec = HARD_DEADLINE_SEC
+    if deadline_ts is not None:
+        left = deadline_ts - time.time()
+        if left <= 0:
+            raise RuntimeError(
+                "YandexGPT: дедлайн пайплайна истёк — запрос не отправляю")
+        deadline_sec = min(HARD_DEADLINE_SEC, max(1.0, left))
     payload = {
         "model": f"gpt://{FOLDER}/yandexgpt-5.1",
         "temperature": temperature,
@@ -253,7 +303,7 @@ def _yandex_gpt(
         label="YandexGPT",
         parser=_parser,
         preflight=check_yandex_credentials,
-        deadline_sec=HARD_DEADLINE_SEC,
+        deadline_sec=deadline_sec,
         url_fallbacks=_GPT_URL_FALLBACKS,
         payload_builder=_payload_for,
     )
@@ -266,27 +316,55 @@ def gpt(
     temperature: float = 0.7,
     *,
     strict_truncation: bool = False,
+    deadline_ts: Optional[float] = None,
 ) -> str:
     """Генерация текста: HF (кредиты Pro) → при сбое YandexGPT.
 
     GEN_BACKEND=yandex — только Yandex, поведение прежнее.
+    deadline_ts (опционально): абсолютный epoch-дедлайн пайплайна — не
+    начинаем запрос/fallback после него, таймауты ограничены остатком.
     """
-    if GEN_BACKEND == "yandex":
-        try:
+    if deadline_ts is not None and time.time() >= deadline_ts:
+        raise RuntimeError("GPT: дедлайн пайплайна истёк — запрос не отправляю")
+
+    def _call_hf():
+        # При deadline_ts=None — ровно прежние аргументы (моки/тесты).
+        if deadline_ts is None:
+            return _hf_gpt(system, prompt, max_tokens, temperature, strict_truncation)
+        return _hf_gpt(system, prompt, max_tokens, temperature, strict_truncation,
+                       deadline_ts=deadline_ts)
+
+    def _call_yandex():
+        if deadline_ts is None:
             return _yandex_gpt(system, prompt, max_tokens, temperature,
                                strict_truncation=strict_truncation)
+        return _yandex_gpt(system, prompt, max_tokens, temperature,
+                           strict_truncation=strict_truncation,
+                           deadline_ts=deadline_ts)
+
+    if GEN_BACKEND == "yandex":
+        try:
+            return _call_yandex()
         except Exception as e:
             if not HF_TOKEN:
                 raise
+            if deadline_ts is not None and time.time() >= deadline_ts:
+                raise RuntimeError(
+                    "GPT: дедлайн пайплайна истёк — HF fallback не запускаю "
+                    f"(YandexGPT: {type(e).__name__}: {redact(str(e))[:120]})"
+                ) from e
             print(f"  GPT: YandexGPT не ответил ({type(e).__name__}: "
                   f"{redact(str(e))[:120]}) — последний шанс: HF")
-            return _hf_gpt(system, prompt, max_tokens, temperature,
-                           strict_truncation)
+            return _call_hf()
     try:
-        out = _hf_gpt(system, prompt, max_tokens, temperature, strict_truncation)
+        out = _call_hf()
         return out
     except Exception as e:
+        if deadline_ts is not None and time.time() >= deadline_ts:
+            raise RuntimeError(
+                "GPT: дедлайн пайплайна истёк — YandexGPT fallback не запускаю "
+                f"(HF: {type(e).__name__}: {redact(str(e))[:120]})"
+            ) from e
         print(f"  GPT: HF не ответил ({type(e).__name__}: {redact(str(e))[:120]}) — "
               f"откат на YandexGPT")
-    return _yandex_gpt(system, prompt, max_tokens, temperature,
-                       strict_truncation=strict_truncation)
+    return _call_yandex()
