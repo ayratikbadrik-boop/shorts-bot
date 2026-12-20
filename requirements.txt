@@ -25,7 +25,7 @@
 # --extra-index-url, иначе резолвер не находит torch==2.13.0+cpu.
 
 # --- Runtime ядра ---
-requests==2.33.0
+requests==2.34.2
 numpy==1.26.4
 # Pillow 13.0.0 закрывает все известные CVE из pip-audit.
 # Для MoviePy 1.0.3 оставлен shim Image.ANTIALIAS в gs_pil_compat.py.
@@ -35,26 +35,26 @@ moviepy==1.0.3
 # с pillow 13). Требует Python >=3.11; в workflow используется Python 3.12.
 imageio==2.38.2
 # 0.5.1 — актуальный патч бинарного ffmpeg-враппера imageio.
-imageio-ffmpeg==0.5.1
-proglog==0.1.10
+imageio-ffmpeg==0.8.2
+proglog==0.1.12
 # decorator 4.4.2 — moviepy 1.0.3 пинит decorator<5.0, с 5.x pip упадёт
 # на ResolutionImpossible. Это единственная версия, которая работает.
 decorator==4.4.2
 # tqdm 4.66.3 закрывает CVE-2024-34062 (связан с IPython-рендерингом кадров).
-tqdm==4.66.3
+tqdm==4.70.2
 
 # --- YouTube ---
-google-api-python-client==2.108.0
-google-auth==2.23.4
-google-auth-httplib2==0.1.1
+google-api-python-client==2.204.1
+google-auth==2.63.7
+google-auth-httplib2==0.4.4
 # google-auth-oauthlib удалён (ревизия зависимостей): в коде/тестах/CI нет
 # ни одного импорта; refresh токена делает google-auth через
 # google.oauth2.credentials.Credentials (gs_publish.py), OAuth-flow не нужен.
 # google-api-core пиним явно — иначе pip перебирает 17 версий от 2.46.0
-# вниз до 2.30.3, пока не найдёт совместимую с google-auth==2.23.4
+# вниз до 2.30.3, пока не найдёт совместимую с google-auth==2.63.7
 # (новые google-api-core требуют google-auth>=2.24). Backtracking занимает
 # 5-10 секунд и засоряет лог. 2.30.3 — именно то, что pip выбирает сам.
-google-api-core==2.30.3
+google-api-core==2.46.2
 
 # --- HuggingFace: оживление первого кадра через ZeroGPU Space (gs_hf_animate.py v9) ---
 # v9 работает с Gradio 5.x REST API напрямую через httpx, БЕЗ gradio_client.
@@ -88,8 +88,8 @@ huggingface_hub==0.36.2
 # же вызове TTS. num2words нужен Silero, чтобы произносить числа и даты
 # («3 километра», «1906 год») — без него цифры либо пропадут, либо
 # модель упадёт на реплике с числом.
-omegaconf==2.3.0
-num2words==0.5.13
+omegaconf==2.4.0
+num2words==0.5.14
 torch==2.13.0+cpu
 
 # --- Kaggle: батч-оживление (gs_kaggle.py) ---
