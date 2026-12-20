@@ -77,7 +77,7 @@ httpx==0.29.0
 # использует InferenceClient(provider=...)/text_to_image (gs_api.py), а
 # роутинг Inference Providers появился позже 0.23.0; в CI проверена 0.36.2.
 # Точный пин 0.36.2 (ревизия зависимостей) — см. requirements.lock.
-huggingface_hub==0.36.2
+huggingface_hub==2.8.0
 
 # gradio_client удалён: его единственный импорт был в мёртвом legacy-пути
 # gs_clips.py (удалён вместе с _try_space_anim); Space вызывается через httpx.
