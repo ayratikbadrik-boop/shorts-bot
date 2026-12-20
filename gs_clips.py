@@ -50,6 +50,7 @@ from gs_api import _flux_safe
 from gs_captions import (cta_overlay, hook_overlay, tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
 from gs_imaging import cover_crop as _cover_crop
+from gs_cache import image_cache_key
 from gs_config import (ANSWER_TEASE, IMAGE_CACHE_DIR, MAX_SCENE_DUR,
                        PRE_CROP_H, PRE_CROP_W, PROGRESS_HEIGHT, PROGRESS_MARGIN,
                        RENDER_FPS, VIEW_H, VIEW_W, ZOOM_AMOUNT)
@@ -310,7 +311,7 @@ def _cached_image_path(img_prompt, master, style):
         os.makedirs(IMAGE_CACHE_DIR, exist_ok=True)
     except Exception:
         return None
-    key = hashlib.sha1(f"{img_prompt}|{master}|{style}".encode("utf-8")).hexdigest()[:16]
+    key = image_cache_key(img_prompt, master, style)
     return os.path.join(IMAGE_CACHE_DIR, f"{key}.png")
 
 

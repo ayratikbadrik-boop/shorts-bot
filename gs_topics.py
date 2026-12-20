@@ -17,6 +17,7 @@ import os, random, re
 from datetime import date, datetime, timedelta, timezone
 
 from gs_config import HOLIDAY_WINDOW, USED_MEMORY, USED_TOPICS_FILE
+import gs_state
 
 HOLIDAYS = [
     (1, 1, "Новый год", "подарки и сюрпризы, как встречают Новый год в разных странах, салюты"),
@@ -479,50 +480,99 @@ def _compact_used_topics_if_needed():
             pass
 
 
-def read_used_topics():
+def _legacy_used_topics():
     try:
         with open(USED_TOPICS_FILE, encoding="utf-8") as f:
             return [t.strip() for t in f.read().splitlines() if t.strip()]
     except FileNotFoundError:
         return []
     except OSError as e:
-        print(f"Журнал тем недоступен ({e}) — стартую с пустого списка")
+        print(f"Журнал тем: файл {USED_TOPICS_FILE} недоступен ({e})")
         return []
 
 
+def _migrate_legacy_used_topics(state_topics):
+    """Одноразовая миграция старого used_topics.txt в state.json.
+
+    state.json (topics_used) — единственный источник истины; старый файл
+    только читается и доливается в state темами, которых там ещё нет.
+    """
+    legacy = _legacy_used_topics()
+    if not legacy:
+        return 0
+    known = {t.strip().lower() for t in state_topics if t and t.strip()}
+    missing = []
+    seen = set()
+    for t in legacy:
+        low = t.strip().lower()
+        if not low or low in known or low in seen:
+            continue
+        seen.add(low)
+        missing.append(t.strip())
+    if not missing:
+        return 0
+    try:
+        mtime = datetime.fromtimestamp(
+            os.path.getmtime(USED_TOPICS_FILE), tz=timezone.utc
+        ).isoformat()
+    except OSError:
+        mtime = None
+    try:
+        added = gs_state.import_used_topics(missing, ts=mtime)
+    except OSError as e:
+        print(f"Журнал тем: миграция не удалась ({e}) — работаю по state.json")
+        return 0
+    if added:
+        print(f"Журнал тем: перенесено из {USED_TOPICS_FILE} в state.json: {added}")
+    return added
+
+
+def read_used_topics():
+    """Темы из единственного источника истины — state.json (topics_used).
+
+    Перед чтением доливает отсутствующие там темы из старого
+    used_topics.txt (совместимость/миграция). Возвращает последние
+    USED_MEMORY*2 тем в порядке добавления.
+    """
+    try:
+        topics = gs_state.used_topics()
+    except Exception as e:
+        print(f"Журнал тем: state.json недоступен ({e})")
+        topics = []
+    if _migrate_legacy_used_topics(topics):
+        try:
+            topics = gs_state.used_topics()
+        except Exception as e:
+            print(f"Журнал тем: state.json недоступен ({e})")
+    limit = USED_MEMORY * 2
+    if len(topics) > limit:
+        topics = topics[-limit:]
+    return topics
+
+
 def save_used_topic(topic):
+    """Записать тему в state.json (topics_used). used_topics.txt не пишем.
+
+    OSError пробрасывается: молчаливая потеря журнала тем ломает
+    антиповтор и ротацию тем.
+    """
     topic = (topic or "").strip()
     if not topic or looks_like_refusal(topic):
         print("Журнал тем: запись пропущена (пустая тема или отказ)")
         return
-    tmp_path = USED_TOPICS_FILE + ".tmp"
     try:
-        lines = read_used_topics()
-        seen = set()
-        unique = []
-        for line in lines:
-            key = line.strip().lower()
-            if key and key not in seen:
-                seen.add(key)
-                unique.append(line)
-        lines = unique
-        if topic.lower() in seen:
-            print("Журнал тем: тема уже была — повторно не пишу")
-        else:
-            lines.append(topic)
-        if len(lines) > USED_MEMORY * 2:
-            lines = lines[-USED_MEMORY * 2:]
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp_path, USED_TOPICS_FILE)
-        print(f"Тема записана в журнал (всего записей: {len(lines)})")
+        added = gs_state.add_used_topic(topic)
     except OSError as e:
         print(f"Журнал тем: не удалось записать ({e})")
+        raise
+    if added:
         try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except OSError:
-            pass
+            total = len(gs_state.used_topics())
+        except Exception:
+            total = 0
+        print(f"Тема записана в журнал (всего записей: {total})")
+    else:
+        print("Журнал тем: тема уже была — повторно не пишу")
 
 
 if __name__ == "__main__":

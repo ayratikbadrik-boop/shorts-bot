@@ -3,34 +3,32 @@
 
 import os, re
 
-from gs_env import clean_env as _clean_env
+from gs_env import clean_env as _clean_env, env_bool, env_float, env_int
 
 
 def _safe_float(name, default):
-    raw = _clean_env(name) or str(default)
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
+    def _warn(raw):
         print(f"WARN: {name}={raw!r} не число — беру {default}")
-        return float(default)
+    return env_float(name, float(default), on_invalid=_warn)
 
 
 def _safe_int(name, default):
-    raw = _clean_env(name) or str(default)
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
+    def _warn(raw):
         print(f"WARN: {name}={raw!r} не int — беру {default}")
-        return int(default)
+    return env_int(name, int(default), on_invalid=_warn)
 
 
 def _flag(name, default="on"):
     """Флаг off/0/no/false с очисткой кавычек и пробелов.
 
-    Раньше был прямой os.getenv().strip() — кавычки не снимались,
-    и KEEP_TMP='"off"' не отключал флаг, а молча оставался True.
+    Разбор — через gs_env.env_bool; неизвестное непустое значение
+    («anything») по-прежнему считается включённым.
     """
-    return (_clean_env(name) or default).strip().lower() not in ("off", "0", "no", "false")
+    default_on = str(default).strip().lower() not in ("off", "0", "no", "false")
+    raw = _clean_env(name).lower()
+    if raw and raw not in ("on", "1", "yes", "true", "off", "0", "no", "false"):
+        return True
+    return env_bool(name, default_on)
 
 
 YA_API_KEY = _clean_env("YANDEX_API_KEY")

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Часть проекта generate_short (разбивка из одного файла)
 
-import hashlib, json, os, re, shutil, subprocess, time, wave
+import hashlib, json, os, re, shutil, subprocess, tempfile, time, wave
 import numpy as np
 from gs_config import (ANSWER_TEASE, DIALOGUE_PAUSE, FOLDER, SILERO_SPEAKER,
                        SILERO_SPEAKER2, SILERO_SPEAKER2_EN, SILERO_SPEAKER_EN, SLOWDOWN,
@@ -215,8 +215,117 @@ def _tts_synthesize(backend, text, path, timing_path, lang):
     return raw
 
 
+def _tts_cache_validate(wav_path, json_path):
+    """Проверка согласованной пары wav+json из кэша.
+
+    Хит принимаем только если wav читается как WAV (RIFF/WAVE-заголовок,
+    ненулевые число кадров/частота/каналы), json парсится как dict с
+    ключом raw, а сохранённые в _cache размер и длительность совпадают
+    с фактическим файлом (защита от обрезанной записи/подмены).
+    """
+    try:
+        if not os.path.isfile(wav_path) or not os.path.isfile(json_path):
+            return False
+        size = os.path.getsize(wav_path)
+        if size <= 44:
+            return False
+        with wave.open(wav_path, "rb") as w:
+            frames = w.getnframes()
+            rate = w.getframerate()
+            channels = w.getnchannels()
+            sampwidth = w.getsampwidth()
+        if frames <= 0 or rate <= 0 or channels <= 0 or sampwidth <= 0:
+            return False
+        dur = frames / float(rate)
+        if dur <= 0:
+            return False
+        with open(json_path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or "raw" not in data:
+            return False
+        meta = data.get("_cache")
+        if isinstance(meta, dict):
+            if meta.get("wav_size") is not None and int(meta["wav_size"]) != size:
+                return False
+            if meta.get("wav_dur") is not None and abs(float(meta["wav_dur"]) - dur) > 0.05:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _tts_cache_store(cdir, cached_wav, cached_timing, path, timing_path, raw):
+    """Атомарно положить пару wav+json в кэш.
+
+    Пишем во временные файлы в том же каталоге, проверяем пару валидатором
+    и только потом os.replace. При любом сбое временные файлы удаляются,
+    а старые cached_wav/cached_timing не затрагиваются — битой пары
+    (например, новый wav + старый json) после падения не остаётся.
+    """
+    tmp_wav = None
+    tmp_json = None
+    try:
+        fd, tmp_wav = tempfile.mkstemp(prefix=".tts-", suffix=".wav.tmp", dir=cdir)
+        os.close(fd)
+        shutil.copyfile(path, tmp_wav)
+        size = os.path.getsize(tmp_wav)
+        if size <= 44:
+            raise ValueError("пустой wav")
+        if timing_path and os.path.exists(timing_path):
+            with open(timing_path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        else:
+            data = {}
+        if "raw" not in data:
+            data["raw"] = raw if raw is not None else []
+        try:
+            with wave.open(tmp_wav, "rb") as w:
+                rate = w.getframerate() or 1
+                dur = w.getnframes() / float(rate)
+        except Exception:
+            dur = 0.0
+        data["_cache"] = {"wav_size": size, "wav_dur": round(dur, 4), "version": 1}
+        fd, tmp_json = tempfile.mkstemp(prefix=".tts-", suffix=".json.tmp", dir=cdir)
+        os.close(fd)
+        with open(tmp_json, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if not _tts_cache_validate(tmp_wav, tmp_json):
+            raise ValueError("запись не прошла проверку")
+        os.replace(tmp_wav, cached_wav)
+        tmp_wav = None
+        os.replace(tmp_json, cached_timing)
+        tmp_json = None
+    except Exception as e:
+        print(f"TTS: не удалось положить в кэш ({redact(str(e))[:80]})")
+        # Если успели заменить только один файл пары — не оставляем
+        # рассогласованную пару: валидатор её отвергнет, удаляем.
+        try:
+            if not _tts_cache_validate(cached_wav, cached_timing):
+                for stale in (cached_wav, cached_timing):
+                    if os.path.exists(stale):
+                        os.unlink(stale)
+        except OSError:
+            pass
+    finally:
+        for t in (tmp_wav, tmp_json):
+            if t:
+                try:
+                    os.unlink(t)
+                except OSError:
+                    pass
+
+
 def _tts_cached(backend, text, path, timing_path, lang):
-    """Синтез с кэшем. Хит → копирует wav + timing и возвращает raw из json."""
+    """Синтез с кэшем.
+
+    Хит → валидируем пару (WAV-заголовок, размер, длительность, json),
+    копируем wav + timing и возвращаем raw из json. Повреждённая пара
+    отбрасывается и синтез выполняется заново; запись в кэш атомарная.
+    """
     if not _tts_cache_enabled():
         return _tts_synthesize(backend, text, path, timing_path, lang)
     cdir = _tts_cache_dir()
@@ -225,24 +334,28 @@ def _tts_cached(backend, text, path, timing_path, lang):
     key = _tts_cache_key(backend, lang, text)
     cached_wav = os.path.join(cdir, f"{key}.wav")
     cached_timing = os.path.join(cdir, f"{key}.json")
-    if os.path.exists(cached_wav) and os.path.exists(cached_timing):
-        try:
-            shutil.copy(cached_wav, path)
-            if timing_path:
-                shutil.copy(cached_timing, timing_path)
-            with open(cached_timing, encoding="utf-8") as f:
-                data = json.load(f)
-            print(f"TTS: кэш {backend}/{key} — синтез пропущен")
-            return data.get("raw") or []
-        except Exception as e:
-            print(f"TTS: кэш битый ({e}) — синтезирую заново")
+    if os.path.exists(cached_wav) or os.path.exists(cached_timing):
+        if _tts_cache_validate(cached_wav, cached_timing):
+            try:
+                shutil.copyfile(cached_wav, path)
+                if timing_path:
+                    shutil.copyfile(cached_timing, timing_path)
+                with open(cached_timing, encoding="utf-8") as f:
+                    data = json.load(f)
+                print(f"TTS: кэш {backend}/{key} — синтез пропущен")
+                return data.get("raw") or []
+            except Exception as e:
+                print(f"TTS: кэш битый ({redact(str(e))[:60]}) — синтезирую заново")
+        else:
+            print(f"TTS: кэш {backend}/{key} повреждён — синтезирую заново")
+            for stale in (cached_wav, cached_timing):
+                try:
+                    if os.path.exists(stale):
+                        os.unlink(stale)
+                except OSError:
+                    pass
     raw = _tts_synthesize(backend, text, path, timing_path, lang)
-    try:
-        shutil.copy(path, cached_wav)
-        if timing_path and os.path.exists(timing_path):
-            shutil.copy(timing_path, cached_timing)
-    except Exception as e:
-        print(f"TTS: не удалось положить в кэш ({e})")
+    _tts_cache_store(cdir, cached_wav, cached_timing, path, timing_path, raw)
     return raw
 
 

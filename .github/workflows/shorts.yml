@@ -360,7 +360,7 @@ jobs:
           path: token-artifact
 
       - name: Install pynacl
-        run: python -m pip install --quiet "pynacl==1.6.2"
+        run: python -m pip install --quiet --only-binary=:all: --require-hashes -r .github/requirements-rotate.txt
 
       - name: Rotate VK refresh token
         env:
@@ -578,18 +578,28 @@ jobs:
             exit 1
           fi
 
-  # Advisory-аудит зависимостей: падение шага не ломает workflow
-  # (известные осознанные риски вроде torch 2.2.2+cpu будут отмечены в логе).
-  # CPU-сборка torch лежит не на PyPI, поэтому pip-audit нужен тот же
-  # дополнительный индекс, что и у установки зависимостей.
+  # Аудит зависимостей: НОВЫЕ High/Critical уязвимости блокируют job.
+  # Известные осознанные риски перечисляются в AUDIT_IGNORE_JSON (id -> причина)
+  # и не блокируют; всё вне ignore-list с severity HIGH/CRITICAL валит job.
+  # CPU-сборка torch==2.2.2+cpu не находится pip-audit на PyPI (--extra-index-url
+  # не помогает), поэтому torch проверяется отдельно через OSV API по
+  # нормализованной версии 2.2.2.
   dependency-audit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
+    env:
+      PYTHONUTF8: "1"
+      # Известные/принятые уязвимости: {"vulns": {"<ID>": "<причина>"}}.
+      # Только НОВЫЕ High/Critical вне этого списка блокируют job.
+      AUDIT_IGNORE_JSON: |
+        {
+          "vulns": {}
+        }
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -597,19 +607,161 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
 
       - name: Install pip-audit
-        run: python -m pip install --quiet pip-audit
+        run: python -m pip install --quiet "pip-audit==2.10.1"
 
-      - name: Audit dependencies (advisory)
-        continue-on-error: true
+      - name: Audit dependencies (block new High/Critical)
         run: |
-          # Advisory: пишем предупреждение и не валим job, даже если
-          # pip-audit нашёл уязвимости (полный список остаётся в логе).
-          set +e
-          pip-audit -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
-          rc=$?
-          if [ "$rc" -ne 0 ]; then
-            echo "::warning::pip-audit завершился с кодом $rc (advisory, workflow не блокируется)"
-          fi
-          exit 0
+          python -X utf8 - <<'PY'
+          import json
+          import math
+          import os
+          import subprocess
+          import sys
+          import urllib.request
+
+          HIGH = {"HIGH", "CRITICAL"}
+          TORCH_VERSION = "2.2.2"
+          IGNORE = dict(json.loads(os.environ.get("AUDIT_IGNORE_JSON", '{"vulns": {}}')).get("vulns", {}))
+
+
+          def fetch_json(url, payload=None):
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  headers={"Content-Type": "application/json", "Accept": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.load(resp)
+
+
+          def cvss3_base(vector):
+              parts = {}
+              for item in vector.split("/"):
+                  if ":" in item:
+                      key, value = item.split(":", 1)
+                      parts[key] = value
+              try:
+                  av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[parts["AV"]]
+                  ac = {"L": 0.77, "H": 0.44}[parts["AC"]]
+                  ui = {"N": 0.85, "R": 0.62}[parts["UI"]]
+                  scope = parts.get("S", "U")
+                  if scope == "C":
+                      pr = {"N": 0.85, "L": 0.68, "H": 0.5}[parts["PR"]]
+                  else:
+                      pr = {"N": 0.85, "L": 0.62, "H": 0.27}[parts["PR"]]
+                  cia = {"H": 0.56, "L": 0.22, "N": 0.0}
+                  c, i, a = cia[parts["C"]], cia[parts["I"]], cia[parts["A"]]
+              except (KeyError, ValueError):
+                  return None
+              iss = 1 - (1 - c) * (1 - i) * (1 - a)
+              if scope == "C":
+                  impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
+              else:
+                  impact = 6.42 * iss
+              if impact <= 0:
+                  return 0.0
+              exploitability = 8.22 * av * ac * pr * ui
+              raw = min((1.08 if scope == "C" else 1.0) * (impact + exploitability), 10.0)
+              return math.ceil(raw * 10) / 10.0
+
+
+          def vuln_severity(vuln_id, aliases):
+              names = [vuln_id] + [a for a in aliases if a]
+              for name in names:
+                  try:
+                      data = fetch_json("https://api.osv.dev/v1/vulns/" + name)
+                  except Exception:
+                      continue
+                  sev = str((data.get("database_specific") or {}).get("severity", "")).upper()
+                  if sev in ("LOW", "MODERATE", "MEDIUM", "HIGH", "CRITICAL"):
+                      return sev
+                  for affected in data.get("affected", []) or []:
+                      sev = str((affected.get("database_specific") or {}).get("severity", "")).upper()
+                      if sev in ("LOW", "MODERATE", "MEDIUM", "HIGH", "CRITICAL"):
+                          return sev
+                  scores = []
+                  for entry in data.get("severity", []) or []:
+                      vec = str(entry.get("score", ""))
+                      if vec.startswith("CVSS:3"):
+                          score = cvss3_base(vec)
+                          if score is not None:
+                              scores.append(score)
+                  if scores:
+                      best = max(scores)
+                      if best >= 9.0:
+                          return "CRITICAL"
+                      if best >= 7.0:
+                          return "HIGH"
+                      if best >= 4.0:
+                          return "MEDIUM"
+                      return "LOW"
+              return "UNKNOWN"
+
+
+          findings = []
+
+          # 1) pip-audit по requirements.txt (torch с +cpu будет пропущен).
+          proc = subprocess.run(
+              [sys.executable, "-m", "pip_audit", "-r", "requirements.txt",
+               "--extra-index-url", "https://download.pytorch.org/whl/cpu", "-f", "json"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.stderr.strip():
+              print(proc.stderr.strip(), file=sys.stderr)
+          try:
+              report = json.loads(proc.stdout)
+          except Exception:
+              print("::error::pip-audit не вернул JSON (rc=%s)" % proc.returncode)
+              sys.exit(2)
+          for dep in report.get("dependencies", []) or []:
+              for vuln in dep.get("vulns", []) or []:
+                  findings.append((
+                      dep.get("name", ""),
+                      dep.get("version", ""),
+                      vuln.get("id", ""),
+                      vuln.get("aliases", []) or [],
+                  ))
+
+          # 2) torch: отдельная проверка через OSV (pip-audit его не аудирует).
+          try:
+              osv = fetch_json(
+                  "https://api.osv.dev/v1/query",
+                  {"package": {"name": "torch", "ecosystem": "PyPI"}, "version": TORCH_VERSION},
+              )
+          except Exception as exc:
+              print("::error::Не удалось проверить torch через OSV: %s" % exc)
+              sys.exit(2)
+          for vuln in osv.get("vulns", []) or []:
+              findings.append((
+                  "torch",
+                  TORCH_VERSION + "+cpu",
+                  vuln.get("id", ""),
+                  vuln.get("aliases", []) or [],
+              ))
+
+          blocking = []
+          for pkg, ver, vid, aliases in findings:
+              ids = [vid] + list(aliases)
+              if any(i in IGNORE for i in ids):
+                  print("IGNORED (%s): %s %s %s" % (IGNORE[next(i for i in ids if i in IGNORE)], pkg, ver, vid))
+                  continue
+              severity = vuln_severity(vid, aliases)
+              line = "%s: %s %s %s aliases=%s" % (severity, pkg, ver, vid, ",".join(aliases))
+              if severity in HIGH:
+                  blocking.append(line)
+                  print("::error::" + line)
+              else:
+                  print("::warning::" + line)
+
+          if blocking:
+              print("::error::Найдены новые High/Critical уязвимости (%d) — job заблокирован. "
+                    "Осознанные риски добавьте в AUDIT_IGNORE_JSON с причиной." % len(blocking))
+              sys.exit(1)
+          print("OK: новых High/Critical уязвимостей не найдено (проверено %d записей)." % len(findings))
+          PY

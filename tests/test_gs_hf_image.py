@@ -263,7 +263,9 @@ class TestGenerate(unittest.TestCase):
                 mock.patch.object(hi, "HFImageClient", return_value=client) as cls:
             out = hi.generate("кот")
         self.assertEqual(out, self.png)
-        cls.assert_called_once_with("owner/name", "SECRET")
+        cls.assert_called_once()
+        self.assertEqual(cls.call_args.args, ("owner/name", "SECRET"))
+        self.assertIn("deadline_ts", cls.call_args.kwargs)
         client.generate.assert_called_once()
         self.assertEqual(client.generate.call_args.args[0], "кот")
         self.assertIn("deadline_ts", client.generate.call_args.kwargs)
@@ -308,7 +310,7 @@ class TestGenerate(unittest.TestCase):
         bad = self._client(mock.MagicMock(side_effect=RuntimeError("down")))
         good = self._client(mock.MagicMock(return_value=self.png))
 
-        def make(space, token):
+        def make(space, token, deadline_ts=None):
             return bad if space == "bad-owner/broken" else good
 
         with mock.patch.dict(os.environ, env, clear=False), \
@@ -323,6 +325,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
     def test_space_primary_when_enabled(self):
         space_png = _png_bytes(64, 96)
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_secret"), \
                 mock.patch.object(gs_api, "_translate_prompt_en",
                                   return_value="english prompt") as translate, \
                 mock.patch.object(gs_api, "_hf_space_image",
@@ -340,6 +343,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
 
     def test_translation_failure_skips_space_and_uses_standard_path(self):
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_secret"), \
                 mock.patch.object(gs_api, "_translate_prompt_en",
                                   return_value=""), \
                 mock.patch.object(gs_api, "_hf_space_image") as space, \
@@ -363,6 +367,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
 
     def test_translation_uses_original_prompt_not_art_sanitized(self):
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_secret"), \
                 mock.patch.object(gs_api, "_translate_prompt_en",
                                   return_value="english prompt") as translate, \
                 mock.patch.object(gs_api, "_hf_space_image",
@@ -400,6 +405,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
 
     def test_space_failure_falls_back_to_existing_flow(self):
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_secret"), \
                 mock.patch.object(gs_api, "_translate_prompt_en",
                                   return_value="english prompt"), \
                 mock.patch.object(gs_api, "_hf_space_image",
@@ -413,6 +419,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
 
     def test_space_skipped_falls_back_to_existing_flow(self):
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_secret"), \
                 mock.patch.object(gs_api, "_translate_prompt_en",
                                   return_value="english prompt"), \
                 mock.patch.object(gs_api, "_hf_space_image",
@@ -439,6 +446,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
                 mock.patch.object(gs_thumbnail.os.path, "getsize",
                                   return_value=1024), \
                 mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_secret"), \
                 mock.patch.object(gs_api, "_translate_prompt_en",
                                   return_value="english prompt"), \
                 mock.patch.object(gs_api, "_hf_space_image",
@@ -495,7 +503,7 @@ class _FakeHTTP:
     def get(self, url):
         return _FakeHttpResponse(self.info)
 
-    def post(self, url, json=None):
+    def post(self, url, json=None, timeout=None):
         self.posts.append((url, json))
         return _FakeHttpResponse({"event_id": "ev1"})
 

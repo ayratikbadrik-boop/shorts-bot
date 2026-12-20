@@ -4,10 +4,11 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from gs_env import env_int
 from gs_redact import redact
 
 STATE_PATH = Path(os.getenv("STATE_PATH", "state.json"))
-TOPIC_COOLDOWN_DAYS = int(os.getenv("TOPIC_COOLDOWN_DAYS", "7"))
+TOPIC_COOLDOWN_DAYS = env_int("TOPIC_COOLDOWN_DAYS", 7)
 
 
 def _empty() -> dict:
@@ -42,7 +43,15 @@ def _save(state: dict) -> None:
     """Атомарная запись: tmp + rename. Иначе убийство процесса посреди
     write_text оставляет обрезанный state.json, _load тихо возвращает
     пустое состояние, и следующий прогон повторно публикует тот же ролик.
+
+    Ошибка записи КРИТИЧНА: раньше OSError проглатывался, и прогон
+    продолжался, считая state сохранённым (потеря защиты от дублей).
+    Теперь после очистки tmp исключение пробрасывается вызывающему.
     """
+    try:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     tmp = STATE_PATH.with_name(STATE_PATH.name + ".tmp")
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -57,13 +66,115 @@ def _save(state: dict) -> None:
                 tmp.unlink()
         except OSError:
             pass
+        raise
 
 
-def is_published(run_id: str) -> bool:
-    return run_id in _load().get("published", [])
+def _publications(state: dict) -> dict:
+    pubs = state.get("publications")
+    return pubs if isinstance(pubs, dict) else {}
 
 
-def mark_published(run_id: str, topic: str, url: str = "") -> None:
+def is_published(run_id: str, platform: str | None = None) -> bool:
+    """Опубликован ли прогон.
+
+    platform=None — любая подтверждённая публикация (как раньше).
+    platform задан — подтверждена ли публикация именно на этой платформе.
+    Старый формат state.json (только список published) читается как
+    «опубликовано на всех платформах»: лучше пропустить дубль, чем
+    повторить публикацию.
+    """
+    if platform:
+        return is_platform_published(run_id, platform)
+    state = _load()
+    if run_id in state.get("published", []):
+        return True
+    run = _publications(state).get(run_id)
+    if isinstance(run, dict):
+        return any(
+            isinstance(rec, dict) and rec.get("status") == "ok"
+            for rec in run.values()
+        )
+    return False
+
+
+def is_platform_published(run_id: str, platform: str) -> bool:
+    """Подтверждена ли публикация run_id на платформе (youtube/vk/vk_clip/telegram)."""
+    platform = (platform or "").strip().lower()
+    if not platform:
+        return False
+    state = _load()
+    run = _publications(state).get(run_id)
+    if isinstance(run, dict):
+        rec = run.get(platform)
+        return isinstance(rec, dict) and rec.get("status") == "ok"
+    # Старый формат без publications: run_id в published = все платформы ok.
+    return run_id in state.get("published", [])
+
+
+def published_platforms(run_id: str) -> set:
+    """Множество платформ с подтверждённой публикацией (status == ok)."""
+    state = _load()
+    run = _publications(state).get(run_id)
+    if isinstance(run, dict):
+        return {
+            p for p, rec in run.items()
+            if isinstance(rec, dict) and rec.get("status") == "ok"
+        }
+    if run_id in state.get("published", []):
+        return {"*"}  # legacy: все платформы
+    return set()
+
+
+PUBLICATION_STATUSES = ("ok", "manual", "ambiguous", "failed", "skipped")
+
+
+def record_publication(run_id: str, platform: str, status: str,
+                       topic: str = "", url: str = "") -> None:
+    """Записать результат публикации на платформе.
+
+    Идемпотентно: повторная запись не плодит дублей; подтверждённый ok
+    никогда не понижается до manual/ambiguous/failed/skipped.
+    """
+    platform = (platform or "").strip().lower()
+    if not platform:
+        raise ValueError("record_publication: пустая платформа")
+    status = (status or "").strip().lower()
+    if status not in PUBLICATION_STATUSES:
+        raise ValueError(f"record_publication: неизвестный статус {status!r}")
+    state = _load()
+    pubs = state.setdefault("publications", {})
+    run = pubs.setdefault(run_id, {})
+    prev = run.get(platform)
+    if isinstance(prev, dict) and prev.get("status") == "ok" and status != "ok":
+        return
+    ts = datetime.now(timezone.utc).isoformat()
+    rec = {"status": status, "ts": ts}
+    if topic:
+        rec["topic"] = topic
+    if url:
+        rec["url"] = url
+    elif isinstance(prev, dict) and prev.get("url"):
+        rec["url"] = prev["url"]
+    run[platform] = rec
+    if status == "ok":
+        published = state.setdefault("published", [])
+        if run_id not in published:
+            published.append(run_id)
+        if topic:
+            state.setdefault("topics_used", {})[topic] = ts
+    _save(state)
+
+
+def mark_published(run_id: str, topic: str, url: str = "",
+                   platform: str | None = None) -> None:
+    """Старый API (run_id + тема) + платформенная запись при platform.
+
+    platform=None сохраняет прежнее поведение (список published) для
+    совместимости; platform=... пишет запись в publications[run_id][platform].
+    """
+    if platform:
+        record_publication(run_id, platform, "ok", topic=topic, url=url)
+        return
     state = _load()
     published = state.setdefault("published", [])
     # Идемпотентность: если уже помечен (например, повторный вызов после
@@ -75,6 +186,58 @@ def mark_published(run_id: str, topic: str, url: str = "") -> None:
     # Пишем tz-aware UTC; старые naive-записи корректно читаются ниже.
     state.setdefault("topics_used", {})[topic] = datetime.now(timezone.utc).isoformat()
     _save(state)
+
+
+# ---------- единый журнал тем (state.json: topics_used) ----------
+
+def used_topics() -> list:
+    """Темы из единственного источника истины (state.json.topics_used),
+    в порядке добавления (старые → новые)."""
+    topics = _load().get("topics_used")
+    if not isinstance(topics, dict):
+        return []
+    return [str(t).strip() for t in topics.keys() if str(t).strip()]
+
+
+def has_used_topic(topic: str) -> bool:
+    key = (topic or "").strip().lower()
+    return bool(key) and key in {
+        str(t).strip().lower() for t in used_topics()
+    }
+
+
+def add_used_topic(topic: str, ts: str | None = None) -> bool:
+    """Добавить тему в topics_used. True — новая запись, False — уже была."""
+    topic = (topic or "").strip()
+    if not topic:
+        return False
+    state = _load()
+    topics = state.setdefault("topics_used", {})
+    low = {str(k).strip().lower() for k in topics.keys()}
+    if topic.lower() in low:
+        return False
+    topics[topic] = ts or datetime.now(timezone.utc).isoformat()
+    _save(state)
+    return True
+
+
+def import_used_topics(topics: list, ts: str | None = None) -> int:
+    """Миграция: добавить темы из старого used_topics.txt в state.json."""
+    state = _load()
+    existing = state.setdefault("topics_used", {})
+    low = {str(k).strip().lower() for k in existing.keys()}
+    added = 0
+    stamp = ts or datetime.now(timezone.utc).isoformat()
+    for raw in topics:
+        topic = str(raw or "").strip()
+        if not topic or topic.lower() in low:
+            continue
+        existing[topic] = stamp
+        low.add(topic.lower())
+        added += 1
+    if added:
+        _save(state)
+    return added
 
 
 def topic_on_cooldown(topic: str) -> bool:

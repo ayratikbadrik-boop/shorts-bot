@@ -21,6 +21,7 @@ import html
 import os
 import requests
 from gs_redact import redact
+from gs_env import clean_env as _clean_env, env_bool
 
 TG_TOKEN = os.getenv("TG_BOT_TOKEN", "")
 # Статусы шлём в TG_STATUS_CHAT_ID, если он задан; иначе — в TG_CHAT_ID.
@@ -29,8 +30,13 @@ TG_CHAT_ID = os.getenv("TG_STATUS_CHAT_ID") or os.getenv("TG_CHAT_ID", "")
 
 
 def _flag(name: str, default: str = "off") -> bool:
-    raw = (os.getenv(name) or default).strip().lower()
-    return raw not in ("off", "0", "no", "false")
+    # Разбор — через gs_env.env_bool; неизвестное непустое значение
+    # по-прежнему считается включённым (прежнее поведение).
+    default_on = str(default).strip().lower() not in ("off", "0", "no", "false")
+    raw = _clean_env(name).lower()
+    if raw and raw not in ("on", "1", "yes", "true", "off", "0", "no", "false"):
+        return True
+    return env_bool(name, default_on)
 
 
 # Главный выключатель статусных уведомлений.

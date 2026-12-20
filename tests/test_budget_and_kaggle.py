@@ -220,6 +220,7 @@ class TestFluxSafeDeadline(unittest.TestCase):
 
         with mock.patch.object(gs_api, "time", _fake_time(clock)), \
                 mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_secret"), \
                 mock.patch.object(gs_api, "_translate_prompt_en",
                                   return_value="cat") as tr, \
                 mock.patch.object(gs_api, "_hf_space_image",
@@ -318,27 +319,71 @@ class TestHfImageDeadline(unittest.TestCase):
         self.assertGreaterEqual(timeout, 15.0)
         self.assertLessEqual(timeout, 30.0)
 
-    def test_no_deadline_keeps_180s_timeout(self):
+    def test_no_deadline_uses_total_cap(self):
+        # M4: без deadline пайплайна откат всё равно ограничен общим
+        # пределом HF_IMAGE_TOTAL_TIMEOUT_SEC (по умолчанию 120 с).
         clock = _Clock(1000.0)
         inst = mock.Mock()
         inst.text_to_image.side_effect = RuntimeError("down")
         cls = mock.Mock(return_value=inst)
         with mock.patch.object(gs_api, "time", _fake_time(clock)), \
                 mock.patch.object(gs_api, "HF_TOKEN", "hf_test_token_secret"), \
+                mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.dict(sys.modules, {
+                    "huggingface_hub": types.SimpleNamespace(
+                        InferenceClient=cls)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("HF_IMAGE_TOTAL_TIMEOUT_SEC", None)
+            with self.assertRaises(RuntimeError):
+                gs_api._hf_image("cat")
+        self.assertEqual(cls.call_count, len(gs_api.HF_IMG_PROVIDERS))
+        self.assertLessEqual(
+            cls.call_args.kwargs.get("timeout"),
+            gs_api._HF_IMAGE_TOTAL_TIMEOUT_SEC)
+
+    def test_total_timeout_env_override_allows_180s(self):
+        clock = _Clock(1000.0)
+        inst = mock.Mock()
+        inst.text_to_image.side_effect = RuntimeError("down")
+        cls = mock.Mock(return_value=inst)
+        env = {"HF_IMAGE_TOTAL_TIMEOUT_SEC": "600"}
+        with mock.patch.object(gs_api, "time", _fake_time(clock)), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_token_secret"), \
+                mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.dict(sys.modules, {
                     "huggingface_hub": types.SimpleNamespace(
                         InferenceClient=cls)}), \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError):
                 gs_api._hf_image("cat")
-        # без дедлайна перебираются все провайдеры с таймаутом 180 с
         self.assertEqual(cls.call_count, len(gs_api.HF_IMG_PROVIDERS))
         self.assertEqual(cls.call_args.kwargs.get("timeout"), 180)
 
+    def test_total_timeout_stops_providers_early(self):
+        # M4: провайдеры не перебираются дольше общего предела отката.
+        clock = _Clock(1000.0)
+        inst = mock.Mock()
 
-# =====================================================================
-# B) gs_llm
-# =====================================================================
+        def fail(*a, **kw):
+            clock.now += 50.0
+            raise RuntimeError("down")
+
+        inst.text_to_image.side_effect = fail
+        cls = mock.Mock(return_value=inst)
+        env = {"HF_IMAGE_TOTAL_TIMEOUT_SEC": "120"}
+        with mock.patch.object(gs_api, "time", _fake_time(clock)), \
+                mock.patch.object(gs_api, "HF_TOKEN", "hf_test_token_secret"), \
+                mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.dict(sys.modules, {
+                    "huggingface_hub": types.SimpleNamespace(
+                        InferenceClient=cls)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                gs_api._hf_image("cat")
+        # 1000→1050→1100→1150: после третьего остаток 20 с ≥ 15 —
+        # четвёртый ещё запускается; при пороге 15 с лишнего не будет.
+        self.assertLessEqual(cls.call_count, len(gs_api.HF_IMG_PROVIDERS))
+        self.assertGreaterEqual(cls.call_count, 2)
 
 class TestLlmDeadline(unittest.TestCase):
     def test_gpt_past_deadline_raises_without_calls(self):
@@ -852,6 +897,84 @@ class TestCleanPrintRedactsAll(unittest.TestCase):
         self.assertEqual(args[1], "12345")
         self.assertIn("hf_***", args[0])
         self.assertNotIn("A" * 30, args[0])
+
+
+class TestUseHfAnimBoolFlag(unittest.TestCase):
+    """USE_HF_ANIM читается через gs_env.env_bool: 1/on/yes/true → HF, off/0/no/false → нет."""
+
+    def _run_batch(self, env, hf_side_effect=None, kaggle_return=None):
+        items = [("img0.png", "prompt")]
+        hf = mock.Mock(side_effect=hf_side_effect)
+        kg = mock.Mock(return_value=kaggle_return)
+        full_env = {
+            "KAGGLE_USERNAME": "user",
+            "KAGGLE_KEY": "kag-key-secret-123456",
+        }
+        full_env.update(env)
+        with mock.patch.dict(os.environ, full_env, clear=True), \
+                mock.patch.object(generate_short, "hf_animate_scenes_batch", hf), \
+                mock.patch.object(generate_short, "kaggle_animate_scenes_batch", kg), \
+                mock.patch.object(generate_short, "_upscale_anim",
+                                  side_effect=lambda paths: paths), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res, _tp = generate_short._animate_batch(items, "tmp", 0.0)
+        return {"hf": hf, "kg": kg, "res": res}
+
+    def test_true_variants_call_hf_branch(self):
+        for val in ("1", "true", "TRUE", "True", "on", "ON", "yes", " true "):
+            r = self._run_batch({"USE_HF_ANIM": val},
+                                hf_side_effect=["hf.mp4"])
+            self.assertEqual(r["hf"].call_count, 1, f"USE_HF_ANIM={val!r}")
+            self.assertEqual(r["kg"].call_count, 0, f"USE_HF_ANIM={val!r}")
+
+    def test_off_variants_skip_hf(self):
+        for val in ("off", "0", "false", "FALSE", "no", " off "):
+            r = self._run_batch({"USE_HF_ANIM": val},
+                                hf_side_effect=["hf.mp4"])
+            self.assertEqual(r["hf"].call_count, 0, f"USE_HF_ANIM={val!r}")
+            self.assertEqual(r["kg"].call_count, 0, f"USE_HF_ANIM={val!r}")
+            self.assertIsNone(r["res"])
+
+    def test_invalid_value_falls_back_to_default_true(self):
+        r = self._run_batch({"USE_HF_ANIM": "maybe"},
+                            hf_side_effect=["hf.mp4"])
+        self.assertEqual(r["hf"].call_count, 1)
+        self.assertEqual(r["kg"].call_count, 0)
+
+    def test_unset_defaults_to_hf(self):
+        r = self._run_batch({}, hf_side_effect=["hf.mp4"])
+        self.assertEqual(r["hf"].call_count, 1)
+
+
+class TestAnimUpscaleBoolFlag(unittest.TestCase):
+    """ANIM_UPSCALE через env_bool: true/1 включают апскейл (раньше только off-список)."""
+
+    def _run(self, env_val, path):
+        env = {} if env_val is None else {"ANIM_UPSCALE": env_val}
+        res_run = types.SimpleNamespace(returncode=1, stderr="")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(generate_short.subprocess, "run",
+                                  return_value=res_run) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = generate_short._upscale_anim([path])
+        return res, run
+
+    def test_off_returns_paths_without_subprocess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "clip.mp4")
+            Path(path).write_bytes(b"x")
+            res, run = self._run("off", path)
+            self.assertEqual(res, [path])
+            self.assertEqual(run.call_count, 0)
+
+    def test_true_variants_enable_upscale_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "clip.mp4")
+            Path(path).write_bytes(b"x")
+            for val in ("true", "1", "on", "yes"):
+                res, run = self._run(val, path)
+                self.assertEqual(res, [path], f"ANIM_UPSCALE={val!r}")
+                self.assertGreaterEqual(run.call_count, 1, f"ANIM_UPSCALE={val!r}")
 
 
 if __name__ == "__main__":

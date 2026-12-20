@@ -29,19 +29,20 @@ import requests
 from PIL import Image
 
 from gs_config import ART_URL, FOLDER, PROMPT_LIMIT
-from gs_env import env_int
+from gs_env import env_float, env_int
 from gs_http import (
     HARD_DEADLINE_SEC,
     check_yandex_credentials as _check_credentials,
     post_with_retry,
 )
-from gs_llm import GEN_BACKEND, HF_TOKEN, gpt
+from gs_llm import GEN_BACKEND, HF_TOKEN, gpt, translate_prompt_en
 from gs_redact import redact
 from gs_hf_image import (
     HFImageQuotaExhausted,
     HFImageSkipped,
     generate as _hf_space_generate,
     hf_image_enabled,
+    hf_space_skip_reason as _hf_space_skip_reason,
 )
 
 # GEN_BACKEND и HF_TOKEN реэкспортированы из gs_llm: для картинок
@@ -225,6 +226,8 @@ _EN_PROMPT_SYSTEM = (
 _FLUX_MIN_DEADLINE_LEFT = 8.0
 # Нижняя граница таймаута одного провайдера HF Inference (с).
 _HF_PROVIDER_MIN_TIMEOUT = 15.0
+# M4: общий предел отката HF Inference на один кадр, с (env-переопределение).
+_HF_IMAGE_TOTAL_TIMEOUT_SEC = 120.0
 
 # Абсолютный дедлайн текущего прогона (epoch-секунды) для вызовов, которые
 # идут через модули без параметра deadline_ts (например, gs_clips/обложка).
@@ -264,41 +267,23 @@ def _with_deadline(fn, *args, deadline_ts: Optional[float] = None, **kwargs):
 
 
 def _translate_prompt_en(prompt: str, *, deadline_ts: Optional[float] = None) -> str:
-    """Переводит русский промт картинки на английский для HF Space (FLUX).
+    """Переводит русский промт картинки на английский (FLUX, HF Space).
 
-    Используется только для USE_HF_IMAGE=on; путь Yandex ART остаётся
-    на русском. При ошибке перевода или не-английском ответе возвращает
-    пустую строку — тогда HF Space пропускается и срабатывает штатный путь.
+    Тонкая обёртка над общим переводчиком gs_llm.translate_prompt_en
+    (тот же используется для видео в gs_hf_animate). При ошибке/не-английском
+    ответе возвращает "" — HF Space пропускается, работает штатный путь.
     """
     text = (prompt or "").strip()
     if not text:
         return ""
-    try:
-        out = _with_deadline(
-            gpt,
-            _EN_PROMPT_SYSTEM,
-            f"Russian prompt to translate:\n{text}",
-            max_tokens=600,
-            temperature=0.1,
-            deadline_ts=deadline_ts,
-        )
-    except Exception as e:
-        print(f"  HF Space: перевод промта на английский не удался "
-              f"({type(e).__name__}: {redact(str(e))[:120]})")
-        return ""
-    out = re.sub(r"\s+", " ", (out or "").strip())
-    out = re.sub(
-        r"^(?:here (?:is|are)[^:]{0,80}:|translation:|english(?:\s+prompt)?:)\s*",
-        "", out, flags=re.IGNORECASE,
-    )
-    out = out.strip().strip("\"'«»“”").strip()
-    cyrillic = re.findall(r"[А-Яа-яЁё]", out)
-    if len(out) < 10 or not re.search(r"[A-Za-z]", out) or cyrillic:
+    # gpt передаём явно: тесты и вызывающий код патчат gs_api.gpt.
+    out = translate_prompt_en(
+        text, kind="image", deadline_ts=deadline_ts, gpt_func=gpt)
+    if not out:
         print("  HF Space: перевод промта на английский пустой или не на "
               "английском — HF Space пропущен")
         return ""
     return out
-
 
 # ── HF: картинки ─────────────────────────────────────────────────
 
@@ -331,9 +316,20 @@ def _hf_image(full_prompt: str, *, deadline_ts: Optional[float] = None) -> bytes
         from huggingface_hub import InferenceClient
     except ImportError as e:
         raise RuntimeError("huggingface_hub не установлен — нужен для картинок") from e
+    # M4: общий предел отката на один кадр (с): все провайдеры вместе,
+    # чтобы один кадр не мог занять ~12 минут (4 провайдера × 180 с).
+    try:
+        total_sec = float(env_float("HF_IMAGE_TOTAL_TIMEOUT_SEC",
+                                  _HF_IMAGE_TOTAL_TIMEOUT_SEC))
+    except Exception:
+        total_sec = _HF_IMAGE_TOTAL_TIMEOUT_SEC
+    total_sec = max(_HF_PROVIDER_MIN_TIMEOUT, total_sec)
+    eff_deadline = time.time() + total_sec
+    if deadline_ts is not None:
+        eff_deadline = min(eff_deadline, float(deadline_ts))
     last = None
     for prov in HF_IMG_PROVIDERS:
-        remaining = _deadline_left(deadline_ts)
+        remaining = _deadline_left(eff_deadline)
         if remaining is not None:
             if remaining < _HF_PROVIDER_MIN_TIMEOUT:
                 print(f"  HF image: до дедлайна {remaining:.1f} с — "
@@ -369,7 +365,7 @@ def _hf_image(full_prompt: str, *, deadline_ts: Optional[float] = None) -> bytes
             return buf.getvalue()
         except Exception as e:
             last = e
-            remaining = _deadline_left(deadline_ts)
+            remaining = _deadline_left(eff_deadline)
             if remaining is not None and remaining < _HF_PROVIDER_MIN_TIMEOUT:
                 print(f"  HF image: провайдер {prov} не сработал "
                       f"({type(e).__name__}: {redact(str(e))[:120]}) — "
@@ -460,6 +456,11 @@ def _flux_safe(
     # Отдельный HF Space (ZeroGPU) — выключен по умолчанию.
     if hf_image_enabled():
         try:
+            # M3: сначала дешёвая проверка (токен/квота/список и статус Space)
+            # без сети — до платного перевода промта.
+            reason = _hf_space_skip_reason(HF_TOKEN)
+            if reason:
+                raise HFImageSkipped(reason)
             # Оригинал, а не ART-очищенный текст: HF-перевод должен сохранить
             # смысл («класс», «школа»), а не эвфемизмы для модерации Яндекса.
             full = _compose_prompt(scene, master, style)

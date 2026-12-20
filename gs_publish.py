@@ -133,7 +133,8 @@ def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
         if any(r in ("uploadLimitExceeded", "quotaExceeded") for r in reasons) \
                 or "uploadLimitExceeded" in err_str \
                 or "exceeded the number of videos" in err_str \
-                or "quotaExceeded" in err_str:
+                or "quotaExceeded" in err_str \
+                or "exceeded your quota" in err_str.lower():
             raise PublishSkipped(
                 "YouTube: дневной лимит загрузок/квоты исчерпан — "
                 "пропускаю (ролик выйдет в VK/Telegram). "

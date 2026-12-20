@@ -46,6 +46,7 @@ import httpx
 from PIL import Image
 
 from gs_env import env_bool, env_float, env_int
+from gs_http import GradioTransport
 from gs_redact import redact
 
 log = logging.getLogger(__name__)
@@ -103,6 +104,27 @@ def hf_image_enabled() -> bool:
             "USE_HF_IMAGE=%r не bool — считаю off", raw),
     )
 
+
+def hf_space_skip_reason(token: Optional[str] = None) -> str:
+    """Дешёвая проверка (без сети): можно ли пробовать HF Space.
+
+    Вызывается ДО перевода промта (M3), чтобы не тратить LLM-вызов зря.
+    Возвращает пустую строку, если Space можно пробовать, иначе причину.
+    """
+    try:
+        spaces = _spaces_list()
+    except HFImageSkipped as e:
+        return str(e)
+    if not spaces:
+        return "HF_IMAGE_SPACE пуст или отключён"
+    tok = (token if token is not None else os.getenv("HF_TOKEN") or "").strip()
+    if not tok:
+        return "нет HF_TOKEN"
+    if _quota_exhausted:
+        return "квота ZeroGPU исчерпана"
+    if all(s in _dead_spaces for s in spaces):
+        return "все Space помечены мёртвыми"
+    return ""
 
 def _spaces_list() -> list:
     raw = os.getenv("HF_IMAGE_SPACE")
@@ -451,48 +473,38 @@ def _extract_image_ref(parsed):
 # ──────────────────────────────────────────────────────────── HTTP
 
 class HFImageClient:
-    """Минимальный клиент Gradio 5.x REST API для картинок."""
+    """Минимальный клиент Gradio 5.x REST API для картинок.
 
-    def __init__(self, space: str, token: str, timeout: float = 120.0):
+    HTTP-транспорт (info / call / SSE / дедлайн) — общий GradioTransport
+    из gs_http.py (используется также gs_hf_animate.py).
+    """
+
+    def __init__(self, space: str, token: str, timeout: float = 120.0,
+                 *, deadline_ts: Optional[float] = None):
+        # M1: дедлайн передаётся в транспорт и покрывает инициализацию
+        # (запрос /info) и скачивание, а не только стрим ответа.
         self.space = space
-        self.base_url = _space_base_url(space).rstrip("/")
-        self.token = token
-        self.timeout = timeout
-        self.headers = {"Authorization": f"Bearer {token}"} if token else {}
-        self._client = httpx.Client(
-            headers=self.headers,
-            timeout=httpx.Timeout(
-                connect=10.0, read=timeout, write=30.0, pool=10.0
-            ),
+        self.transport = GradioTransport(
+            space, token, timeout,
+            base_url=_space_base_url(space),
+            deadline_ts=deadline_ts,
             follow_redirects=False,
         )
+        self.base_url = self.transport.base_url
+        self.token = token
+        self.timeout = timeout
+        self.headers = self.transport.headers
+        self._client = self.transport._client
+        self._deadline_ts = deadline_ts
         self.endpoint = None
         self._schema = []
         self._load_schema()
 
     def close(self):
-        try:
-            self._client.close()
-        except Exception:
-            pass
+        self.transport.close()
 
     def _load_schema(self):
-        info = None
-        for path in ("/gradio_api/info", "/info"):
-            try:
-                r = self._client.get(self.base_url + path)
-                if r.status_code == 200:
-                    try:
-                        info = r.json()
-                    except ValueError as e:
-                        raise RuntimeError(
-                            f"Space info {path}: не JSON ({r.text[:160]})") from e
-                    break
-            except RuntimeError:
-                raise
-            except Exception as e:
-                log.warning("HF Space image: info %s не отвечает (%s)",
-                            path, type(e).__name__)
+        info = self.transport.fetch_info(self._deadline_ts)
         if not info:
             raise RuntimeError(
                 "Space не отдал /gradio_api/info — возможно, ещё строится")
@@ -515,7 +527,7 @@ class HFImageClient:
         data = _build_payload(self._schema, prompt)
         url = f"{self.base_url}/gradio_api/call/{self.endpoint.strip('/')}"
         try:
-            r = self._client.post(url, json={"data": data})
+            r = self.transport.submit(self.endpoint, data, deadline_ts)
             r.raise_for_status()
         except httpx.HTTPStatusError as e:
             body = redact(e.response.text[:500])
@@ -523,6 +535,8 @@ class HFImageClient:
                 raise HFImageQuotaExhausted(f"quota: {body}") from e
             raise RuntimeError(
                 f"POST Space → HTTP {e.response.status_code}: {body[:300]}")
+        except RuntimeError:
+            raise
         except Exception as e:
             raise RuntimeError(
                 f"POST Space не удался ({type(e).__name__}: "
@@ -537,60 +551,45 @@ class HFImageClient:
             raise RuntimeError(
                 f"Нет event_id в ответе Space: {str(payload)[:160]}")
         result_url = f"{url}/{event_id}"
-        remaining = max(1.0, min(_SSE_READ_TIMEOUT, deadline_ts - time.time()))
-        stream_timeout = httpx.Timeout(
-            connect=10.0, read=remaining, write=10.0, pool=10.0)
         ref = None
         try:
-            with self._client.stream(
-                    "GET", result_url, timeout=stream_timeout) as stream:
-                stream.raise_for_status()
-                current_event = None
-                for line in stream.iter_lines():
-                    if time.time() > deadline_ts:
-                        raise RuntimeError("SSE-поток превысил дедлайн картинки")
-                    if not line:
-                        continue
-                    if line.startswith("event: "):
-                        current_event = line[7:].strip()
-                        continue
-                    if line.startswith("id: "):
-                        continue
-                    if not line.startswith("data: "):
-                        continue
-                    raw = line[6:].strip()
-                    if raw == "[DONE]":
-                        break
-                    if raw in ("", "null"):
-                        continue
-                    try:
-                        parsed = json.loads(raw)
-                    except json.JSONDecodeError:
-                        if current_event == "error":
-                            if _is_quota_error(raw):
-                                raise HFImageQuotaExhausted(raw[:300])
-                            raise RuntimeError(f"SSE error: {raw[:300]}")
-                        continue
+            for current_event, raw in self.transport.stream_events(
+                    result_url, deadline_ts, read_timeout=_SSE_READ_TIMEOUT):
+                if raw is None:
+                    continue
+                if raw == "[DONE]":
+                    break
+                if raw in ("", "null"):
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError:
                     if current_event == "error":
-                        msg = (parsed.get("error")
-                               if isinstance(parsed, dict)
-                               and "error" in parsed else parsed)
-                        msg = str(msg)
+                        msg = redact(raw[:300])
                         if _is_quota_error(msg):
                             raise HFImageQuotaExhausted(msg[:300])
                         raise RuntimeError(f"SSE error: {msg[:300]}")
-                    # complete-событие Gradio: [image_ref, seed]. Служебные
-                    # dict/list прогресса (generating/heartbeat) без ссылки
-                    # на картинку пропускаем до complete.
-                    if isinstance(parsed, (list, dict)):
-                        try:
-                            ref = _extract_image_ref(parsed)
-                        except RuntimeError:
-                            if current_event == "complete":
-                                raise
-                            continue
-                        if ref is not None:
-                            break
+                    continue
+                if current_event == "error":
+                    msg = (parsed.get("error", parsed.get("message", parsed))
+                           if isinstance(parsed, dict)
+                           and "error" in parsed else parsed)
+                    msg = str(msg)
+                    if _is_quota_error(msg):
+                        raise HFImageQuotaExhausted(msg[:300])
+                    raise RuntimeError(f"SSE error: {msg[:300]}")
+                # complete-событие Gradio: [image_ref, seed]. Служебные
+                # dict/list прогресса (generating/heartbeat) без ссылки
+                # на картинку пропускаем до complete.
+                if isinstance(parsed, (list, dict)):
+                    try:
+                        ref = _extract_image_ref(parsed)
+                    except RuntimeError:
+                        if current_event == "complete":
+                            raise
+                        continue
+                    if ref is not None:
+                        break
         except (RuntimeError, HFImageQuotaExhausted):
             raise
         except httpx.HTTPStatusError as e:
@@ -608,7 +607,6 @@ class HFImageClient:
         trusted = _trusted_download_hosts([self.space])
         return _image_ref_to_bytes(ref, self.base_url, self.token, trusted,
                                    deadline_ts=deadline_ts)
-
 
 # ───────────────────────────────────────────────────────── top-level
 
@@ -659,11 +657,17 @@ def generate(prompt: str, token: Optional[str] = None, *,
                 break
             try:
                 if space not in clients:
-                    clients[space] = HFImageClient(space, tok)
+                    # M1: дедлайн покрывает и конструктор (GET /info).
+                    clients[space] = HFImageClient(space, tok,
+                                                   deadline_ts=deadline)
                 client = clients[space]
             except Exception as e:
-                _dead_spaces.add(space)
+                # M2: одна ошибка конструктора не убивает Space — считаем
+                # серию; мёртвым помечаем только после _DEAD_STREAK подряд.
                 last_err = e
+                _fail_streak[space] = _fail_streak.get(space, 0) + 1
+                if _fail_streak[space] >= _DEAD_STREAK:
+                    _dead_spaces.add(space)
                 log.warning("HF Space image: %s не поднялся (%s: %s)",
                             space, type(e).__name__, _mask(str(e)[:160], tok))
                 continue

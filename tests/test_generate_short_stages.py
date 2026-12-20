@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -51,6 +52,9 @@ def _publish_patches(**overrides):
         "send_tg": mock.Mock(return_value="ok"),
         "mark_published": mock.Mock(),
         "notify_success": mock.Mock(),
+        "is_platform_published": mock.Mock(return_value=False),
+        "is_published": mock.Mock(return_value=False),
+        "record_publication": mock.Mock(),
         "log": mock.MagicMock(),
         "COMMUNITY_TOKEN": "community-token",
         "USER_TOKEN": "user-token",
@@ -164,6 +168,53 @@ class TestEarlyExitCode(unittest.TestCase):
                 "run4", "Тема", [{"text": "a"}], "all"
             )
         self.assertIsNone(code)
+
+
+    def test_partial_platforms_resume_without_cooldown_skip(self):
+        plan = generate_short._PlatformPlan(
+            yt_env=True, yt_ready=True, platforms={"vk", "telegram"})
+        is_pub = mock.Mock(side_effect=lambda run_id, plat: plat == "vk")
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=True),
+            "is_platform_published": is_pub,
+            "topic_on_cooldown": mock.Mock(return_value=True),
+            "COMMUNITY_TOKEN": "c", "USER_TOKEN": "u",
+            "TG": "t", "TG_CHAT": "ch", "VK_MODE": "wall",
+        }) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            code = generate_short._early_exit_code(
+                "runP", "Тема", [{"text": "a"}], "all", plan)
+        self.assertIsNone(code)
+        p["topic_on_cooldown"].assert_not_called()
+        self.assertIn("[resume]", out.getvalue())
+        self.assertIn("telegram", out.getvalue())
+
+    def test_all_effective_platforms_published_skips(self):
+        plan = generate_short._PlatformPlan(platforms={"telegram"})
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=True),
+            "is_platform_published": mock.Mock(return_value=True),
+            "topic_on_cooldown": mock.Mock(),
+            "TG": "t", "TG_CHAT": "ch",
+        }) as p, contextlib.redirect_stdout(io.StringIO()) as out:
+            code = generate_short._early_exit_code(
+                "runP", "Тема", [{"text": "a"}], "all", plan)
+        self.assertEqual(code, 0)
+        p["topic_on_cooldown"].assert_not_called()
+        self.assertIn("уже опубликован на всех платформах", out.getvalue())
+
+    def test_unconfigured_platform_not_counted_as_pending(self):
+        plan = generate_short._PlatformPlan(
+            yt_env=False, yt_ready=False, platforms={"youtube", "vk"})
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=True),
+            "is_platform_published": mock.Mock(return_value=True),
+            "topic_on_cooldown": mock.Mock(),
+            "COMMUNITY_TOKEN": "", "USER_TOKEN": "", "TG": "", "TG_CHAT": "",
+        }), contextlib.redirect_stdout(io.StringIO()):
+            code = generate_short._early_exit_code(
+                "runP", "Тема", [{"text": "a"}], "all", plan)
+        # эффективных платформ нет → работает legacy-проверка is_published
+        self.assertEqual(code, 0)
 
 
 class TestPipelineBudget(unittest.TestCase):
@@ -506,6 +557,56 @@ class TestStagePublish(unittest.TestCase):
         p["notify_success"].assert_not_called()
 
 
+    def test_partial_success_skips_already_published_platform(self):
+        st = self._state(
+            youtube_ready=True, yt_video="v.mp4", yt_title="T",
+            yt_desc="D", yt_tags="#t", yt_lang="ru", thumb_ru="thumb.png")
+        plan = generate_short._PlatformPlan(
+            yt_env=True, yt_ready=True,
+            platforms={"youtube", "vk", "telegram"})
+        is_pub = mock.Mock(side_effect=lambda run_id, plat: plat == "vk")
+        with _publish_patches(
+                is_platform_published=is_pub) as p, \
+                contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        p["publish_vk"].assert_not_called()
+        p["upload_youtube"].assert_called_once()
+        p["send_tg"].assert_called_once()
+        recorded = {
+            c.args[1]: c.args[2]
+            for c in p["record_publication"].call_args_list
+        }
+        self.assertEqual(recorded, {"youtube": "ok", "telegram": "ok"})
+        p["mark_published"].assert_called_once_with("run42", "Тема")
+        self.assertTrue(st.published_any)
+
+    def test_failed_platform_recorded_as_failed(self):
+        st = self._state()
+        plan = generate_short._PlatformPlan(platforms={"telegram"})
+        with _publish_patches(
+                send_tg=mock.Mock(side_effect=RuntimeError("boom"))) as p, \
+                contextlib.redirect_stdout(io.StringIO()):
+            generate_short._stage_publish(st, plan)
+        recorded = {
+            c.args[1]: c.args[2]
+            for c in p["record_publication"].call_args_list
+        }
+        self.assertEqual(recorded.get("telegram"), "failed")
+        self.assertFalse(st.published_any)
+        p["mark_published"].assert_not_called()
+
+    def test_record_publication_error_is_critical(self):
+        st = self._state()
+        plan = generate_short._PlatformPlan(platforms={"telegram"})
+        with _publish_patches(
+                record_publication=mock.Mock(
+                    side_effect=OSError("disk full"))) as p, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(OSError):
+                generate_short._stage_publish(st, plan)
+        p["mark_published"].assert_not_called()
+
+
 class TestStageEnglish(unittest.TestCase):
     def test_make_scenes_en_exception_is_swallowed(self):
         st = generate_short._RunState(
@@ -787,6 +888,8 @@ class TestMainIntegration(unittest.TestCase):
             ),
             "make_scenes": mock.Mock(return_value=[{"text": "Кадр"}]),
             "is_published": mock.Mock(return_value=False),
+            "is_platform_published": mock.Mock(return_value=False),
+            "record_publication": mock.Mock(),
             "topic_on_cooldown": mock.Mock(return_value=False),
             "tempfile": mock.MagicMock(),
             "mark_failed": mock.Mock(),
@@ -996,6 +1099,127 @@ class TestMainIntegration(unittest.TestCase):
             ],
             emoji="🎉",
         )
+
+
+class TestCliStagePublish(unittest.TestCase):
+    def test_stage_publish_parses(self):
+        args = generate_short._build_parser().parse_args(["--stage", "publish"])
+        self.assertEqual(args.stage, "publish")
+        self.assertFalse(args.dry_run)
+
+    def test_stage_defaults_to_all(self):
+        args = generate_short._build_parser().parse_args([])
+        self.assertEqual(args.stage, "all")
+
+    def test_stage_help_explains_publish_is_full_run(self):
+        help_text = generate_short._build_parser().format_help()
+        flat = " ".join(help_text.split())
+        self.assertIn("all — полный прогон (по умолчанию)", flat)
+        self.assertIn("script — останов после сценария", flat)
+        self.assertIn(
+            "publish — полный прогон + публикация (публикация не отдельная стадия)",
+            flat,
+        )
+
+    def test_early_exit_publish_behaves_like_all(self):
+        with _patch_generate_short({
+            "is_published": mock.Mock(return_value=False),
+            "topic_on_cooldown": mock.Mock(return_value=False),
+        }):
+            code_publish = generate_short._early_exit_code(
+                "runP", "Тема", [{"text": "a"}], "publish"
+            )
+            code_all = generate_short._early_exit_code(
+                "runA", "Тема", [{"text": "a"}], "all"
+            )
+        self.assertIsNone(code_publish)
+        self.assertIsNone(code_all)
+
+    def test_early_exit_publish_empty_scenes_still_exit_1(self):
+        code = generate_short._early_exit_code(
+            "runE", "Тема", [], "publish"
+        )
+        self.assertEqual(code, 1)
+
+
+class TestPlanPlatforms(unittest.TestCase):
+    _KEYS = (
+        "YT_UPLOAD", "YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET",
+        "PLATFORMS",
+    )
+
+    def _plan(self, env, en_youtube=True):
+        full = {
+            "YT_REFRESH_TOKEN": "tok",
+            "YT_CLIENT_ID": "cid",
+            "YT_CLIENT_SECRET": "sec",
+        }
+        full.update(env)
+        with mock.patch.dict(os.environ, full, clear=True), \
+                mock.patch.object(generate_short, "EN_YOUTUBE", en_youtube):
+            return generate_short._plan_platforms()
+
+    def test_yt_upload_true_variants_enable_youtube(self):
+        for val in ("true", "1", "on", "YES"):
+            plan = self._plan({"YT_UPLOAD": val})
+            self.assertTrue(plan.yt_env, f"YT_UPLOAD={val!r}")
+            self.assertTrue(plan.yt_ready)
+            self.assertIn("youtube", plan.platforms)
+            self.assertTrue(plan.en_wanted, f"YT_UPLOAD={val!r}")
+
+    def test_yt_upload_off_disables_youtube(self):
+        for val in ("off", "0", "false", "no"):
+            plan = self._plan({"YT_UPLOAD": val})
+            self.assertFalse(plan.yt_env, f"YT_UPLOAD={val!r}")
+            self.assertFalse(plan.en_wanted, f"YT_UPLOAD={val!r}")
+
+    def test_yt_upload_unset_defaults_on(self):
+        plan = self._plan({})
+        self.assertTrue(plan.yt_env)
+        self.assertTrue(plan.en_wanted)
+
+    def test_platforms_without_youtube_excludes_it(self):
+        plan = self._plan({"YT_UPLOAD": "true", "PLATFORMS": "vk,telegram"})
+        self.assertTrue(plan.yt_env)
+        self.assertNotIn("youtube", plan.platforms)
+        self.assertFalse(plan.en_wanted)
+
+    def test_missing_secrets_not_ready(self):
+        plan = self._plan({
+            "YT_UPLOAD": "true",
+            "YT_REFRESH_TOKEN": "",
+            "YT_CLIENT_ID": "",
+            "YT_CLIENT_SECRET": "",
+        })
+        self.assertTrue(plan.yt_env)
+        self.assertFalse(plan.yt_ready)
+        self.assertFalse(plan.en_wanted)
+
+
+class TestStateCooldownEnvInt(unittest.TestCase):
+    def _import_value(self, raw):
+        env = dict(os.environ)
+        if raw is None:
+            env.pop("TOPIC_COOLDOWN_DAYS", None)
+        else:
+            env["TOPIC_COOLDOWN_DAYS"] = raw
+        r = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c",
+             "import gs_state; print(gs_state.TOPIC_COOLDOWN_DAYS)"],
+            cwd=_ROOT, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+        return r.stdout.strip().splitlines()[-1]
+
+    def test_broken_value_does_not_crash_import_defaults_to_7(self):
+        self.assertEqual(self._import_value("garbage"), "7")
+
+    def test_valid_value_is_used(self):
+        self.assertEqual(self._import_value("3"), "3")
+
+    def test_unset_defaults_to_7(self):
+        self.assertEqual(self._import_value(None), "7")
 
 
 if __name__ == "__main__":

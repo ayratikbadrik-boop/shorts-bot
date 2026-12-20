@@ -1,10 +1,14 @@
-# Ежемесячный аудит: pip-audit -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+# Аудит зависимостей: job dependency-audit в .github/workflows/shorts.yml
+# (pip-audit==2.10.1; новые High/Critical блокируют job, torch проверяется
+# отдельно через OSV). Ручной запуск:
+#   pip-audit -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
 # Известные осознанные риски (см. комментарии ниже):
 #   torch==2.2.2+cpu  — стабильная версия, проверенная с silero_tts
 #                       (не «последняя» — пин осознанный)
 #   decorator==4.4.2  — moviepy 1.0.3 требует <5, иначе ResolutionImpossible
-#   still-motion>=0.1.2 — молодой пакет (Beta, один мейнтейнер, нет provenance).
-#                       Пин диапазоном <1.0; раз в месяц смотреть глазами на
+#   still-motion==0.1.2 — молодой пакет (Beta, один мейнтейнер, нет provenance).
+#                       Пин точной версией (в CI проверена 0.1.2); раз в месяц
+#                       смотреть глазами на
 #                       github.com/tomastimelock/still-motion (маленький, 34 КБ).
 #                       Fallback на ffmpeg zoompan вшит в gs_clips.py.
 #
@@ -65,9 +69,10 @@ google-api-core==2.30.3
 httpx>=0.27,<1.0
 
 # huggingface_hub остаётся: используется в gs_kaggle.py / других модулях
-# для работы с HF API (не для вызова Space). >=0.23.0 — минимум для свежих
-# исправлений; пин <1.0 — как было.
-huggingface_hub>=0.23.0,<1.0
+# для работы с HF API (не для вызова Space). >=0.36.2 — минимум: код
+# использует InferenceClient(provider=...)/text_to_image (gs_api.py), а
+# роутинг Inference Providers появился позже 0.23.0; в CI проверена 0.36.2.
+huggingface_hub>=0.36.2,<1.0
 
 # gradio_client удалён: его единственный импорт был в мёртвом legacy-пути
 # gs_clips.py (удалён вместе с _try_space_anim); Space вызывается через httpx.
@@ -88,13 +93,12 @@ torch==2.2.2+cpu
 # kaggle сам тянет six как зависимость; отдельный пин ниже — страховка
 # для CLI kaggle, который импортирует six при старте.
 #
-# ПИН >=1.8.4, а не >=1.6.17: в 1.8.4 изменилось поведение file_pattern
-# в kernels_output — теперь это REGEX, а не glob. Наши regex-паттерны
-# ('.*\.mp4$' и т.п. в _pull_output) рассчитаны именно на это. На более
-# старых версиях спасёт финальный _full_pull() в _pull_output, но он
-# медленнее и качает всё содержимое output. Если по какой-то причине
-# нужна версия ниже 1.8.4 — сначала перепроверь _pull_output.
-kaggle>=1.8.4,<2.0
+# ПИН ==1.8.4: в 1.8.4 изменилось поведение file_pattern в kernels_output —
+# теперь это REGEX, а не glob. Наши regex-паттерны ('.*\.mp4$' и т.п. в
+# _pull_output) рассчитаны именно на это. В CI проверена только 1.8.4;
+# более новые минорные версии могут повторить смену семантики. Перед
+# обновлением — перепроверь _pull_output.
+kaggle==1.8.4
 six>=1.16.0
 
 # --- Ken Burns через still-motion (субпиксельный zoompan) ---
@@ -105,7 +109,8 @@ six>=1.16.0
 # отдельно не нужно.
 # temp_scale_factor=2 задан в gs_clips.py (снижает время рендера сцены
 # с ~143 с до ~70 с); если появится дрожь на медленных движениях — вернуть 4.
-still-motion>=0.1.2,<1.0
+# Пин точной версией: API KenBurns/RenderConfig проверен на 0.1.2.
+still-motion==0.1.2
 # Для state/notify/cache и новых модулей
 pyyaml>=6.0
 python-dotenv>=1.0
@@ -114,3 +119,7 @@ python-dotenv>=1.0
 # в `gs_token_seal.py` (generate шифрует перед upload, rotate-token
 # расшифровывает). Пин тот же, что ставит отдельный job rotate-token.
 pynacl==1.6.2
+
+# --- CI: аудит зависимостей (job dependency-audit в shorts.yml) ---
+# Точный пин, синхронно с workflow (PIP_AUDIT_VERSION).
+pip-audit==2.10.1

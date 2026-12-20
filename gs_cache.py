@@ -1,4 +1,5 @@
 """Кэш артефактов прогона по стадиям — не платим дважды за одно и то же."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,3 +75,42 @@ def mark_stage(run_id: str, stage: str) -> None:
                 tmp.unlink()
         except OSError:
             pass
+
+# ---------- кэш картинок: ключ с backend/моделью/параметрами ----------
+
+IMAGE_CACHE_KEY_VERSION = "v2"
+
+
+def image_cache_key(img_prompt: str, master: str, style: str) -> str:
+    """Ключ файла кэша картинок.
+
+    Раньше ключ был sha1("prompt|master|style"), то есть смена backend
+    (use_hf_image/gen_backend), модели, Space или размеров/параметров
+    генерации возвращала старую картинку от другого генератора. Теперь
+    все параметры, влияющие на результат, входят в ключ; версия ключа
+    позволяет инвалидировать весь кэш при изменении схемы.
+    """
+    env = os.environ.get
+
+    def norm(key: str, default: str = "") -> str:
+        return (env(key) or default).strip()
+
+    use_hf = norm("USE_HF_IMAGE", "off").lower() in ("1", "on", "true", "yes", "y")
+    parts = [
+        "imgcache", IMAGE_CACHE_KEY_VERSION,
+        str(img_prompt), str(master), str(style),
+        f"hf={int(use_hf)}",
+        f"backend={norm('GEN_BACKEND', 'hf').lower()}",
+        f"model={norm('HF_IMAGE_MODEL', 'black-forest-labs/FLUX.1-schnell')}",
+        f"space={norm('HF_IMAGE_SPACE')}",
+        f"w={norm('HF_IMG_W', '768')}",
+        f"h={norm('HF_IMG_H', '1344')}",
+        f"steps={norm('HF_IMAGE_STEPS')}",
+        f"guidance={norm('HF_IMAGE_GUIDANCE_SCALE')}",
+        f"seed={norm('HF_IMAGE_SEED')}",
+        f"rand={norm('HF_IMAGE_RANDOMIZE_SEED')}",
+    ]
+    payload = "\x1f".join(parts).encode("utf-8")
+    return hashlib.sha1(payload).hexdigest()[:16]
+
+

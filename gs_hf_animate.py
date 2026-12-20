@@ -75,14 +75,16 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
+from gs_http import GradioTransport
 from gs_redact import redact
 
 log = logging.getLogger(__name__)
 
 try:
-    from gs_llm import gpt
+    from gs_llm import gpt, translate_prompt_en
 except Exception as e:  # gs_llm может отсутствовать в тестовом окружении
     gpt = None
+    translate_prompt_en = None
     log.warning("gs_llm не импортировался (%s) — промты пойдут без перевода", e)
 
 _DEFAULT_SPACES = "multimodalart/Hunyuan-Video-1-5"
@@ -154,30 +156,22 @@ def _en_prompt(prompt: str) -> str:
     if cached is not None:
         _PROMPT_EN_CACHE.move_to_end(p)
         return cached
-    if gpt is None:
+    if gpt is None or translate_prompt_en is None:
         return p
-    try:
-        en = gpt(
-            "You translate short animation prompts for video generation models. Answer in English only.",
-            "Translate this image-to-video prompt into simple English. "
-            "Keep only what is written, do not add or invent anything:\n\n" + p,
-            max_tokens=300, temperature=0.2,
-        )
-        en = (en or "").strip().strip('"').strip("'")
-        if 5 <= len(en) <= 1200:
-            # Не дублируем motion-хвост, если модель его уже добавила.
-            if _MOTION_TAIL.lower() not in en.lower():
-                en = en + _MOTION_TAIL
-            _PROMPT_EN_CACHE[p] = en
-            _PROMPT_EN_CACHE.move_to_end(p)
-            while len(_PROMPT_EN_CACHE) > _PROMPT_EN_CACHE_MAX:
-                _PROMPT_EN_CACHE.popitem(last=False)
-            log.info("HF: промт переведён: %s", en[:120])
-            return en
-        log.warning("HF: перевод промта странный (%d симв.) — шлю оригинал", len(en))
-    except Exception as e:
-        log.warning("HF: перевод промта не удался (%s: %s) — шлю оригинал",
-                    type(e).__name__, redact(str(e))[:80])
+    # Общий RU→EN переводчик (gs_llm.translate_prompt_en), тот же, что у
+    # картинок; здесь — только кеш и motion-хвост.
+    en = translate_prompt_en(p, kind="video", gpt_func=gpt)
+    if en and len(en) <= 1200:
+        # Не дублируем motion-хвост, если модель его уже добавила.
+        if _MOTION_TAIL.lower() not in en.lower():
+            en = en + _MOTION_TAIL
+        _PROMPT_EN_CACHE[p] = en
+        _PROMPT_EN_CACHE.move_to_end(p)
+        while len(_PROMPT_EN_CACHE) > _PROMPT_EN_CACHE_MAX:
+            _PROMPT_EN_CACHE.popitem(last=False)
+        log.info("HF: промт переведён: %s", en[:120])
+        return en
+    log.warning("HF: перевод промта не удался/странный — шлю оригинал")
     return p
 
 
@@ -313,36 +307,28 @@ class GradioHttpClient:
     """
 
     def __init__(self, space: str, token: str, timeout: float = 120.0):
-        self.base_url = _space_base_url(space).rstrip("/")
-        self.token = token
-        self.timeout = timeout
-        self.headers = {"Authorization": f"Bearer {token}"} if token else {}
-        self._client = httpx.Client(
-            headers=self.headers,
-            timeout=httpx.Timeout(
-                connect=10.0, read=timeout, write=30.0, pool=10.0
-            ),
+        # HTTP-транспорт общий с картинками — gs_http.GradioTransport.
+        self.transport = GradioTransport(
+            space, token, timeout,
+            base_url=_space_base_url(space),
             follow_redirects=True,
         )
+        self.base_url = self.transport.base_url
+        self.token = token
+        self.timeout = timeout
+        self.headers = self.transport.headers
+        self._client = self.transport._client
         self.endpoint = None       # например "/generate" или "/generate_video"
         self._schema = []          # [{"name": ..., "default": ...}, ...]
         self._load_schema()
 
     def close(self):
-        self._client.close()
+        self.transport.close()
 
     # ------------------------------------------------------ introspection
 
     def _load_schema(self):
-        info = None
-        for path in ("/gradio_api/info", "/info"):
-            try:
-                r = self._client.get(self.base_url + path)
-                if r.status_code == 200:
-                    info = r.json()
-                    break
-            except Exception as e:
-                log.warning("HF: info %s не отвечает (%s)", path, e)
+        info = self.transport.fetch_info()
         if not info:
             raise RuntimeError(
                 f"Space не отдал /gradio_api/info — возможно, ещё строится"
@@ -458,7 +444,7 @@ class GradioHttpClient:
 
         url = f"{self.base_url}/gradio_api/call/{self.endpoint.strip('/')}"
         try:
-            r = self._client.post(url, json={"data": data})
+            r = self.transport.submit(self.endpoint, data, deadline_ts)
             r.raise_for_status()
         except httpx.HTTPStatusError as e:
             body = e.response.text[:500]
@@ -467,6 +453,8 @@ class GradioHttpClient:
             raise RuntimeError(
                 f"POST {url} → {e.response.status_code}: {body}"
             ) from e
+        except RuntimeError:
+            raise
         except Exception as e:
             raise RuntimeError(f"POST {url} failed: {e}") from e
 
@@ -483,83 +471,62 @@ class GradioHttpClient:
 
         result_url = f"{url}/{event_id}"
 
-        # v12: read-таймаут увеличен до 120 с — ZeroGPU-очередь может
-        # молчать дольше 30 с до выделения GPU.
-        stream_timeout = httpx.Timeout(
-            connect=10.0, read=_SSE_READ_TIMEOUT, write=10.0, pool=10.0
-        )
-
+        # v12: read-таймаут 120 с (ZeroGPU-очередь может молчать дольше 30 с);
+        # общий транспорт урезает его остатком дедлайна сцены.
         try:
-            with self._client.stream(
-                "GET", result_url, timeout=stream_timeout
-            ) as stream:
-                stream.raise_for_status()
-
-                current_event = None
-
-                for line in stream.iter_lines():
-                    if time.time() > deadline_ts:
-                        raise RuntimeError(
-                            "SSE-поток превысил дедлайн сцены"
-                        )
-
-                    if not line:
-                        continue
-
-                    if line.startswith("event: "):
-                        current_event = line[7:].strip()
-                        if current_event == "error":
-                            log.warning(
-                                "HF: SSE event=error (поток %s)", event_id
-                            )
-                        continue
-
-                    if line.startswith("id: "):
-                        continue
-
-                    if not line.startswith("data: "):
-                        continue
-
-                    payload = line[6:].strip()
-
-                    if payload == "[DONE]":
-                        break
-
-                    if payload == "" or payload == "null":
-                        continue
-
-                    try:
-                        parsed = json.loads(payload)
-                    except json.JSONDecodeError:
-                        if current_event == "error":
-                            raise RuntimeError(
-                                f"SSE error: {payload[:300]}"
-                            )
-                        continue
-
+            for current_event, payload in self.transport.stream_events(
+                    result_url, deadline_ts, read_timeout=_SSE_READ_TIMEOUT):
+                if payload is None:
                     if current_event == "error":
-                        if isinstance(parsed, dict) and "error" in parsed:
-                            msg = str(parsed["error"])
-                        else:
-                            msg = str(parsed)
-                        if _is_quota_error(msg):
-                            raise HFQuotaExhausted(msg[:300])
-                        raise RuntimeError(f"SSE error: {msg[:300]}")
+                        log.warning(
+                            "HF: SSE event=error (поток %s)", event_id
+                        )
+                    continue
 
-                    # complete-событие: у Hunyuan это [video_ref, prompt],
-                    # у Wan — [FileData, seed]; в обоих случаях нужное — [0].
+                if payload == "[DONE]":
+                    break
+
+                if payload == "" or payload == "null":
+                    continue
+
+                try:
+                    parsed = json.loads(payload)
+                except json.JSONDecodeError:
+                    if current_event == "error":
+                        raise RuntimeError(
+                            f"SSE error: {payload[:300]}"
+                        )
+                    continue
+
+                if current_event == "error":
+                    if isinstance(parsed, dict) and "error" in parsed:
+                        msg = str(parsed["error"])
+                    else:
+                        msg = str(parsed)
+                    if _is_quota_error(msg):
+                        raise HFQuotaExhausted(msg[:300])
+                    raise RuntimeError(f"SSE error: {msg[:300]}")
+
+                # R1: complete-событие: у Hunyuan это [video_ref, prompt],
+                # у Wan — [FileData, seed]; нужно [0]. Служебные события
+                # generating/heartbeat (в т.ч. list-прогресс) без
+                # current_event == "complete" результатом НЕ считаем.
+                if current_event == "complete":
                     if isinstance(parsed, list) and parsed:
                         return parsed[0]
                     if isinstance(parsed, dict):
                         for key in ("video", "path", "url"):
                             if key in parsed:
                                 return parsed[key]
-                        if "error" in parsed:
-                            msg = str(parsed["error"])
-                            if _is_quota_error(msg):
-                                raise HFQuotaExhausted(msg[:300])
-                            raise RuntimeError(f"SSE error: {msg[:300]}")
 
+                if isinstance(parsed, dict) and "error" in parsed:
+                    msg = str(parsed["error"])
+                    if _is_quota_error(msg):
+                        raise HFQuotaExhausted(msg[:300])
+                    raise RuntimeError(f"SSE error: {msg[:300]}")
+
+        except (RuntimeError, HFQuotaExhausted):
+            raise
         except httpx.HTTPStatusError as e:
             body = e.response.text[:500]
             if _is_quota_error(body):
@@ -616,7 +583,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 _SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 
-def _download_video(url: str, dst: str, token: str, retries: int = 2) -> Optional[str]:
+def _download_video(url: str, dst: str, token: str, retries: int = 2,
+                    deadline_ts: Optional[float] = None) -> Optional[str]:
     """Скачать mp4 по HTTP URL."""
     if not _is_allowed_download_url(url):
         log.warning("HF: отклонён download URL недопустимого хоста: %s",
@@ -648,11 +616,15 @@ def _download_video(url: str, dst: str, token: str, retries: int = 2) -> Optiona
                         attempt + 1, retries + 1,
                         type(e).__name__, _mask(str(e)[:200], token))
             if attempt < retries:
+                if deadline_ts is not None and deadline_ts - time.time() <= 3:
+                    log.warning("HF: дедлайн истекает — повтор загрузки отменён")
+                    return None
                 time.sleep(3)
     return None
 
 
-def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
+def _save_video_ref(video_ref, final_dst: str, token: str,
+                    deadline_ts: Optional[float] = None) -> Optional[str]:
     """Сохранить видео из video_ref в final_dst.
 
     video_ref может быть:
@@ -666,7 +638,8 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
         url = video_ref.get("url")
         path = video_ref.get("path")
         if url:
-            return _download_video(url, final_dst, token)
+            return _download_video(url, final_dst, token,
+                                   deadline_ts=deadline_ts)
         if path:
             # v12: явный warning — path из FileData указывает внутрь
             # контейнера Space, а не на локальную ФС. Если Space не отдал
@@ -687,7 +660,8 @@ def _save_video_ref(video_ref, final_dst: str, token: str) -> Optional[str]:
         return None
 
     if video_ref.startswith("http"):
-        return _download_video(video_ref, final_dst, token)
+        return _download_video(video_ref, final_dst, token,
+                               deadline_ts=deadline_ts)
 
     if video_ref.startswith("data:"):
         try:
@@ -901,7 +875,8 @@ def hf_animate_scenes_batch(items, out_dir, *, deadline_ts=None):
                                     space)
                     continue  # пробуем следующий Space для этой сцены
 
-                saved = _save_video_ref(video_ref, final_dst, token)
+                saved = _save_video_ref(video_ref, final_dst, token,
+                                        deadline_ts=scene_deadline)
                 if saved:
                     out_paths[i] = saved
                     fail_streak.pop(space, None)

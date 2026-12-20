@@ -81,11 +81,15 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+import gs_dotenv
+gs_dotenv.load_env_file()  # .env: override=False, тихий no-op если файла/пакета нет
+
 import gs_api
 import gs_progress
 
 from gs_cache import mark_stage, run_dir, stage_done
 from gs_clips import _prepare_image, build_anim_clip, make_clip
+from gs_env import env_bool
 from gs_redact import redact
 from gs_config import (
     CHANNELS,
@@ -129,7 +133,8 @@ from gs_script import (
     make_topic,
     make_video_prompt,
 )
-from gs_state import is_published, mark_failed, mark_published, topic_on_cooldown
+from gs_state import (is_platform_published, is_published, mark_failed, mark_published,
+                      record_publication, topic_on_cooldown)
 from gs_thumbnail import _add_thumb_caption, make_thumbnail
 from gs_topics import (
     _pick_fallback_topic,
@@ -222,8 +227,7 @@ def _upscale_anim(paths):
     Замена на месте (os.replace), любые ошибки возвращают исходный путь —
     апскейл не может уронить прогон.
     """
-    if (os.getenv("ANIM_UPSCALE", "on") or "on").strip().lower() in (
-            "off", "0", "no", "false"):
+    if not env_bool("ANIM_UPSCALE", True):
         return paths
     try:
         strength = max(0.2, min(1.5, float(os.getenv("ANIM_UPSCALE_STRENGTH") or "0.7")))
@@ -340,7 +344,7 @@ def _animate_batch(items, tmp, t_pipeline, *, deadline_ts=None):
     if not items:
         return None, t_pipeline
 
-    use_hf = (os.getenv("USE_HF_ANIM", "on") or "on").lower() == "on"
+    use_hf = env_bool("USE_HF_ANIM", True)
     use_kaggle_var, kaggle_fallback = _kaggle_policy(use_hf)
 
     if not use_hf and not use_kaggle_var:
@@ -553,6 +557,7 @@ class _RunState:
     ambiguous_publications: list = field(default_factory=list)
     published_any: bool = False
     vk_video_uploaded: bool = False
+    publication_results: dict = field(default_factory=dict)
     current_stage: str = "init"
     tmp_ru: str = ""
     tmp_en: str | None = None
@@ -651,18 +656,64 @@ def _write_script(topic, holiday):
     return scenes, story, master, style, char
 
 
-def _early_exit_code(run_id, topic, scenes, stage):
+def _effective_platforms(plan) -> set:
+    """Платформы, на которых в этом прогоне реально возможна публикация.
+
+    Нужна, чтобы неподключённая платформа (например youtube без токенов)
+    не считалась «недопубликованной» и не блокировала ранний выход.
+    """
+    if plan is None:
+        return set()
+    platforms = {
+        str(p).strip().lower()
+        for p in (getattr(plan, "platforms", None) or ())
+        if str(p).strip()
+    }
+    out = set()
+    if ("youtube" in platforms and getattr(plan, "yt_env", False)
+            and getattr(plan, "yt_ready", False)):
+        out.add("youtube")
+    if "vk" in platforms and COMMUNITY_TOKEN:
+        out.add("vk")
+    if "vk_clip" in platforms and USER_TOKEN:
+        # VK_MODE=clip и загруженный vk-видео дают клип через платформу vk
+        if not (VK_MODE == "clip" and "vk" in out):
+            out.add("vk_clip")
+    if "telegram" in platforms and TG and TG_CHAT:
+        out.add("telegram")
+    return out
+
+
+def _early_exit_code(run_id, topic, scenes, stage, plan=None):
     if not scenes:
         log.error("сценарий пуст — нечего рендерить")
         return 1
 
-    if is_published(run_id):
-        print(f"[skip] run {run_id} уже опубликован (topic={topic})")
-        return 0
+    platforms = sorted(_effective_platforms(plan))
+    partial_resume = False
+    if platforms:
+        pending = [p for p in platforms if not is_platform_published(run_id, p)]
+        if not pending:
+            print(f"[skip] run {run_id} уже опубликован на всех платформах "
+                  f"({', '.join(platforms)})")
+            return 0
+        if len(pending) < len(platforms) or is_published(run_id):
+            # Частичный успех: часть платформ уже ok — повторно туда не
+            # публикуем, но и не блокируем остальные cooldown-ом темы.
+            partial_resume = True
+            done = [p for p in platforms if p not in pending]
+            print(f"[resume] run {run_id}: уже опубликовано "
+                  f"({', '.join(done) or 'частично'}); допубликовываю: "
+                  f"{', '.join(pending)}")
 
-    if topic_on_cooldown(topic):
-        print(f"[skip] тема «{topic}» была недавно — выбираю другую")
-        return 0
+    if not partial_resume:
+        if is_published(run_id):
+            print(f"[skip] run {run_id} уже опубликован (topic={topic})")
+            return 0
+
+        if topic_on_cooldown(topic):
+            print(f"[skip] тема «{topic}» была недавно — выбираю другую")
+            return 0
 
     if stage == "script":
         print("[stage=script] сценарий готов, выхожу")
@@ -970,7 +1021,7 @@ def _stage_render_ru(st: _RunState):
 
 
 def _plan_platforms() -> _PlatformPlan:
-    yt_env = (os.getenv("YT_UPLOAD", "on") or "on").lower() == "on"
+    yt_env = env_bool("YT_UPLOAD", True)
     yt_ready = all(
         (os.environ.get(k) or "").strip()
         for k in ("YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET")
@@ -1145,7 +1196,15 @@ def _stage_thumbnails(st: _RunState):
         )
 
 
-def _try_publish(st: _RunState, name, fn, *args, **kwargs):
+_PLATFORM_BY_NAME = {
+    "YouTube": "youtube",
+    "VK": "vk",
+    "VK Clip": "vk_clip",
+    "Telegram": "telegram",
+}
+
+
+def _try_publish(st: _RunState, name, fn, *args, platform=None, **kwargs):
     """Статус публикации: ok / manual / ambiguous / skipped / failed.
 
     Успех (published_any/mark_published) даёт только подтверждённая
@@ -1163,26 +1222,32 @@ def _try_publish(st: _RunState, name, fn, *args, **kwargs):
                 f"{name}: ВРУЧНУЮ — видео загружено, но публикацию "
                 f"нужно завершить вручную"
             )
-            return "manual"
-        print(f"{name}: OK")
-        return "ok"
+            status = "manual"
+        else:
+            print(f"{name}: OK")
+            status = "ok"
     except PublishSkipped as e:
         log.info("%s: пропущено — %s", name, e)
         print(f"{name}: пропущено — {e}")
-        return "skipped"
+        status = "skipped"
     except VkAmbiguous as e:
         st.ambiguous_publications.append(name)
         print(f"{name}: НЕЯСНО — {e} (публикация не подтверждена)")
-        return "ambiguous"
+        status = "ambiguous"
     except Exception as e:
         log.exception("%s: ОШИБКА", name)
         st.failures.append(f"{name}: {redact(str(e))}")
-        return "failed"
+        status = "failed"
+    key = platform or _PLATFORM_BY_NAME.get(name, str(name).strip().lower())
+    st.publication_results[key] = status
+    return status
 
 
 def _stage_publish(st: _RunState, plan: _PlatformPlan):
     if st.stage in ("all", "publish") and not st.dry_run:
-        if st.youtube_ready:
+        if st.youtube_ready and is_platform_published(st.run_id, "youtube"):
+            print(f"[skip] YouTube: run {st.run_id} уже опубликован — пропускаю")
+        elif st.youtube_ready:
             if st.yt_lang == "ru":
                 yt_thumb = st.thumb_ru
             else:
@@ -1204,7 +1269,10 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
                 "YouTube: пропущен — русская версия не готова"
             )
 
-        if "vk" in plan.platforms and COMMUNITY_TOKEN:
+        if is_platform_published(st.run_id, "vk"):
+            print(f"[skip] VK: run {st.run_id} уже опубликован — пропускаю")
+            st.vk_video_uploaded = True
+        elif "vk" in plan.platforms and COMMUNITY_TOKEN:
             vk_status = _try_publish(
                 st, "VK", publish_vk, "short_ru.mp4", st.title_ru, st.desc)
             if vk_status == "ok":
@@ -1219,7 +1287,9 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
         vk_clip_duplicate = (
             VK_MODE == "clip" and "vk" in plan.platforms and bool(COMMUNITY_TOKEN)
         )
-        if "vk_clip" in plan.platforms:
+        if "vk_clip" in plan.platforms and is_platform_published(st.run_id, "vk_clip"):
+            print(f"[skip] VK Clip: run {st.run_id} уже опубликован — пропускаю")
+        elif "vk_clip" in plan.platforms:
             if vk_clip_duplicate:
                 print("VK Clip: пропущен — VK_MODE=clip, клип уже "
                       "публикуется через 'vk'")
@@ -1237,13 +1307,20 @@ def _stage_publish(st: _RunState, plan: _PlatformPlan):
             else:
                 print("VK Clip: пропущен (нет VK_USER_TOKEN)")
 
-        if "telegram" in plan.platforms and TG and TG_CHAT:
+        if is_platform_published(st.run_id, "telegram"):
+            print(f"[skip] Telegram: run {st.run_id} уже опубликован — пропускаю")
+        elif "telegram" in plan.platforms and TG and TG_CHAT:
             if _try_publish(st, "Telegram", send_tg, "short_ru.mp4", st.desc) == "ok":
                 st.published_any = True
         elif "telegram" in plan.platforms:
             print("Telegram: пропущен (нет TG_BOT_TOKEN / TG_CHAT_ID)")
     else:
         print("[dry-run / stage] публикация пропущена")
+
+    # Учёт результата по платформам: частичный успех не приведёт к
+    # повторной публикации туда, где уже ok. Ошибка записи state — критична.
+    for platform, status in (st.publication_results or {}).items():
+        record_publication(st.run_id, platform, status, topic=st.topic)
 
     if st.published_any:
         mark_published(st.run_id, st.topic)
@@ -1358,7 +1435,7 @@ def main(dry_run: bool = False, stage: str = "all"):
     gs_progress.banner(
         [f"Запуск: {'DRY-RUN' if dry_run else stage}",
          f"Всего этапов: {gs_progress.TOTAL_STEPS}",
-         f"HF: {(os.getenv('USE_HF_ANIM', 'on') or 'on').lower()}, "
+         f"HF: {env_bool('USE_HF_ANIM', True)}, "
          f"Kaggle: {_kaggle_mode_label()}"],
         emoji="🚀",
     )
@@ -1385,7 +1462,8 @@ def main(dry_run: bool = False, stage: str = "all"):
             log.exception("notify_failure упал: %s", ne)
         return 1
 
-    exit_code = _early_exit_code(run_id, topic, scenes, stage)
+    plan = _plan_platforms()
+    exit_code = _early_exit_code(run_id, topic, scenes, stage, plan)
     if exit_code is not None:
         return exit_code
 
@@ -1429,7 +1507,6 @@ def main(dry_run: bool = False, stage: str = "all"):
             st.current_stage = "render_ru"
             _stage_render_ru(st)
 
-        plan = _plan_platforms()
         # YouTube по умолчанию получает русскую версию (EN_YOUTUBE=off).
         # Если EN_YOUTUBE=on, _stage_english ниже переопределит её на EN.
         _set_ru_youtube_target(st, plan)
@@ -1538,14 +1615,21 @@ def main(dry_run: bool = False, stage: str = "all"):
     return _report_result(st)
 
 
-if __name__ == "__main__":
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="без публикации")
     parser.add_argument(
         "--stage",
         default="all",
         choices=["all", "script", "publish"],
-        help="какую стадию выполнять",
+        help=(
+            "all — полный прогон (по умолчанию); script — останов после сценария; "
+            "publish — полный прогон + публикация (публикация не отдельная стадия)"
+        ),
     )
-    args = parser.parse_args()
+    return parser
+
+
+if __name__ == "__main__":
+    args = _build_parser().parse_args()
     sys.exit(main(dry_run=args.dry_run, stage=args.stage))

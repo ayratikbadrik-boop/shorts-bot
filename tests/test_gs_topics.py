@@ -1,8 +1,15 @@
 # -*- coding: utf-8 -*-
+import contextlib
+import io
+import json
+import os
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
+import gs_state
 import gs_topics
 
 
@@ -73,6 +80,79 @@ class TestHolidaySeed(unittest.TestCase):
             seed = gs_topics.holiday_seed()
             self.assertEqual(seed["name"], "Новый год")
             self.assertEqual(seed["date"], "01.01")
+
+
+class TestTopicsJournalSingleSource(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(os.path.dirname(os.path.abspath(__file__)))
+        tag = f"{os.getpid()}-{uuid.uuid4().hex}"
+        self.state_path = self.dir / f".state-topics-{tag}.json"
+        self.legacy_path = self.dir / f".used-topics-{tag}.txt"
+        for patcher in (
+            patch.object(gs_state, "STATE_PATH", self.state_path),
+            patch.object(gs_topics, "USED_TOPICS_FILE", str(self.legacy_path)),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        for p in (self.state_path, self.legacy_path,
+                  self.state_path.with_name(self.state_path.name + ".tmp")):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _state(self):
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def test_read_migrates_legacy_file_into_state_once(self):
+        gs_state.add_used_topic("Тема 1")
+        self.legacy_path.write_text("Тема 1\nТема 2\nТема 2\n",
+                                    encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            topics = gs_topics.read_used_topics()
+        self.assertEqual(topics, ["Тема 1", "Тема 2"])
+        self.assertIn("перенесено", out.getvalue())
+        state = self._state()
+        self.assertEqual(list(state["topics_used"].keys()),
+                         ["Тема 1", "Тема 2"])
+        # старый файл не переписываем
+        self.assertEqual(self.legacy_path.read_text(encoding="utf-8"),
+                         "Тема 1\nТема 2\nТема 2\n")
+        # state — источник истины: без файла темы те же, дублей нет
+        self.legacy_path.unlink()
+        self.assertEqual(gs_topics.read_used_topics(), ["Тема 1", "Тема 2"])
+
+    def test_save_writes_state_only_not_legacy_file(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            gs_topics.save_used_topic("Новая тема")
+        self.assertIn("Тема записана в журнал", out.getvalue())
+        self.assertFalse(self.legacy_path.exists())
+        self.assertIn("Новая тема", self._state()["topics_used"])
+        with contextlib.redirect_stdout(io.StringIO()) as out2:
+            gs_topics.save_used_topic("новая тема")
+        self.assertIn("уже была", out2.getvalue())
+        self.assertEqual(list(self._state()["topics_used"].keys()),
+                         ["Новая тема"])
+
+    def test_save_skips_refusal_and_empty(self):
+        gs_topics.save_used_topic("Не могу ответить на это")
+        gs_topics.save_used_topic("   ")
+        self.assertFalse(self.state_path.exists())
+
+    def test_save_propagates_save_error(self):
+        with patch.object(gs_state, "add_used_topic",
+                          side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                gs_topics.save_used_topic("Тема")
+
+    def test_read_respects_memory_limit(self):
+        for t in ("Т1", "Т2", "Т3"):
+            gs_state.add_used_topic(t)
+        with patch.object(gs_topics, "USED_MEMORY", 1):
+            self.assertEqual(gs_topics.read_used_topics(), ["Т2", "Т3"])
 
 
 if __name__ == "__main__":

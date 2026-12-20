@@ -14,6 +14,7 @@
 # _yandex_gpt, _parse_gpt_response).
 
 import os
+import re
 import time
 from typing import Optional
 
@@ -368,3 +369,74 @@ def gpt(
         print(f"  GPT: HF не ответил ({type(e).__name__}: {redact(str(e))[:120]}) — "
               f"откат на YandexGPT")
     return _call_yandex()
+
+
+# ── RU→EN переводчик промтов для HF Space (один на проект) ────────
+_EN_SYSTEM_IMAGE = (
+    "You translate prompts for AI image generation. Translate the Russian "
+    "prompt into natural, vivid English suitable for FLUX.1. Preserve every "
+    "visual detail, characters, setting, style, lighting and composition. "
+    "Do not add new details. Keep it as a single comma-separated prompt. "
+    "Reply with the English prompt only, no quotes, labels or explanations."
+)
+_EN_SYSTEM_VIDEO = (
+    "You translate short animation prompts for video generation models. "
+    "Translate the Russian prompt into simple English. Keep only what is "
+    "written, do not add or invent anything. Answer in English only."
+)
+_EN_PREFIX_RE = re.compile(
+    r"^(?:(?:sure|ok(?:ay)?|certainly)[,!. ]+\s*)?"
+    r"(?:(?:here (?:is|are)|this is)[^:]{0,80}:|translation:|english(?:\s+prompt)?:)\s*",
+    re.IGNORECASE,
+)
+_EN_NOTE_TAIL_RE = re.compile(
+    r"\s*\(?(?:translation\s+)?note(?::|\))[^\n]*$",
+    re.IGNORECASE,
+)
+
+
+def clean_en_prompt(raw: str) -> str:
+    """Очистить ответ LLM: пробелы, префиксы, кавычки; пусто — отказ."""
+    out = re.sub(r"\s+", " ", (raw or "").strip())
+    out = _EN_PREFIX_RE.sub("", out).strip().strip("\"'«»“”").strip()
+    out = _EN_NOTE_TAIL_RE.sub("", out).strip().strip("\"'«»“”").strip()
+    if (len(out) < 10 or not re.search(r"[A-Za-z]", out)
+            or re.findall(r"[А-Яа-яЁё]", out)):
+        return ""
+    return out
+
+
+def translate_prompt_en(prompt: str, *, kind: str = "image",
+                        deadline_ts: Optional[float] = None,
+                        max_tokens: Optional[int] = None,
+                        temperature: Optional[float] = None,
+                        gpt_func=None) -> str:
+    """RU→EN промт для HF Space ("image" — FLUX, "video" — I2V).
+
+    При ошибке/пустом ответе возвращает "" (не бросает).
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return ""
+    if kind == "video":
+        system = _EN_SYSTEM_VIDEO
+        user = ("Translate this image-to-video prompt into simple English. "
+                "Keep only what is written, do not add or invent anything:\n\n"
+                + text)
+        max_tokens = 300 if max_tokens is None else max_tokens
+        temperature = 0.2 if temperature is None else temperature
+    else:
+        system = _EN_SYSTEM_IMAGE
+        user = f"Russian prompt to translate:\n{text}"
+        max_tokens = 600 if max_tokens is None else max_tokens
+        temperature = 0.1 if temperature is None else temperature
+    kwargs = {"max_tokens": max_tokens, "temperature": temperature}
+    if deadline_ts is not None:
+        kwargs["deadline_ts"] = deadline_ts
+    try:
+        raw = (gpt_func or gpt)(system, user, **kwargs)
+    except Exception as e:
+        print(f"  перевод промта на английский не удался "
+              f"({type(e).__name__}: {redact(str(e))[:120]})")
+        return ""
+    return clean_en_prompt(raw)
