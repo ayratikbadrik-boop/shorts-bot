@@ -110,7 +110,10 @@ class TestLockGuards(unittest.TestCase):
         self.assertIn("python -X utf8 scripts/check_lock.py", self.audit)
 
     def test_tests_workflow_keeps_minimal_pins_and_checks_lock(self):
-        self.assertIn('"requests==2.33.0"', TESTS)
+        # Версии тестовых пинов не хардкодятся в workflow: их берёт
+        # scripts/test_requirements.py из requirements.txt.
+        self.assertIn("scripts/test_requirements.py", TESTS)
+        self.assertIn("python -m pip install -r", TESTS)
         self.assertIn("python -X utf8 scripts/check_lock.py", TESTS)
         self.assertNotIn("--require-hashes", TESTS)
 

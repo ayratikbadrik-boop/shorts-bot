@@ -35,8 +35,13 @@ class TestCheckLockRealFiles(unittest.TestCase):
             self.assertTrue(lock_map[name]["hashes"])
 
     def test_pynacl_and_torch_present_in_lock(self):
+        # Версии не хардкодятся: берём текущие пины из requirements.txt,
+        # чтобы бампы Dependabot не роняли тест.
         lock = LOCK_PATH.read_text(encoding="utf-8")
-        errors = check_lock_mod.check_lock("pynacl==1.6.2\ntorch==2.13.0+cpu\n", lock)
+        req_lines = [ln.strip() for ln in REQ_PATH.read_text(encoding="utf-8").splitlines()
+                     if ln.strip().startswith(("pynacl==", "torch=="))]
+        self.assertEqual(len(req_lines), 2)
+        errors = check_lock_mod.check_lock("\n".join(req_lines) + "\n", lock)
         self.assertEqual(errors, [])
 
     def test_cli_returns_zero_on_real_files(self):
