@@ -4,15 +4,12 @@ on:
   workflow_dispatch:
   schedule:
     # GitHub Actions cron работает в UTC (МСК = UTC+3).
-    # По МСК: 09:01, 11:01, 14:01, 16:01, 18:01, 20:01, 22:01 и 00:01 следующего дня.
+    # По МСК: 09:01, 11:01, 14:01, 16:01, 18:01 (5 запусков в день).
     - cron: "1 6 * * *"
     - cron: "1 8 * * *"
     - cron: "1 11 * * *"
     - cron: "1 13 * * *"
     - cron: "1 15 * * *"
-    - cron: "1 17 * * *"
-    - cron: "1 19 * * *"
-    - cron: "1 21 * * *"
 
 permissions:
   contents: read
@@ -28,8 +25,8 @@ jobs:
       contents: read
     # v12: HF-оживление HunyuanVideo 1.5 — 6 сцен × до 300 с/сцена = 30 мин
     # (HF_ANIM_DEADLINE_SEC, дефолт 300). На 12 шагах сцена ~75–90 с,
-    # ролик ~8–9 мин, день из 6 роликов ≈ 50–55 мин GPU при квоте Pro
-    # 40 мин → последние ролики дня уйдут в статику (штатно, без падений).
+    # ролик ~8–9 мин; 5 роликов в день ≈ 40–45 мин GPU при квоте Pro
+    # 40 мин → последний ролик дня может уйти в статику (штатно, без падений).
     timeout-minutes: 180
 
     steps:
@@ -89,6 +86,7 @@ jobs:
           python gs_topics.py --self-test
           python gs_tts.py --self-test
           python gs_hf_animate.py --self-test
+          python gs_hf_image.py --self-test
 
       - name: Unit tests
         run: python -m unittest discover -s tests -v
@@ -175,6 +173,14 @@ jobs:
           # length=61. Переменные ниже — только если нужно переопределить.
           # HF_STEPS / HF_GUIDANCE / HF_DO_REWRITE / HF_SEED / HF_LENGTH /
           # HF_SHIFT — задавать в Variables при необходимости.
+          # Отдельный HF Space для картинок (ZeroGPU) — по умолчанию ВЫКЛЮЧЕН.
+          # Включение: Settings → Variables → USE_HF_IMAGE=on.
+          # HF_IMAGE_SPACE — owner/name Space (по умолчанию официальный
+          # black-forest-labs/FLUX.1-schnell); кадры и обложка идут через
+          # gs_api._flux_safe → gs_hf_image.py, при сбое — откат на ART.
+          USE_HF_IMAGE: ${{ vars.USE_HF_IMAGE || 'off' }}
+          HF_IMAGE_SPACE: ${{ vars.HF_IMAGE_SPACE || 'black-forest-labs/FLUX.1-schnell' }}
+          HF_IMAGE_DEADLINE_SEC: ${{ vars.HF_IMAGE_DEADLINE_SEC || '120' }}
           HF_ANIM_DEADLINE_SEC: ${{ vars.HF_ANIM_DEADLINE_SEC || '300' }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}

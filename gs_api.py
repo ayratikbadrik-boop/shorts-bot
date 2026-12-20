@@ -3,6 +3,11 @@
 # с откатом на Yandex ART). Текстовый LLM-слой вынесен в gs_llm.py,
 # HTTP-ретраи и проверка кредов — в gs_http.py.
 #
+# v15 (2026-12-20): отдельный блок картинок через HF ZeroGPU Space
+#   (gs_hf_image.py). Выключен по умолчанию (USE_HF_IMAGE=off): пока флаг
+#   off, порядок прежний. При USE_HF_IMAGE=on кадры и обложка сначала идут
+#   в Space, при сбое/квоте — штатный откат (HF Inference / Yandex ART).
+#
 # Совместимость: gpt, HF_TOKEN, GEN_BACKEND, HARD_DEADLINE_SEC,
 # check_yandex_credentials (как _check_credentials), post_with_retry
 # по-прежнему доступны как атрибуты gs_api.
@@ -32,6 +37,12 @@ from gs_http import (
 )
 from gs_llm import GEN_BACKEND, HF_TOKEN, gpt
 from gs_redact import redact
+from gs_hf_image import (
+    HFImageQuotaExhausted,
+    HFImageSkipped,
+    generate as _hf_space_generate,
+    hf_image_enabled,
+)
 
 # GEN_BACKEND и HF_TOKEN реэкспортированы из gs_llm: для картинок
 # GEN_BACKEND ("hf" / "yandex") переключает основной путь так же, как раньше.
@@ -200,6 +211,14 @@ def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
 
 # ── HF: картинки ─────────────────────────────────────────────────
 
+def _hf_space_image(full_prompt: str) -> bytes:
+    """Картинка через HF ZeroGPU Space (gs_hf_image.py).
+
+    Включается только USE_HF_IMAGE=on; при off бросает HFImageSkipped.
+    Квота ZeroGPU общая с анимацией (gs_hf_animate.py).
+    """
+    return _hf_space_generate(full_prompt, token=HF_TOKEN)
+
 def _hf_image(full_prompt: str) -> bytes:
     """Картинка через Inference Providers (FLUX.1-schnell, кредиты Pro).
 
@@ -286,6 +305,24 @@ def _flux_safe(
     scene_clean = _sanitize_for_art(scene)
     master_clean = _sanitize_for_art(master)
     style_clean = _sanitize_for_art(style)
+
+    # Отдельный HF Space (ZeroGPU) — выключен по умолчанию.
+    if hf_image_enabled():
+        try:
+            full = _compose_prompt(scene_clean, master_clean, style_clean)
+            data = _hf_space_image(full)
+            print(f"  {label or 'кадр'}: HF Space image OK")
+            return data
+        except HFImageQuotaExhausted as e:
+            print(f"  {label or 'кадр'}: HF Space квота ZeroGPU исчерпана "
+                  f"({redact(str(e))[:120]}) — откат на штатный путь")
+        except HFImageSkipped as e:
+            print(f"  {label or 'кадр'}: HF Space пропущен "
+                  f"({redact(str(e))[:120]}) — штатный путь")
+        except Exception as e:
+            print(f"  {label or 'кадр'}: HF Space не ответил "
+                  f"({type(e).__name__}: {redact(str(e))[:120]}) — "
+                  f"откат на штатный путь")
 
     # HF основной путь (GEN_BACKEND=yandex выключает).
     if GEN_BACKEND != "yandex":
