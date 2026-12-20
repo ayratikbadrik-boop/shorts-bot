@@ -323,6 +323,8 @@ class TestFluxSafeIntegration(unittest.TestCase):
     def test_space_primary_when_enabled(self):
         space_png = _png_bytes(64, 96)
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "_translate_prompt_en",
+                                  return_value="english prompt") as translate, \
                 mock.patch.object(gs_api, "_hf_space_image",
                                   return_value=space_png) as space, \
                 mock.patch.object(gs_api, "_hf_image") as hf, \
@@ -330,12 +332,61 @@ class TestFluxSafeIntegration(unittest.TestCase):
             out = gs_api._flux_safe("кот", "master", "style", label="обложка")
         self.assertEqual(out, space_png)
         space.assert_called_once()
-        self.assertTrue(space.call_args.args[0])
+        self.assertEqual(space.call_args.args[0], "english prompt")
+        translate.assert_called_once()
+        self.assertIn("кот", translate.call_args.args[0])
         hf.assert_not_called()
         ya.assert_not_called()
 
+    def test_translation_failure_skips_space_and_uses_standard_path(self):
+        with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "_translate_prompt_en",
+                                  return_value=""), \
+                mock.patch.object(gs_api, "_hf_space_image") as space, \
+                mock.patch.object(gs_api, "GEN_BACKEND", "yandex"), \
+                mock.patch.object(gs_api, "_yandex_flux",
+                                  return_value=b"art") as ya:
+            out = gs_api._flux_safe("кот", label="кадр 1")
+        self.assertEqual(out, b"art")
+        space.assert_not_called()
+        ya.assert_called_once()
+
+    def test_translation_not_called_when_space_disabled(self):
+        with mock.patch.object(gs_api, "hf_image_enabled", return_value=False), \
+                mock.patch.object(gs_api, "_translate_prompt_en") as translate, \
+                mock.patch.object(gs_api, "GEN_BACKEND", "yandex"), \
+                mock.patch.object(gs_api, "_yandex_flux",
+                                  return_value=b"art"):
+            out = gs_api._flux_safe("кот")
+        self.assertEqual(out, b"art")
+        translate.assert_not_called()
+
+    def test_translate_prompt_en_returns_clean_english(self):
+        with mock.patch.object(
+            gs_api, "gpt",
+            return_value='Translation: "A cat in a sunny room, 3D cartoon style"\n',
+        ) as gpt_mock:
+            out = gs_api._translate_prompt_en("кот в комнате, 3D-мультяшный стиль")
+        self.assertEqual(out, "A cat in a sunny room, 3D cartoon style")
+        args, kwargs = gpt_mock.call_args
+        self.assertIn("FLUX.1", args[0])
+        self.assertIn("кот в комнате", args[1])
+        self.assertEqual(kwargs["temperature"], 0.1)
+
+    def test_translate_prompt_en_rejects_russian_or_empty(self):
+        with mock.patch.object(gs_api, "gpt", return_value="Кот в комнате"):
+            self.assertEqual(gs_api._translate_prompt_en("кот"), "")
+        with mock.patch.object(gs_api, "gpt", return_value="  "):
+            self.assertEqual(gs_api._translate_prompt_en("кот"), "")
+
+    def test_translate_prompt_en_handles_gpt_error(self):
+        with mock.patch.object(gs_api, "gpt", side_effect=RuntimeError("down")):
+            self.assertEqual(gs_api._translate_prompt_en("кот"), "")
+
     def test_space_failure_falls_back_to_existing_flow(self):
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "_translate_prompt_en",
+                                  return_value="english prompt"), \
                 mock.patch.object(gs_api, "_hf_space_image",
                                   side_effect=RuntimeError("timeout")), \
                 mock.patch.object(gs_api, "GEN_BACKEND", "hf"), \
@@ -347,6 +398,8 @@ class TestFluxSafeIntegration(unittest.TestCase):
 
     def test_space_skipped_falls_back_to_existing_flow(self):
         with mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "_translate_prompt_en",
+                                  return_value="english prompt"), \
                 mock.patch.object(gs_api, "_hf_space_image",
                                   side_effect=hi.HFImageSkipped("no token")), \
                 mock.patch.object(gs_api, "GEN_BACKEND", "hf"), \
@@ -371,6 +424,8 @@ class TestFluxSafeIntegration(unittest.TestCase):
                 mock.patch.object(gs_thumbnail.os.path, "getsize",
                                   return_value=1024), \
                 mock.patch.object(gs_api, "hf_image_enabled", return_value=True), \
+                mock.patch.object(gs_api, "_translate_prompt_en",
+                                  return_value="english prompt"), \
                 mock.patch.object(gs_api, "_hf_space_image",
                                   return_value=png) as space, \
                 mock.patch.object(gs_thumbnail, "THUMB_ON", True), \
@@ -380,7 +435,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
                 fallback_image=None)
         self.assertEqual(path, os.path.join(tmp, "thumb_base.jpg"))
         space.assert_called_once()
-        self.assertTrue(space.call_args.args[0])
+        self.assertEqual(space.call_args.args[0], "english prompt")
 
 
 class _FakeHttpResponse:

@@ -176,6 +176,7 @@ jobs:
           # HF_IMAGE_SPACE — owner/name Space (по умолчанию официальный
           # black-forest-labs/FLUX.1-schnell); кадры и обложка идут через
           # gs_api._flux_safe → gs_hf_image.py, при сбое — откат на ART.
+          # В HF Space уходит английский промт (перевод через gpt/gs_llm).
           USE_HF_IMAGE: ${{ vars.USE_HF_IMAGE || 'off' }}
           HF_IMAGE_SPACE: ${{ vars.HF_IMAGE_SPACE || 'black-forest-labs/FLUX.1-schnell' }}
           HF_IMAGE_DEADLINE_SEC: ${{ vars.HF_IMAGE_DEADLINE_SEC || '120' }}

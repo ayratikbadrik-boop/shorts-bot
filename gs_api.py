@@ -209,6 +209,50 @@ def _compose_prompt(scene_prompt: str, master: str, style: str) -> str:
 
 
 
+_EN_PROMPT_SYSTEM = (
+    "You translate prompts for AI image generation. Translate the Russian "
+    "prompt into natural, vivid English suitable for FLUX.1. Preserve every "
+    "visual detail, characters, setting, style, lighting and composition. "
+    "Do not add new details. Keep it as a single comma-separated prompt. "
+    "Reply with the English prompt only, no quotes, labels or explanations."
+)
+
+
+def _translate_prompt_en(prompt: str) -> str:
+    """Переводит русский промт картинки на английский для HF Space (FLUX).
+
+    Используется только для USE_HF_IMAGE=on; путь Yandex ART остаётся
+    на русском. При ошибке перевода или не-английском ответе возвращает
+    пустую строку — тогда HF Space пропускается и срабатывает штатный путь.
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return ""
+    try:
+        out = gpt(
+            _EN_PROMPT_SYSTEM,
+            f"Russian prompt to translate:\n{text}",
+            max_tokens=600,
+            temperature=0.1,
+        )
+    except Exception as e:
+        print(f"  HF Space: перевод промта на английский не удался "
+              f"({type(e).__name__}: {redact(str(e))[:120]})")
+        return ""
+    out = re.sub(r"\s+", " ", (out or "").strip())
+    out = re.sub(
+        r"^(?:here (?:is|are)[^:]{0,80}:|translation:|english(?:\s+prompt)?:)\s*",
+        "", out, flags=re.IGNORECASE,
+    )
+    out = out.strip().strip("\"'«»“”").strip()
+    cyrillic = re.findall(r"[А-Яа-яЁё]", out)
+    if len(out) < 10 or not re.search(r"[A-Za-z]", out) or cyrillic:
+        print("  HF Space: перевод промта на английский пустой или не на "
+              "английском — HF Space пропущен")
+        return ""
+    return out
+
+
 # ── HF: картинки ─────────────────────────────────────────────────
 
 def _hf_space_image(full_prompt: str) -> bytes:
@@ -216,6 +260,7 @@ def _hf_space_image(full_prompt: str) -> bytes:
 
     Включается только USE_HF_IMAGE=on; при off бросает HFImageSkipped.
     Квота ZeroGPU общая с анимацией (gs_hf_animate.py).
+    Промт должен быть на английском (см. _translate_prompt_en).
     """
     return _hf_space_generate(full_prompt, token=HF_TOKEN)
 
@@ -310,7 +355,12 @@ def _flux_safe(
     if hf_image_enabled():
         try:
             full = _compose_prompt(scene_clean, master_clean, style_clean)
-            data = _hf_space_image(full)
+            en_prompt = _translate_prompt_en(full)
+            if not en_prompt:
+                raise HFImageSkipped(
+                    "не удалось перевести промт на английский")
+            print(f"  {label or 'кадр'}: HF Space промт (EN): {en_prompt}")
+            data = _hf_space_image(en_prompt)
             print(f"  {label or 'кадр'}: HF Space image OK")
             return data
         except HFImageQuotaExhausted as e:
