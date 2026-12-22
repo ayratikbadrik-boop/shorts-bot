@@ -76,7 +76,6 @@ shorts_bot/                пакет подсистем:
   content/                 LLM-текст, сценарий, выбор темы, TTS, стили + prompts/styles.json (5 + ресурс)
   publish/                 публикация в Telegram/YouTube/VK и уведомления (5)
   qa/                      контроль качества ролика (1)
-gs_*.py                    тонкие shim-модули обратной совместимости старых импортов (код в shorts_bot/)
 tests/                     unittest-набор (44 файла + заглушки); ~1150 тестов
 scripts/                   служебные скрипты CI (lock-файлы, проверка requirements)
 docs/                      метрики, отчёт о проверке, ADR
@@ -98,11 +97,11 @@ state.json, used_topics.txt  состояние публикаций и журн
 | Публикация | `shorts_bot/publish` | `gs_publish.py`, `gs_publish_tg.py`, `gs_publish_youtube.py`, `gs_publish_stage.py`, `gs_notify.py` |
 | QA | `shorts_bot/qa` | `gs_qa.py` |
 
-Старые плоские импорты (`import gs_clips`, `from gs_api import ...`) и запуск
-`python gs_topics.py --self-test` продолжают работать: shim-модули в корне подменяют
-себя настоящим модулем пакета (`sys.modules[__name__]`) либо запускают его через
-`runpy.run_module`. Это переходный слой для обратной совместимости; новый код и
-тесты импортируют напрямую из `shorts_bot`.
+Весь код подсистем находится в пакете `shorts_bot`; старые плоские модули `gs_*.py`
+из корня репозитория удалены. Импортируйте пакетные модули
+(`from shorts_bot.<пакет> import gs_<модуль>` или
+`from shorts_bot.<пакет>.gs_<модуль> import ...`) и запускайте их как
+`python -m shorts_bot.<пакет>.gs_<модуль> ...`. Точка входа — `python generate_short.py`.
 
 ### Оживление кадров: параллельный режим
 

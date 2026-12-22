@@ -134,12 +134,10 @@ docs/verification.md).
   Точка входа `generate_short.py` осталась в корне. Импорты кода переведены на пакетные
   пути (129 замен в 33 файлах), динамические имена модулей в `gs_stage_policy` — на
   `shorts_bot.*` (`importlib.import_module`).
-- **Обратная совместимость.** В корне оставлены 44 тонких shim-модуля `gs_*.py`: при
-  импорте подменяют себя модулем пакета (`sys.modules[__name__]`), при запуске скриптом
-  вызывают `runpy.run_module(..., run_name="__main__")`. Старые импорты мигрируют на новый
-  код без дублирования модулей (один объект), поэтому атрибутные патчи и
-  `python gs_topics.py --self-test` работают и через shim. Это переходный слой;
-  основной код и тесты используют `shorts_bot`.
+- **Обратная совместимость (на этапе 2).** Тогда в корне были оставлены 44 тонких shim-модуля
+  `gs_*.py`: при импорте они подменяли себя модулем пакета (`sys.modules[__name__]`), при запуске
+  скриптом вызывали `runpy.run_module(..., run_name="__main__")`. На этапе 3 (раздел 9) этот
+  переходный слой удалён — основной код и тесты уже используют `shorts_bot`.
 - **Тесты.** 41 файл: 86 импортов, 73 строковые цели `mock.patch`, 3 subprocess-строки,
   `test_gs_refactor` (пакетные модули через `importlib.import_module`), ожидание self-test
   в `test_gs_hf_image`. `test_hf_common_refactor` проверяет лист пакетных импортов по
@@ -166,3 +164,36 @@ docs/verification.md).
 генерации/оживление, сетевые вызовы, публикации и реальный запуск GitHub Actions не
 выполнялись. Разделы 1–7 — исторические результаты волн на 20.12.2026 (857, 981 и 1031
 тест соответственно), они не пересчитывались.
+
+## 9. Очистка корня репозитория (22.12.2026)
+
+Ветка `chore/clean-root` (от `origin/main` = `b51367b`): удалены все 44 корневых shim-модуля
+`gs_*.py` — после этапа 2 они оставались в корне только для обратной совместимости и не
+содержали собственной логики. В корне остались:
+
+- каталоги `.github/`, `docs/`, `scripts/`, `shorts_bot/`, `tests/`;
+- точка входа `generate_short.py`;
+- стандартные файлы проекта: `README.md`, `ROADMAP.md`, `pyproject.toml`, `requirements.txt`,
+  `requirements.lock`, `.env.example`, `.gitignore`, `.gitattributes`;
+- рабочие данные бота: `state.json`, `used_topics.txt` (их коммитит job `save-state`).
+
+Весь код — в `shorts_bot/` по подпакетам; импорт и запуск модулей — только через пакет
+(`from shorts_bot.<пакет> import gs_<модуль>`, `python -m shorts_bot.<пакет>.gs_<модуль>`).
+Запуск `python generate_short.py` сохранён. Плоские `import gs_*` и `python gs_*.py` больше
+не поддерживаются: от переходного слоя сознательно отказались ради чистого репозитория.
+`README.md` и `ROADMAP.md` обновлены (упоминания shim-модулей убраны). CI, тесты и
+`pyproject.toml` правок не потребовали — после этапа 2 они уже использовали пакетные пути.
+
+### Результаты проверок
+
+| Команда (в `.worktrees/repo-structure`) | Результат |
+|---|---|
+| `python -X utf8 -m unittest discover -s tests -v` | `Ran 1155 tests`, `OK (skipped=23)` |
+| `python -m ruff check .` | `All checks passed!` |
+| `python -m mypy` | `Success: no issues found in 36 source files` |
+| `python -X utf8 scripts/check_lock.py` | `OK: requirements.lock актуален: 25 пинов … записей в lock 86` |
+| `python -X utf8 -m shorts_bot.infra.gs_topics --self-test` | `gs_topics blacklist self-test: 74/74 OK` |
+| `python -X utf8 generate_short.py --help` | справка точки входа, код возврата 0 |
+
+Живые генерации/оживление, сетевые вызовы и публикации не выполнялись. Изменения
+опубликованы в `main` (fast-forward, без отдельной ветки на GitHub).
