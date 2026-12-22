@@ -12,10 +12,11 @@ extend-exclude = [".sync-repo"]
 select = ["E4", "E7", "E9", "F", "B"]
 
 # E402 (module-level import not at top of file) is intentional in
-# generate_short.py: gs_dotenv.load_env_file() must run before modules that
-# read environment variables at import time.
+# shorts_bot/pipeline.py: gs_dotenv.load_env_file() must run before modules
+# that read environment variables at import time. Корневой generate_short.py —
+# тонкая точка входа без таких импортов, исключение ему не нужно.
 [tool.ruff.lint.per-file-ignores]
-"generate_short.py" = ["E402"]
+"shorts_bot/pipeline.py" = ["E402"]
 
 [tool.mypy]
 # Постепенная типизация: mypy в CI проверяет явно перечисленные модули.
@@ -27,7 +28,7 @@ disallow_untyped_defs = false
 ignore_missing_imports = true
 # follow_imports = "silent": импортируемые модули вне списка files тоже
 # разбираются для типов, но их ошибки не выводятся — иначе проверка
-# «листовых» модулей затягивала бы generate_short.py и т.п.
+# «листовых» модулей затягивала бы shorts_bot/pipeline.py и т.п.
 follow_imports = "silent"
 # Набор модулей для проверки: leaf- и близкие к ним модули без циклических
 # зависимостей. Расширять список по мере типизации (см. ROADMAP, Фаза 4).
@@ -68,4 +69,5 @@ files = [
     "shorts_bot/media/gs_thumbnail.py",
     "shorts_bot/media/gs_utils.py",
     "shorts_bot/publish/gs_notify.py",
+    "shorts_bot/pipeline.py",
 ]

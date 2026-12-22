@@ -28,7 +28,7 @@ from shorts_bot.infra import gs_settings
 TRUE_VALUES = ("1", "on", "yes", "true")
 FALSE_VALUES = ("0", "off", "no", "false")
 
-# Площадки, которые реально публикуются (generate_short._plan_platforms).
+# Площадки, которые реально публикуются (shorts_bot.pipeline._plan_platforms).
 SUPPORTED_PLATFORMS = ("vk", "telegram", "youtube")
 # Служебная площадка VK Клипов: включается отдельно (VK_USER_TOKEN), в PLATFORMS
 # не документирована, но код её понимает — поэтому только предупреждение.

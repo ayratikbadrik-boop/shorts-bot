@@ -53,7 +53,7 @@ YANDEX_VOICE_EN2 = _clean_env("YANDEX_VOICE_EN2") or "john"
 SILERO_SPEAKER = _clean_env("SILERO_SPEAKER") or "eugene"
 SILERO_SPEAKER2 = _clean_env("SILERO_SPEAKER2") or "xenia"
 
-# EN_YOUTUBE используется только в generate_short.py (гейт EN-версии).
+# EN_YOUTUBE используется только в shorts_bot.pipeline (гейт EN-версии).
 # Дефолт "off" — YouTube получает русскую версию (short_ru.mp4).
 # "on" — делать отдельную EN-версию для YouTube (если все токены на месте).
 EN_YOUTUBE = _flag("EN_YOUTUBE", "off")
@@ -106,7 +106,7 @@ YT_MADE_FOR_KIDS = _flag("YT_MADE_FOR_KIDS", "off")
 HF_I2V_SPACE = _clean_env("HF_I2V_SPACE")
 
 # USE_KAGGLE: трёхзначный переключатель Kaggle-fallback (оживление через
-# Kaggle GPU). Фактическое решение принимает generate_short._animate_batch,
+# Kaggle GPU). Фактическое решение принимает shorts_bot.pipeline._animate_batch,
 # читая сырое значение USE_KAGGLE в момент вызова:
 #   off/0/false/no     — Kaggle запрещён полностью (даже при наличии секретов);
 #   on/1/true/yes      — Kaggle разрешён, если заданы KAGGLE_USERNAME и KAGGLE_KEY;

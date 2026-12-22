@@ -21,7 +21,7 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 
 install_moviepy_stub()
 
-import generate_short  # noqa: E402
+from shorts_bot import pipeline as generate_short  # noqa: E402
 from shorts_bot.infra import gs_run_summary  # noqa: E402
 from shorts_bot.content import gs_script  # noqa: E402
 from shorts_bot.infra import gs_state  # noqa: E402

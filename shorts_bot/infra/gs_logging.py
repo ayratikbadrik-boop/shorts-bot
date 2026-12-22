@@ -13,7 +13,7 @@ def _setup_logging():
     Reserved RAM, py.warnings) — отфильтрован. В файл run.log всё
     пишется как есть (на случай разбора).
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     for noisy in (
         "moviepy", "PIL", "urllib3", "requests", "still_motion",
         "proglog", "imageio", "matplotlib", "httpx", "gradio_client",
@@ -58,5 +58,5 @@ class _RedactingFormatter(logging.Formatter):
     """Маскирует секреты, включая traceback в exc_text."""
 
     def format(self, record):
-        import generate_short as gs
+        import shorts_bot.pipeline as gs
         return gs.redact(super().format(record))

@@ -55,7 +55,7 @@ def upload_youtube(path, title, desc, tags_str="", lang="ru", thumb_path=None):
     # лимит YouTube (~10 видео/сутки для неверифицированных каналов, или
     # исчерпанная дневная квота API). Раньше это падало с HttpError 400,
     # попадало в failures и давало «частичный успех» в логе. Теперь
-    # превращаем в PublishSkipped — _try_publish в generate_short.py
+    # превращаем в PublishSkipped — _try_publish в shorts_bot/pipeline.py
     # трактует его как «пропущено, не ошибка». Ролик всё равно выйдет
     # в VK/Telegram, а job останется зелёным.
     try:

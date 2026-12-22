@@ -12,7 +12,7 @@ def _upscale_anim(paths):
     Замена на месте (os.replace), любые ошибки возвращают исходный путь —
     апскейл не может уронить прогон.
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     if not gs.env_bool("ANIM_UPSCALE", True):
         return paths
     try:
@@ -81,7 +81,7 @@ def _kaggle_policy(use_hf):
       * on/1/true/yes   — разрешён, только если есть KAGGLE_USERNAME+KEY;
       * не задано/пусто — авто: fallback допустим лишь если use_hf и секреты.
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     raw = (gs.gs_settings.get_raw("USE_KAGGLE") or "").strip().lower()
     creds = bool(
         (gs.gs_settings.get_secret("KAGGLE_USERNAME") or "").strip()
@@ -96,7 +96,7 @@ def _kaggle_policy(use_hf):
 
 def _kaggle_mode_label():
     """Подпись для баннера: on / off / auto (сырой USE_KAGGLE)."""
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     raw = (gs.gs_settings.get_raw("USE_KAGGLE") or "").strip().lower()
     if raw in ("off", "0", "false", "no"):
         return "off"
@@ -107,7 +107,7 @@ def _kaggle_mode_label():
 
 def _accepts_deadline(fn) -> bool:
     """Принимает ли функция keyword deadline_ts (или **kwargs)."""
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     try:
         params = gs.inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -127,7 +127,7 @@ def _animate_batch(items, tmp, t_pipeline, *, deadline_ts=None):
     вовсе: дедлайн остаётся привязан к старту пайплайна, и потраченное на
     анимацию время не сдвигает лимит для следующих стадий.
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     if not items:
         return None, t_pipeline
 

@@ -658,7 +658,7 @@ def build_anim_clip(anim_path, text, tmp, source_clip, hook_text=None, cap_index
     timing-json. Без него батч-оживление нескольких сцен в одном tmp_ru
     писало бы в одни и те же файлы и затирало друг друга.
 
-    is_last пробрасывается из generate_short.py, чтобы на оживлённой
+    is_last пробрасывается из shorts_bot/pipeline.py, чтобы на оживлённой
     последней сцене не терять CTA-плашку (паритет с make_clip).
 
     source_clip.duration теперь равен реальной озвучке + хвост (из

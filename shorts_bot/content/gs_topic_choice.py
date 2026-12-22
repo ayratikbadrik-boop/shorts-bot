@@ -46,14 +46,14 @@ _BANNED_STARTS = (
 
 
 def _is_template_topic(topic: str) -> bool:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     t = (topic or "").strip().lower().replace("ё", "е")
     t = gs.re.sub(r'^[«"\'\s]+', "", t)
     return any(t.startswith(b) for b in gs._BANNED_STARTS)
 
 
 def _choose_topic(used, holiday):
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     if holiday:
         print(
             f"Праздничное окно: {holiday['name']} ({holiday['date']}, через "

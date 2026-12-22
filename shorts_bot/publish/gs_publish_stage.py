@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from generate_short import _PlatformPlan, _RunState
+    from shorts_bot.pipeline import _PlatformPlan, _RunState
 
 
 MANIFEST_VIDEO_RU = "short_ru.mp4"
@@ -21,7 +21,7 @@ def _persist_thumb(run_dir_path: str, src, stem: str) -> str | None:
     только на постоянную копию в папке прогона. Возвращает имя файла
     относительно run dir (или None, если обложки нет/не скопировалась).
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     if not src:
         return None
     src = str(src)
@@ -47,7 +47,7 @@ def _build_manifest(st: _RunState, plan: _PlatformPlan, *,
     Всё, что нужно публикации (заголовки/описания/теги/файлы/флаги целей),
     берётся отсюда, а не из текущих env повторного запуска.
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     en_built = bool(st.youtube_ready and st.yt_lang == "en")
     yt_video = gs.os.path.basename(st.yt_video) if st.yt_video else None
     return {
@@ -91,7 +91,7 @@ def _build_manifest(st: _RunState, plan: _PlatformPlan, *,
 
 def _write_run_manifest(st: _RunState, plan: _PlatformPlan) -> str | None:
     """Записать runs/<run_id>/manifest.json + постоянные копии обложек."""
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     try:
         rd = str(gs.run_dir(st.run_id))
         thumb_ru = gs._persist_thumb(rd, st.thumb_ru, "thumb_ru")
@@ -110,7 +110,7 @@ def _write_run_manifest(st: _RunState, plan: _PlatformPlan) -> str | None:
 
 def _planned_publish_keys(st: _RunState, plan: _PlatformPlan) -> list:
     """Ключи площадок (как в gs_state), которые прогон намерен опубликовать."""
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     keys = []
     if st.youtube_ready:
         keys.append("youtube_en" if st.yt_lang == "en" else "youtube")
@@ -128,7 +128,7 @@ def _planned_publish_keys(st: _RunState, plan: _PlatformPlan) -> list:
 
 def _print_publish_plan(st: _RunState, plan: _PlatformPlan) -> None:
     """План публикации для `--stage publish --dry-run` (без сети и записи)."""
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     print(f"[dry-run] план публикации run {st.run_id} «{st.topic}»:")
     yt_key = "youtube_en" if st.yt_lang == "en" else "youtube"
     if st.youtube_ready:
@@ -174,7 +174,7 @@ def _print_publish_plan(st: _RunState, plan: _PlatformPlan) -> None:
 
 
 def _rel_in_run_dir(run_dir_path: str, rel) -> str | None:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     if not rel:
         return None
     rel = str(rel)
@@ -185,7 +185,7 @@ def _rel_in_run_dir(run_dir_path: str, rel) -> str | None:
 
 def _plan_from_manifest(manifest: dict) -> _PlatformPlan:
     """Цели публикации из манифеста (не из текущих env)."""
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     targets = manifest.get("targets") or {}
     return gs._PlatformPlan(
         yt_env=bool(targets.get("yt_upload", False)),
@@ -201,7 +201,7 @@ def _state_from_manifest(manifest: dict, run_dir_path: str, *,
                          dry_run: bool = False, started_at: str = "",
                          started_mono: float = 0.0) -> _RunState:
     """_RunState для publish-only строго из манифеста (пути — от run dir)."""
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     yt = manifest.get("youtube") or {}
     videos = manifest.get("videos") or {}
     thumbs = manifest.get("thumbs") or {}

@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """CLI генератора shorts-bot: разбор аргументов, --help, --check-config.
 
-Модуль не импортирует generate_short (и его тяжёлые зависимости): парсер и
-проверка конфигурации доступны отдельно. Запуск генератора выполняется через
-переданный runner (generate_short.main) или отложенным импортом.
+Модуль не импортирует ``shorts_bot.pipeline`` (и его тяжёлые зависимости):
+парсер и проверка конфигурации доступны отдельно. Запуск генератора
+выполняется через переданный runner (``shorts_bot.pipeline.main``) или
+отложенным импортом только для реального запуска.
 """
 from __future__ import annotations
 
@@ -93,12 +94,12 @@ def run_config_check(env=None, stream=None) -> int:
 
 
 def main(argv=None, *, runner=None) -> int:
-    """Точка входа CLI. runner — функция запуска генератора (generate_short.main)."""
+    """Точка входа CLI. runner — функция запуска генератора (shorts_bot.pipeline.main)."""
     args = build_parser().parse_args(argv)
     if args.check_config:
         return run_config_check()
     if runner is None:
-        from generate_short import main as runner
+        from shorts_bot.pipeline import main as runner
     return runner(
         dry_run=args.dry_run,
         stage=args.stage,

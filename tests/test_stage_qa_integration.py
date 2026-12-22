@@ -18,7 +18,7 @@ if _ROOT not in sys.path:
 from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
-import generate_short  # noqa: E402
+from shorts_bot import pipeline as generate_short  # noqa: E402
 from shorts_bot.qa import gs_qa  # noqa: E402
 from shorts_bot.infra import gs_run_summary  # noqa: E402
 
@@ -231,7 +231,7 @@ class TestRunSummaryQa(unittest.TestCase):
         self.assertEqual(s["qa"], {})
 
     def test_early_exit_has_empty_qa(self):
-        with mock.patch("generate_short._utc_iso", return_value="T"):
+        with mock.patch("shorts_bot.pipeline._utc_iso", return_value="T"):
             s = gs_run_summary._early_exit_summary(
                 "r1", "Тема", status="failed", exit_code=1, stage="script",
                 started_at="", started_mono=0.0)

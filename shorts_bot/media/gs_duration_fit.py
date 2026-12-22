@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from generate_short import _RunState
+    from shorts_bot.pipeline import _RunState
 
 
 _FIT_MIN_WORDS = 5
@@ -26,7 +26,7 @@ def _fit_clips_duration(st: _RunState, clips, scenes, tmp, lang="ru"):
     и повторяет проверку. Голос не обрезается. Если подогнать не удалось —
     понятная ошибка, а не обрезанный ролик.
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     if not clips or not scenes or len(clips) != len(scenes) or gs.MAX_TOTAL_SEC <= 0:
         return clips
     limit = float(gs.MAX_TOTAL_SEC)

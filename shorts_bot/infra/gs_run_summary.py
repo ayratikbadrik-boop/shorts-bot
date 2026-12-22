@@ -5,11 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from generate_short import _RunState
+    from shorts_bot.pipeline import _RunState
 
 
 def _utc_iso() -> str:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     return gs.datetime.now(gs.timezone.utc).isoformat(timespec="seconds")
 
 
@@ -22,7 +22,7 @@ _PLATFORM_BY_NAME = {
 
 
 def _report_result(st: _RunState) -> int:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     if st.crashed or not st.published_any:
         gs.log.error("успешных публикаций нет: failures=%s", st.failures)
         title = "ПУБЛИКАЦИЙ НЕТ"
@@ -121,7 +121,7 @@ def _report_result(st: _RunState) -> int:
 
 
 def _video_duration_sec(clips) -> float | None:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     try:
         durs = [float(getattr(c, "duration", 0.0) or 0.0)
                 for c in (clips or [])]
@@ -133,7 +133,7 @@ def _video_duration_sec(clips) -> float | None:
 
 
 def _platform_summary(st: _RunState) -> list:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     names_by_key = {v: k for k, v in gs._PLATFORM_BY_NAME.items()}
     manual = set(st.manual_publications or [])
     ambiguous = set(st.ambiguous_publications or [])
@@ -231,7 +231,7 @@ def _early_exit_summary(run_id: str, topic: str, *, status: str,
                         retries: dict | None = None,
                         timings: dict | None = None,
                         style: dict | None = None) -> dict:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     return {
         "run_id": run_id,
         "topic": topic,
@@ -262,7 +262,7 @@ def _early_exit_summary(run_id: str, topic: str, *, status: str,
 
 def _build_run_summary(st: _RunState, *, status: str, exit_code: int,
                        error: str | None = None) -> dict:
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     stage_durations = dict(st.stage_timings or {})
     if st.stage_started and st.current_stage:
         stage_durations[st.current_stage] = round(
@@ -304,7 +304,7 @@ def _write_run_summary(summary: dict) -> None:
     Ошибка записи сводки не должна ронять прогон: печатаем предупреждение.
     Путь: env RUN_SUMMARY_PATH или run_summary.json в cwd.
     """
-    import generate_short as gs
+    import shorts_bot.pipeline as gs
     path = gs.gs_settings.get_raw("RUN_SUMMARY_PATH")
     if path is None:
         path = "run_summary.json"

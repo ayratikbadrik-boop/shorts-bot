@@ -29,7 +29,7 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 
 install_moviepy_stub()
 
-import generate_short  # noqa: E402
+from shorts_bot import pipeline as generate_short  # noqa: E402
 from shorts_bot.hf import gs_hf_animate  # noqa: E402
 
 _VIDEO_REF = {"url": "https://example.invalid/v.mp4"}
