@@ -31,6 +31,8 @@
 ошибки (OSError/TimeoutError/httpx/requests): LLM-вызовы платные и долгие,
 повтор на любую RuntimeError от Yandex API — двойная оплата.
 """
+import importlib
+
 from shorts_bot.infra import gs_settings
 
 STAGES = ("script", "images", "animate", "tts", "render_ru", "render_en", "publish")
@@ -124,7 +126,7 @@ def _import_exception_types(spec):
     types_ = []
     for mod_name, names in spec:
         try:
-            mod = __import__(mod_name)
+            mod = importlib.import_module(mod_name)
         except Exception:
             continue
         for n in names:
@@ -139,11 +141,11 @@ def _budget_types():
     global _BUDGET_TYPES
     if _BUDGET_TYPES is None:
         _BUDGET_TYPES = _import_exception_types((
-            ("gs_gradio_client", ("HFQuotaExhausted",)),
-            ("gs_hf_image", ("HFImageQuotaExhausted", "HFImageSkipped")),
-            ("gs_hf_animate", ("HFAnimSkipped",)),
-            ("gs_kaggle", ("KaggleSkipped",)),
-            ("gs_publish", ("PublishSkipped", "VkAmbiguous")),
+            ("shorts_bot.hf.gs_gradio_client", ("HFQuotaExhausted",)),
+            ("shorts_bot.hf.gs_hf_image", ("HFImageQuotaExhausted", "HFImageSkipped")),
+            ("shorts_bot.hf.gs_hf_animate", ("HFAnimSkipped",)),
+            ("shorts_bot.media.gs_kaggle", ("KaggleSkipped",)),
+            ("shorts_bot.publish.gs_publish", ("PublishSkipped", "VkAmbiguous")),
         ))
     return _BUDGET_TYPES
 
