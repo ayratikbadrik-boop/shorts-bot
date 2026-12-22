@@ -191,6 +191,7 @@ jobs:
           HF_IMAGE_SPACE: ${{ vars.HF_IMAGE_SPACE || 'black-forest-labs/FLUX.1-schnell' }}
           HF_IMAGE_DEADLINE_SEC: ${{ vars.HF_IMAGE_DEADLINE_SEC || '120' }}
           HF_ANIM_DEADLINE_SEC: ${{ vars.HF_ANIM_DEADLINE_SEC || '300' }}
+          HF_ANIM_PARALLEL: ${{ vars.HF_ANIM_PARALLEL || '2' }}
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_KERNEL_SLUG: ${{ vars.KAGGLE_KERNEL_SLUG || 'shorts-i2v-runner' }}
