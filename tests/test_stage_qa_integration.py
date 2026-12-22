@@ -19,8 +19,8 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-import gs_qa  # noqa: E402
-import gs_run_summary  # noqa: E402
+from shorts_bot.qa import gs_qa  # noqa: E402
+from shorts_bot.infra import gs_run_summary  # noqa: E402
 
 
 def _report(ok=True, issues=None):
@@ -179,7 +179,7 @@ class TestQaCaptions(unittest.TestCase):
             caps = generate_short._qa_captions(
                 td, [SimpleNamespace(duration=d) for d in durs], len(durs))
         self.assertIsNotNone(caps)
-        import gs_render
+        from shorts_bot.media import gs_render
         base = gs_render.base_timeline_seconds(durs)
         self.assertAlmostEqual(base, 40.95, places=3)
         self.assertAlmostEqual(caps[10]["start"], 35.05, places=3)

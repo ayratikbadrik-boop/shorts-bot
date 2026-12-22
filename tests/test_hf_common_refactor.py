@@ -11,10 +11,10 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import gs_gradio_client  # noqa: E402
-import gs_hf_animate as anim  # noqa: E402
-import gs_hf_common as common  # noqa: E402
-import gs_hf_image as hi  # noqa: E402
+from shorts_bot.hf import gs_gradio_client  # noqa: E402
+from shorts_bot.hf import gs_hf_animate as anim  # noqa: E402
+from shorts_bot.hf import gs_hf_common as common  # noqa: E402
+from shorts_bot.hf import gs_hf_image as hi  # noqa: E402
 
 
 class TestRefactorStructure(unittest.TestCase):

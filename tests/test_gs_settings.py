@@ -5,9 +5,9 @@ import os
 import unittest
 from unittest import mock
 
-import gs_config
-import gs_env
-import gs_settings
+from shorts_bot.infra import gs_config
+from shorts_bot.infra import gs_env
+from shorts_bot.infra import gs_settings
 
 
 class GsSettingsTest(unittest.TestCase):
@@ -121,7 +121,7 @@ class GsSettingsTest(unittest.TestCase):
 
 class GsEnvFacadeTest(unittest.TestCase):
     def test_facade_imports(self):
-        from gs_env import clean_env, env_bool, env_float, env_int  # noqa: F401
+        from shorts_bot.infra.gs_env import clean_env, env_bool, env_float, env_int  # noqa: F401
         self.assertTrue(callable(clean_env) and callable(env_bool)
                         and callable(env_float) and callable(env_int))
 

@@ -5,7 +5,7 @@ import unittest
 
 from PIL import Image
 
-from gs_imaging import cover_crop
+from shorts_bot.media.gs_imaging import cover_crop
 
 
 class TestCoverCrop(unittest.TestCase):

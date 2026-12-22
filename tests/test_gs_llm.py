@@ -13,7 +13,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-import gs_llm  # noqa: E402
+from shorts_bot.content import gs_llm  # noqa: E402
 
 
 class _Resp:
@@ -599,8 +599,8 @@ class TestYandexGpt(unittest.TestCase):
 
 class TestApiCompat(unittest.TestCase):
     def test_reexports(self):
-        import gs_api
-        import gs_http
+        from shorts_bot.media import gs_api
+        from shorts_bot.infra import gs_http
         self.assertIs(gs_api.gpt, gs_llm.gpt)
         self.assertEqual(gs_api.HF_TOKEN, gs_llm.HF_TOKEN)
         self.assertEqual(gs_api.GEN_BACKEND, gs_llm.GEN_BACKEND)
@@ -612,7 +612,7 @@ class TestApiCompat(unittest.TestCase):
             self.assertTrue(callable(getattr(gs_api, name)), name)
 
     def test_yandex_flux_uses_post_with_retry(self):
-        import gs_api
+        from shorts_bot.media import gs_api
         with mock.patch.object(gs_api, "post_with_retry", return_value=b"img") as post, \
              mock.patch.object(gs_api, "_compose_prompt", return_value="full prompt") as compose:
             out = gs_api._yandex_flux("scene", "master", "style")
@@ -630,7 +630,7 @@ class TestApiCompat(unittest.TestCase):
     def test_gs_api_imports_without_moviepy_or_torch(self):
         code = (
             "import sys\n"
-            "import gs_api\n"
+            "from shorts_bot.media import gs_api\n"
             "assert 'moviepy' not in sys.modules, 'moviepy imported'\n"
             "assert 'torch' not in sys.modules, 'torch imported'\n"
             "print('IMPORT_OK')\n"

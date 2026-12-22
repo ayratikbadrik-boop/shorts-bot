@@ -18,8 +18,8 @@ if str(_ROOT) not in sys.path:
 from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
-import gs_api  # noqa: E402
-import gs_hf_image as hi  # noqa: E402
+from shorts_bot.media import gs_api  # noqa: E402
+from shorts_bot.hf import gs_hf_image as hi  # noqa: E402
 
 
 def _png_bytes(w=64, h=64, color=(10, 20, 30)) -> bytes:
@@ -432,7 +432,7 @@ class TestFluxSafeIntegration(unittest.TestCase):
         hf.assert_called_once()
 
     def test_cover_make_thumbnail_uses_space(self):
-        import gs_thumbnail
+        from shorts_bot.media import gs_thumbnail
         png = _png_bytes(768, 1344)
         fake_im = Image.new("RGB", (768, 1344), (10, 20, 30))
         fake_cm = mock.MagicMock()

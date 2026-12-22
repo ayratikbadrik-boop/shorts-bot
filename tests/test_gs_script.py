@@ -11,7 +11,7 @@ if _ROOT not in sys.path:
 from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
-import gs_script  # noqa: E402
+from shorts_bot.content import gs_script  # noqa: E402
 
 
 class TestWordBudget(unittest.TestCase):
@@ -27,18 +27,18 @@ class TestWordBudget(unittest.TestCase):
     def test_budget_from_speed(self):
         # (MAX_TOTAL_SEC - 6.5) * скорость, кламп 70..120
         expected_hi = max(70, min(120, int((gs_script.MAX_TOTAL_SEC - 6.5) * 2.0)))
-        with mock.patch("gs_tts.tts_words_per_sec", return_value=2.0):
+        with mock.patch("shorts_bot.content.gs_tts.tts_words_per_sec", return_value=2.0):
             lo, hi = gs_script.words_budget("ru")
         self.assertEqual(lo, 70)
         self.assertEqual(hi, expected_hi)
 
     def test_budget_clamps_low_and_high(self):
-        with mock.patch("gs_tts.tts_words_per_sec", return_value=0.1):
+        with mock.patch("shorts_bot.content.gs_tts.tts_words_per_sec", return_value=0.1):
             self.assertEqual(gs_script.words_budget("ru"), (70, 70))
-        with mock.patch("gs_tts.tts_words_per_sec", return_value=50.0):
+        with mock.patch("shorts_bot.content.gs_tts.tts_words_per_sec", return_value=50.0):
             self.assertEqual(gs_script.words_budget("ru"), (70, 120))
         # отрицательная/мусорная скорость → дефолт
-        with mock.patch("gs_tts.tts_words_per_sec", return_value=-1):
+        with mock.patch("shorts_bot.content.gs_tts.tts_words_per_sec", return_value=-1):
             self.assertEqual(gs_script.words_budget("ru"),
                              gs_script.TOTAL_WORDS_BUDGET)
 
@@ -57,7 +57,7 @@ class TestWordBudget(unittest.TestCase):
 
     def test_budget_uses_recorded_speed(self):
         import tempfile
-        import gs_tts
+        from shorts_bot.content import gs_tts
         with tempfile.TemporaryDirectory() as td:
             old_file = os.environ.pop("TTS_SPEED_FILE", None)
             try:

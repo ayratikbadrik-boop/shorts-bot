@@ -15,8 +15,8 @@ if _ROOT not in sys.path:
 from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
-import gs_cache  # noqa: E402
-import gs_run_summary  # noqa: E402
+from shorts_bot.infra import gs_cache  # noqa: E402
+from shorts_bot.infra import gs_run_summary  # noqa: E402
 
 
 def _st(**kw):

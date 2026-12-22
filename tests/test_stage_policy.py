@@ -18,7 +18,7 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-import gs_stage_policy as policy  # noqa: E402
+from shorts_bot.infra import gs_stage_policy as policy  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -149,17 +149,17 @@ class TestIsRetryable(unittest.TestCase):
         self.assertFalse(policy.is_retryable(
             RuntimeError("SSE-поток превысил дедлайн"), "animate"))
         try:
-            from gs_gradio_client import HFQuotaExhausted
+            from shorts_bot.hf.gs_gradio_client import HFQuotaExhausted
         except Exception:  # pragma: no cover
             HFQuotaExhausted = None
         if HFQuotaExhausted is not None:
             self.assertFalse(policy.is_retryable(HFQuotaExhausted("quota"), "animate"))
 
     def test_skip_and_publish_exceptions_not_retryable(self):
-        from gs_publish import PublishSkipped, VkAmbiguous
-        from gs_hf_image import HFImageSkipped
-        from gs_hf_animate import HFAnimSkipped
-        from gs_kaggle import KaggleSkipped
+        from shorts_bot.publish.gs_publish import PublishSkipped, VkAmbiguous
+        from shorts_bot.hf.gs_hf_image import HFImageSkipped
+        from shorts_bot.hf.gs_hf_animate import HFAnimSkipped
+        from shorts_bot.media.gs_kaggle import KaggleSkipped
         for exc in (PublishSkipped("x"), VkAmbiguous("x"), HFImageSkipped("x"),
                     HFAnimSkipped("x"), KaggleSkipped("x")):
             self.assertFalse(policy.is_retryable(exc, "images"), repr(exc))

@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import gs_config
-import gs_styles
+from shorts_bot.infra import gs_config
+from shorts_bot.content import gs_styles
 
 EXPECTED_IDS = [
     "pixar-3d", "soft-2d", "flat-2d", "cinematic-3d",

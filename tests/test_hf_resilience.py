@@ -16,11 +16,11 @@ if _ROOT not in sys.path:
 from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
-import gs_api  # noqa: E402
-import gs_hf_animate  # noqa: E402
-import gs_hf_image as hi  # noqa: E402
-import gs_http  # noqa: E402
-import gs_llm  # noqa: E402
+from shorts_bot.media import gs_api  # noqa: E402
+from shorts_bot.hf import gs_hf_animate  # noqa: E402
+from shorts_bot.hf import gs_hf_image as hi  # noqa: E402
+from shorts_bot.infra import gs_http  # noqa: E402
+from shorts_bot.content import gs_llm  # noqa: E402
 
 
 def _resp(payload):
@@ -444,7 +444,7 @@ class TestSpaceOrderAndPreference(unittest.TestCase):
         hi.reset_hf_image_state()
 
     def test_order_spaces_priority(self):
-        from gs_hf_common import order_spaces
+        from shorts_bot.hf.gs_hf_common import order_spaces
         spaces = ["owner/a", "", "owner/b", "owner/b", None, "owner/c"]
         self.assertEqual(order_spaces(spaces),
                          ["owner/a", "owner/b", "owner/c"])

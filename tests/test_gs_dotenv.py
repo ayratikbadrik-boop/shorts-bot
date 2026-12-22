@@ -8,7 +8,7 @@ import types
 import unittest
 from unittest import mock
 
-import gs_dotenv
+from shorts_bot.infra import gs_dotenv
 
 
 class TestLoadEnvFile(unittest.TestCase):

@@ -5,7 +5,7 @@ import os
 import unittest
 from unittest import mock
 
-from gs_redact import redact
+from shorts_bot.infra.gs_redact import redact
 
 
 class TestRedact(unittest.TestCase):

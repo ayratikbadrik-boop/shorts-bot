@@ -22,10 +22,10 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-import gs_run_summary  # noqa: E402
-import gs_script  # noqa: E402
-import gs_state  # noqa: E402
-import gs_styles  # noqa: E402
+from shorts_bot.infra import gs_run_summary  # noqa: E402
+from shorts_bot.content import gs_script  # noqa: E402
+from shorts_bot.infra import gs_state  # noqa: E402
+from shorts_bot.content import gs_styles  # noqa: E402
 
 # Ответ «LLM» для make_video_prompt: все четыре блока на месте.
 _FAKE_GPT_REPLY = (

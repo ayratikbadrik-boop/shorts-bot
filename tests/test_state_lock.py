@@ -15,7 +15,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-import gs_state  # noqa: E402
+from shorts_bot.infra import gs_state  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -165,7 +165,8 @@ class TestStateLock(_StateLockBase):
         env["STATE_LOCK_TIMEOUT"] = "20"
         env["PYTHONIOENCODING"] = "utf-8"
         code = (
-            "import sys, gs_state\n"
+            "import sys\n"
+            "from shorts_bot.infra import gs_state\n"
             "p = sys.argv[1]\n"
             "for i in range(8):\n"
             "    gs_state.add_used_topic(f'{p}-{i}')\n"

@@ -4,7 +4,7 @@
 import base64
 import unittest
 
-from gs_token_seal import (
+from shorts_bot.infra.gs_token_seal import (
     KEY_BYTES,
     TokenSealError,
     generate_keypair,
@@ -212,7 +212,7 @@ class TestTokenSealWithoutCryptoInputValidation(unittest.TestCase):
 
     def test_lazy_import_no_nacl_attribute(self):
         # Проверяем, что модуль импортируется без nacl (ленивый импорт).
-        import gs_token_seal
+        from shorts_bot.infra import gs_token_seal
 
         self.assertNotIn("nacl", gs_token_seal.__dict__)
 

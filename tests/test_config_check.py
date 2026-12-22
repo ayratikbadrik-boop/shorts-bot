@@ -28,9 +28,9 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-import gs_cli  # noqa: E402
-import gs_config_check  # noqa: E402
-from gs_config_check import check_config, format_report  # noqa: E402
+from shorts_bot import gs_cli  # noqa: E402
+from shorts_bot.infra import gs_config_check  # noqa: E402
+from shorts_bot.infra.gs_config_check import check_config, format_report  # noqa: E402
 
 
 def _yt_ready_env(**extra):

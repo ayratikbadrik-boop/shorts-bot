@@ -33,10 +33,10 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-import gs_cache  # noqa: E402
-import gs_manifest  # noqa: E402
-import gs_publish  # noqa: E402
-import gs_state  # noqa: E402
+from shorts_bot.infra import gs_cache  # noqa: E402
+from shorts_bot.infra import gs_manifest  # noqa: E402
+from shorts_bot.publish import gs_publish  # noqa: E402
+from shorts_bot.infra import gs_state  # noqa: E402
 
 
 def _touch(path, data=b"data"):

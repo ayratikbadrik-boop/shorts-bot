@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-import gs_config
+from shorts_bot.infra import gs_config
 
 
 class TestCleanEnv(unittest.TestCase):

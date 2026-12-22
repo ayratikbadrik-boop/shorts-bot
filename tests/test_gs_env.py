@@ -5,7 +5,7 @@ import os
 import unittest
 from unittest import mock
 
-import gs_env
+from shorts_bot.infra import gs_env
 
 
 class TestCleanEnv(unittest.TestCase):

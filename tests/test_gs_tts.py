@@ -23,7 +23,7 @@ except ImportError:
     sys.modules.setdefault("moviepy", _mp)
     sys.modules.setdefault("moviepy.editor", _ed)
 
-import gs_tts
+from shorts_bot.content import gs_tts
 
 
 def _write_wav(path, seconds=0.1, rate=8000):
@@ -168,7 +168,7 @@ class TestTtsCache(unittest.TestCase):
         self.assertFalse(gs_tts._tts_cache_validate(str(empty), str(j)))
 
     def test_cache_stats_counts_miss_and_hit(self):
-        import gs_cache
+        from shorts_bot.infra import gs_cache
         gs_cache.reset_cache_stats()
         self.addCleanup(gs_cache.reset_cache_stats)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -184,7 +184,7 @@ class TestTtsCache(unittest.TestCase):
         self.assertEqual(stats["images"], {"hits": 0, "misses": 0})
 
     def test_cache_disabled_does_not_count(self):
-        import gs_cache
+        from shorts_bot.infra import gs_cache
         gs_cache.reset_cache_stats()
         self.addCleanup(gs_cache.reset_cache_stats)
         with patch.dict(os.environ, {"TTS_CACHE": "0"}):

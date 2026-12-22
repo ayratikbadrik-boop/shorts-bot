@@ -1434,7 +1434,7 @@ class TestStateCooldownEnvInt(unittest.TestCase):
             env["TOPIC_COOLDOWN_DAYS"] = raw
         r = subprocess.run(
             [sys.executable, "-X", "utf8", "-c",
-             "import gs_state; print(gs_state.TOPIC_COOLDOWN_DAYS)"],
+             "from shorts_bot.infra import gs_state; print(gs_state.TOPIC_COOLDOWN_DAYS)"],
             cwd=_ROOT, env=env, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=60,
         )
@@ -1461,15 +1461,15 @@ class TestStageTts(unittest.TestCase):
         )
 
     def test_ok_records_speed_and_returns_durs(self):
-        import gs_clips
+        from shorts_bot.media import gs_clips
         with tempfile.TemporaryDirectory() as td:
             st = self._st(td)
-            with mock.patch("gs_tts.tts") as m_tts, \
-                    mock.patch("gs_tts.mp3_to_wav",
+            with mock.patch("shorts_bot.content.gs_tts.tts") as m_tts, \
+                    mock.patch("shorts_bot.content.gs_tts.mp3_to_wav",
                                side_effect=lambda x: x) as m_conv, \
-                    mock.patch("gs_tts.trim_wav_edges") as m_trim, \
-                    mock.patch("gs_tts._wav_duration", return_value=5.0), \
-                    mock.patch("gs_tts.record_tts_speed",
+                    mock.patch("shorts_bot.content.gs_tts.trim_wav_edges") as m_trim, \
+                    mock.patch("shorts_bot.content.gs_tts._wav_duration", return_value=5.0), \
+                    mock.patch("shorts_bot.content.gs_tts.record_tts_speed",
                                return_value=1.8) as m_rec, \
                     mock.patch.object(generate_short,
                                       "base_timeline_seconds",
@@ -1494,14 +1494,14 @@ class TestStageTts(unittest.TestCase):
             self.assertIn("Хронометраж (TTS)", out.getvalue())
 
     def test_over_limit_fails_with_budget_message(self):
-        import gs_stage_policy
+        from shorts_bot.infra import gs_stage_policy
         with tempfile.TemporaryDirectory() as td:
             st = self._st(td)
-            with mock.patch("gs_tts.tts"), \
-                    mock.patch("gs_tts.mp3_to_wav", side_effect=lambda x: x), \
-                    mock.patch("gs_tts.trim_wav_edges"), \
-                    mock.patch("gs_tts._wav_duration", return_value=15.0), \
-                    mock.patch("gs_tts.record_tts_speed",
+            with mock.patch("shorts_bot.content.gs_tts.tts"), \
+                    mock.patch("shorts_bot.content.gs_tts.mp3_to_wav", side_effect=lambda x: x), \
+                    mock.patch("shorts_bot.content.gs_tts.trim_wav_edges"), \
+                    mock.patch("shorts_bot.content.gs_tts._wav_duration", return_value=15.0), \
+                    mock.patch("shorts_bot.content.gs_tts.record_tts_speed",
                                return_value=1.5) as m_rec, \
                     mock.patch.object(generate_short,
                                       "base_timeline_seconds",
@@ -1526,11 +1526,11 @@ class TestStageTts(unittest.TestCase):
     def test_zero_audio_raises(self):
         with tempfile.TemporaryDirectory() as td:
             st = self._st(td)
-            with mock.patch("gs_tts.tts"), \
-                    mock.patch("gs_tts.mp3_to_wav", side_effect=lambda x: x), \
-                    mock.patch("gs_tts.trim_wav_edges"), \
-                    mock.patch("gs_tts._wav_duration", return_value=0.0), \
-                    mock.patch("gs_tts.record_tts_speed") as m_rec:
+            with mock.patch("shorts_bot.content.gs_tts.tts"), \
+                    mock.patch("shorts_bot.content.gs_tts.mp3_to_wav", side_effect=lambda x: x), \
+                    mock.patch("shorts_bot.content.gs_tts.trim_wav_edges"), \
+                    mock.patch("shorts_bot.content.gs_tts._wav_duration", return_value=0.0), \
+                    mock.patch("shorts_bot.content.gs_tts.record_tts_speed") as m_rec:
                 with self.assertRaises(RuntimeError) as cm:
                     generate_short._stage_tts(st)
         self.assertIn("пустое аудио", str(cm.exception))
@@ -1542,7 +1542,7 @@ class TestImageCacheProbe(unittest.TestCase):
     """_probe_image_cache: предсказание хита кэша картинок без побочных эффектов."""
 
     def test_reports_miss_then_hit(self):
-        import gs_cache
+        from shorts_bot.infra import gs_cache
         with tempfile.TemporaryDirectory() as td:
             cache_dir = os.path.join(td, "cache")
             os.makedirs(cache_dir)
@@ -1554,10 +1554,10 @@ class TestImageCacheProbe(unittest.TestCase):
             scene = {"prompt": "a cat"}
             key = gs_cache.image_cache_key(
                 "a cat", "master prompt", "style")
-            with mock.patch("gs_clips.IMAGE_CACHE_DIR", cache_dir), \
-                    mock.patch("gs_clips._sanitize_prompt",
+            with mock.patch("shorts_bot.media.gs_clips.IMAGE_CACHE_DIR", cache_dir), \
+                    mock.patch("shorts_bot.media.gs_clips._sanitize_prompt",
                                side_effect=lambda x: x), \
-                    mock.patch("gs_clips._prepare_image") as m_prep:
+                    mock.patch("shorts_bot.media.gs_clips._prepare_image") as m_prep:
                 # промах: ключа ещё нет
                 self.assertIs(
                     generate_short._probe_image_cache(scene, 0, st, None),
@@ -1576,7 +1576,7 @@ class TestImageCacheProbe(unittest.TestCase):
                 # probe ничего не генерирует и не создаёт каталогов
                 m_prep.assert_not_called()
             # кэш выключен — None
-            with mock.patch("gs_clips.IMAGE_CACHE_DIR", ""):
+            with mock.patch("shorts_bot.media.gs_clips.IMAGE_CACHE_DIR", ""):
                 self.assertIsNone(generate_short._probe_image_cache(
                     scene, 0, st, None))
             # сцена без prompt — ключ по master (как в _prepare_image)
@@ -1585,8 +1585,8 @@ class TestImageCacheProbe(unittest.TestCase):
                 "master prompt", "master prompt", "style")
             with open(os.path.join(cache_dir, f"{key2}.png"), "wb") as f:
                 f.write(b"png")
-            with mock.patch("gs_clips.IMAGE_CACHE_DIR", cache_dir), \
-                    mock.patch("gs_clips._sanitize_prompt",
+            with mock.patch("shorts_bot.media.gs_clips.IMAGE_CACHE_DIR", cache_dir), \
+                    mock.patch("shorts_bot.media.gs_clips._sanitize_prompt",
                                side_effect=lambda x: x):
                 self.assertIs(generate_short._probe_image_cache(
                     {"text": "без промта"}, 1, st, None), True)

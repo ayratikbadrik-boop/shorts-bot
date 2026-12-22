@@ -14,7 +14,7 @@ def install_moviepy_stub():
         return
     # moviepy использует Image.ANTIALIAS, удалённый в Pillow 10+; шим должен
     # быть установлен до импорта настоящего moviepy (CI job генерации).
-    import gs_pil_compat  # noqa: F401
+    from shorts_bot.infra import gs_pil_compat  # noqa: F401
     try:
         import moviepy.editor  # noqa: F401
         return  # настоящий moviepy установлен (например, в CI) — не подменяем

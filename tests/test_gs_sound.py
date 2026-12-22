@@ -16,7 +16,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-import gs_sound  # noqa: E402
+from shorts_bot.media import gs_sound  # noqa: E402
 
 
 def _read_wav(path):

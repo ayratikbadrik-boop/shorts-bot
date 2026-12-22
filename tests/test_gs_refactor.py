@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import importlib
 import os
 import sys
 import unittest
@@ -43,10 +44,20 @@ _MOVED = {
 }
 
 
+_PACKAGE = {
+    "gs_logging": "shorts_bot.infra",
+    "gs_animate_batch": "shorts_bot.media",
+    "gs_topic_choice": "shorts_bot.content",
+    "gs_run_summary": "shorts_bot.infra",
+    "gs_publish_stage": "shorts_bot.publish",
+    "gs_duration_fit": "shorts_bot.media",
+}
+
+
 class TestGsRefactor(unittest.TestCase):
     def test_reexports_identity(self):
         for mod_name, names in _MOVED.items():
-            mod = __import__(mod_name)
+            mod = importlib.import_module(f"{_PACKAGE[mod_name]}.{mod_name}")
             for name in names:
                 self.assertTrue(
                     hasattr(generate_short, name),
@@ -55,7 +66,7 @@ class TestGsRefactor(unittest.TestCase):
                 self.assertIs(
                     getattr(generate_short, name),
                     getattr(mod, name),
-                    f"generate_short.{name} не тот же объект, что {mod_name}.{name}",
+                    f"generate_short.{name} не тот же объект, что {mod.__name__}.{name}",
                 )
 
     def test_generate_short_has_no_direct_env_reads(self):

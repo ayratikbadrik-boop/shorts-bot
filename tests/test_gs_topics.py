@@ -9,8 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import gs_state
-import gs_topics
+from shorts_bot.infra import gs_state
+from shorts_bot.infra import gs_topics
 
 
 class TestRefusal(unittest.TestCase):

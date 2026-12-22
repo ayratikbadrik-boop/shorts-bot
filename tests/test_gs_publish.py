@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-import gs_publish
+from shorts_bot.publish import gs_publish
 
 
 class FakeHttpError(Exception):
@@ -94,7 +94,7 @@ class TestVkWebToken(unittest.TestCase):
         fake.raise_for_status.return_value = None
         fake.json.return_value = {"access_token": "abc123"}
         fake.text = ""
-        with patch("gs_publish.requests.post", return_value=fake):
+        with patch("shorts_bot.publish.gs_publish.requests.post", return_value=fake):
             self.assertEqual(gs_publish._vk_web_token("tok"), "abc123")
 
     def test_no_token_returns_none(self):
@@ -102,7 +102,7 @@ class TestVkWebToken(unittest.TestCase):
         fake.raise_for_status.return_value = None
         fake.json.side_effect = ValueError("not json")
         fake.text = ""
-        with patch("gs_publish.requests.post", return_value=fake):
+        with patch("shorts_bot.publish.gs_publish.requests.post", return_value=fake):
             self.assertIsNone(gs_publish._vk_web_token("tok"))
 
 
@@ -338,7 +338,7 @@ class TestVkApi(unittest.TestCase):
 
     def test_success(self):
         r = self._resp({"response": {"post_id": 5}})
-        with patch("gs_publish.requests.post", return_value=r) as post:
+        with patch("shorts_bot.publish.gs_publish.requests.post", return_value=r) as post:
             out = gs_publish.vk_api("wall.post", "tok", message="hi")
         self.assertEqual(out, {"post_id": 5})
         args, kw = post.call_args
@@ -350,7 +350,7 @@ class TestVkApi(unittest.TestCase):
 
     def test_error_dict_raises_vk_api_error(self):
         r = self._resp({"error": {"error_code": 15, "error_msg": "Access denied"}})
-        with patch("gs_publish.requests.post", return_value=r):
+        with patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             with self.assertRaises(gs_publish.VkApiError) as cm:
                 gs_publish.vk_api("wall.post", "tok")
         e = cm.exception
@@ -360,7 +360,7 @@ class TestVkApi(unittest.TestCase):
 
     def test_error_not_dict(self):
         r = self._resp({"error": "some string"})
-        with patch("gs_publish.requests.post", return_value=r):
+        with patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.vk_api("wall.post", "tok")
         self.assertNotIsInstance(cm.exception, gs_publish.VkApiError)
@@ -368,7 +368,7 @@ class TestVkApi(unittest.TestCase):
 
     def test_non_json_raises_runtime_error(self):
         r = self._resp(json_exc=ValueError("bad"), text="<html>oops</html>")
-        with patch("gs_publish.requests.post", return_value=r):
+        with patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.vk_api("wall.post", "tok")
         self.assertEqual(str(cm.exception), "VK wall.post: ответ не JSON: <html>oops</html>")
@@ -376,7 +376,7 @@ class TestVkApi(unittest.TestCase):
     def test_5xx_without_vk_error_calls_raise_for_status(self):
         r = self._resp({"response": {}}, status=500)
         r.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
-        with patch("gs_publish.requests.post", return_value=r):
+        with patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             with self.assertRaises(requests.HTTPError):
                 gs_publish.vk_api("wall.post", "tok")
         r.raise_for_status.assert_called_once()
@@ -414,26 +414,26 @@ class TestRefreshToken(unittest.TestCase):
 
     def test_access_cache_returns_without_http(self):
         gs_publish._access_cache["token"] = "cached"
-        with self._env(), patch("gs_publish.requests.post") as post:
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post") as post:
             self.assertEqual(gs_publish.vk_refresh_user_token(), "cached")
         post.assert_not_called()
 
     def test_failed_flag_skips_http(self):
         gs_publish._refresh_cache["failed"] = True
-        with self._env(), patch("gs_publish.requests.post") as post:
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post") as post:
             self.assertIsNone(gs_publish.vk_refresh_user_token())
         post.assert_not_called()
 
     def test_no_refresh_env_returns_none(self):
         with patch.dict(os.environ, {}, clear=True), \
-                patch("gs_publish.requests.post") as post:
+                patch("shorts_bot.publish.gs_publish.requests.post") as post:
             self.assertIsNone(gs_publish.vk_refresh_user_token())
         post.assert_not_called()
         self.assertFalse(gs_publish._refresh_cache["failed"])
 
     def test_error_in_json_sets_failed_and_no_retry(self):
         r = self._resp({"error": "invalid_grant", "error_description": "expired"})
-        with self._env(), patch("gs_publish.requests.post", return_value=r) as post:
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r) as post:
             self.assertIsNone(gs_publish.vk_refresh_user_token())
             self.assertTrue(gs_publish._refresh_cache["failed"])
             self.assertIsNone(gs_publish.vk_refresh_user_token())
@@ -444,8 +444,8 @@ class TestRefreshToken(unittest.TestCase):
         r = self._resp({"access_token": "a2", "refresh_token": "r2"})
         real_open = os.open
         with self._env(), \
-                patch("gs_publish.requests.post", return_value=r) as post, \
-                patch("gs_publish.os.open", wraps=real_open) as open_mock:
+                patch("shorts_bot.publish.gs_publish.requests.post", return_value=r) as post, \
+                patch("shorts_bot.publish.gs_publish.os.open", wraps=real_open) as open_mock:
             self.assertEqual(gs_publish.vk_refresh_user_token(), "a2")
             self.assertEqual(gs_publish._access_cache["token"], "a2")
             self.assertEqual(gs_publish._refresh_cache["token"], "r2")
@@ -466,15 +466,15 @@ class TestRefreshToken(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX-права 0600 на Windows не применяются")
     def test_new_refresh_file_permissions_0600(self):
         r = self._resp({"access_token": "a2", "refresh_token": "r2"})
-        with self._env(), patch("gs_publish.requests.post", return_value=r):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             gs_publish.vk_refresh_user_token()
         self.assertEqual(os.stat(self.new_file).st_mode & 0o777, 0o600)
 
     def test_write_oserror_not_fatal(self):
         r = self._resp({"access_token": "a2", "refresh_token": "r2"})
         with self._env(), \
-                patch("gs_publish.requests.post", return_value=r), \
-                patch("gs_publish.os.open", side_effect=OSError("disk full")):
+                patch("shorts_bot.publish.gs_publish.requests.post", return_value=r), \
+                patch("shorts_bot.publish.gs_publish.os.open", side_effect=OSError("disk full")):
             self.assertEqual(gs_publish.vk_refresh_user_token(), "a2")
         self.assertEqual(gs_publish._access_cache["token"], "a2")
         self.assertEqual(gs_publish._refresh_cache["token"], "r2")
@@ -482,7 +482,7 @@ class TestRefreshToken(unittest.TestCase):
 
     def test_same_refresh_not_rewritten(self):
         r = self._resp({"access_token": "a2", "refresh_token": "r1"})
-        with self._env(), patch("gs_publish.requests.post", return_value=r):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             self.assertEqual(gs_publish.vk_refresh_user_token(), "a2")
         self.assertIsNone(gs_publish._refresh_cache["token"])
         self.assertFalse(os.path.exists(self.new_file))
@@ -490,8 +490,8 @@ class TestRefreshToken(unittest.TestCase):
     def test_no_access_token_in_response(self):
         r = self._resp({"refresh_token": "r2"})
         with self._env(), \
-                patch("gs_publish.requests.post", return_value=r), \
-                patch("gs_publish.os.open") as open_mock:
+                patch("shorts_bot.publish.gs_publish.requests.post", return_value=r), \
+                patch("shorts_bot.publish.gs_publish.os.open") as open_mock:
             self.assertIsNone(gs_publish.vk_refresh_user_token())
         open_mock.assert_not_called()
         self.assertFalse(gs_publish._refresh_cache["failed"])
@@ -499,7 +499,7 @@ class TestRefreshToken(unittest.TestCase):
 
     def test_network_error_does_not_set_failed(self):
         with self._env(), \
-                patch("gs_publish.requests.post",
+                patch("shorts_bot.publish.gs_publish.requests.post",
                       side_effect=requests.ConnectionError("boom")) as post:
             self.assertIsNone(gs_publish.vk_refresh_user_token())
             self.assertFalse(gs_publish._refresh_cache["failed"])
@@ -508,7 +508,7 @@ class TestRefreshToken(unittest.TestCase):
 
     def test_bad_json_does_not_set_failed(self):
         r = self._resp(json_exc=ValueError("not json"))
-        with self._env(), patch("gs_publish.requests.post", return_value=r):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             self.assertIsNone(gs_publish.vk_refresh_user_token())
         self.assertFalse(gs_publish._refresh_cache["failed"])
 
@@ -536,7 +536,7 @@ class TestSendTg(unittest.TestCase):
     def _env(self, tg="BOTTOKEN", chat="12345"):
         with patch.object(gs_publish, "TG", tg), \
                 patch.object(gs_publish, "TG_CHAT", chat), \
-                patch("gs_publish.time.sleep") as sleep_mock:
+                patch("shorts_bot.publish.gs_publish.time.sleep") as sleep_mock:
             yield sleep_mock
 
     def test_missing_config_raises(self):
@@ -548,8 +548,8 @@ class TestSendTg(unittest.TestCase):
     def test_file_over_50mb_skipped(self):
         big = 50 * 1024 * 1024 + 1
         with self._env(), \
-                patch("gs_publish.os.path.getsize", return_value=big), \
-                patch("gs_publish.requests.post") as post:
+                patch("shorts_bot.publish.gs_publish.os.path.getsize", return_value=big), \
+                patch("shorts_bot.publish.gs_publish.requests.post") as post:
             with self.assertRaises(gs_publish.PublishSkipped):
                 gs_publish.send_tg(self.video, "cap")
         post.assert_not_called()
@@ -557,7 +557,7 @@ class TestSendTg(unittest.TestCase):
     def test_success_200_ok(self):
         ok = self._resp(200, {"ok": True, "result": {"video": {"file_id": "f1"}}})
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post", return_value=ok) as post:
+                patch("shorts_bot.publish.gs_publish.requests.post", return_value=ok) as post:
             res = gs_publish.send_tg(self.video, "мой капшен")
             self.assertIsNone(res)
         sleep_mock.assert_not_called()
@@ -571,20 +571,20 @@ class TestSendTg(unittest.TestCase):
     def test_caption_truncated_to_1000(self):
         ok = self._resp(200, {"ok": True, "result": {"video": {"file_id": "f1"}}})
         caption = "к" * 1500
-        with self._env(), patch("gs_publish.requests.post", return_value=ok) as post:
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=ok) as post:
             gs_publish.send_tg(self.video, caption)
         self.assertEqual(len(post.call_args[1]["data"]["caption"]), 1000)
 
     def test_document_result_accepted(self):
         ok = self._resp(200, {"ok": True, "result": {"document": {"file_id": "d1"}}})
-        with self._env(), patch("gs_publish.requests.post", return_value=ok):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=ok):
             self.assertIsNone(gs_publish.send_tg(self.video, "cap"))
 
     def test_429_sleeps_retry_after_and_retries(self):
         r429 = self._resp(429, {"ok": False, "parameters": {"retry_after": 7}})
         ok = self._resp(200, {"ok": True, "result": {"video": {"file_id": "f1"}}})
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post", side_effect=[r429, ok]) as post:
+                patch("shorts_bot.publish.gs_publish.requests.post", side_effect=[r429, ok]) as post:
             self.assertIsNone(gs_publish.send_tg(self.video, "cap"))
         sleep_mock.assert_called_once_with(7)
         self.assertEqual(post.call_count, 2)
@@ -593,7 +593,7 @@ class TestSendTg(unittest.TestCase):
         r429 = self._resp(429, {"ok": False, "parameters": {"retry_after": 120}})
         ok = self._resp(200, {"ok": True, "result": {"video": {"file_id": "f1"}}})
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post", side_effect=[r429, ok]):
+                patch("shorts_bot.publish.gs_publish.requests.post", side_effect=[r429, ok]):
             self.assertIsNone(gs_publish.send_tg(self.video, "cap"))
         sleep_mock.assert_called_once_with(30)
 
@@ -601,7 +601,7 @@ class TestSendTg(unittest.TestCase):
         r429 = self._resp(429, json_exc=ValueError("not json"))
         ok = self._resp(200, {"ok": True, "result": {"video": {"file_id": "f1"}}})
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post", side_effect=[r429, ok]):
+                patch("shorts_bot.publish.gs_publish.requests.post", side_effect=[r429, ok]):
             self.assertIsNone(gs_publish.send_tg(self.video, "cap"))
         sleep_mock.assert_called_once_with(5)
 
@@ -609,7 +609,7 @@ class TestSendTg(unittest.TestCase):
         r500 = self._resp(500, {"ok": False})
         ok = self._resp(200, {"ok": True, "result": {"video": {"file_id": "f1"}}})
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post", side_effect=[r500, ok]) as post:
+                patch("shorts_bot.publish.gs_publish.requests.post", side_effect=[r500, ok]) as post:
             self.assertIsNone(gs_publish.send_tg(self.video, "cap"))
         sleep_mock.assert_called_once_with(5)
         self.assertEqual(post.call_count, 2)
@@ -617,7 +617,7 @@ class TestSendTg(unittest.TestCase):
     def test_5xx_four_times_raises(self):
         r500 = self._resp(500, {"ok": False})
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post", side_effect=[r500] * 4) as post:
+                patch("shorts_bot.publish.gs_publish.requests.post", side_effect=[r500] * 4) as post:
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.send_tg(self.video, "cap")
         self.assertIn("Telegram: HTTP 500", str(cm.exception))
@@ -626,7 +626,7 @@ class TestSendTg(unittest.TestCase):
 
     def test_400_raises_with_description(self):
         r400 = self._resp(400, {"ok": False, "description": "Bad Request: chat not found"})
-        with self._env(), patch("gs_publish.requests.post", return_value=r400):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r400):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.send_tg(self.video, "cap")
         msg = str(cm.exception)
@@ -635,14 +635,14 @@ class TestSendTg(unittest.TestCase):
 
     def test_400_non_json_raises(self):
         r400 = self._resp(400, json_exc=ValueError("not json"))
-        with self._env(), patch("gs_publish.requests.post", return_value=r400):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r400):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.send_tg(self.video, "cap")
         self.assertIn("Telegram: HTTP 400", str(cm.exception))
 
     def test_non_json_200_raises(self):
         r = self._resp(200, json_exc=ValueError("not json"))
-        with self._env(), patch("gs_publish.requests.post", return_value=r):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.send_tg(self.video, "cap")
         self.assertEqual(str(cm.exception), "Telegram: ответ не JSON")
@@ -650,20 +650,20 @@ class TestSendTg(unittest.TestCase):
     def test_ok_false_raises(self):
         r = self._resp(200, {"ok": False, "result": {"video": {"file_id": "f1"}},
                              "description": "nope"})
-        with self._env(), patch("gs_publish.requests.post", return_value=r):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.send_tg(self.video, "cap")
         self.assertIn("Telegram:", str(cm.exception))
 
     def test_ok_true_without_video_or_document_raises(self):
         r = self._resp(200, {"ok": True, "result": {}})
-        with self._env(), patch("gs_publish.requests.post", return_value=r):
+        with self._env(), patch("shorts_bot.publish.gs_publish.requests.post", return_value=r):
             with self.assertRaises(RuntimeError):
                 gs_publish.send_tg(self.video, "cap")
 
     def test_network_error_four_times_raises(self):
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post",
+                patch("shorts_bot.publish.gs_publish.requests.post",
                       side_effect=requests.ConnectionError("reset")) as post:
             with self.assertRaises(RuntimeError) as cm:
                 gs_publish.send_tg(self.video, "cap")
@@ -674,7 +674,7 @@ class TestSendTg(unittest.TestCase):
     def test_network_error_then_success(self):
         ok = self._resp(200, {"ok": True, "result": {"video": {"file_id": "f1"}}})
         with self._env() as sleep_mock, \
-                patch("gs_publish.requests.post",
+                patch("shorts_bot.publish.gs_publish.requests.post",
                       side_effect=[requests.ConnectionError("reset"), ok]) as post:
             self.assertIsNone(gs_publish.send_tg(self.video, "cap"))
         sleep_mock.assert_called_once_with(5)
@@ -708,9 +708,9 @@ class TestPublishVkClip(unittest.TestCase):
                 patch.object(gs_publish, "_vk_web_token", return_value=web_token) as wt, \
                 patch.object(gs_publish, "vk_api", side_effect=vk_api_fn) as vk, \
                 patch.object(gs_publish, "publish_vk_manual") as manual, \
-                patch("gs_publish.requests.post",
+                patch("shorts_bot.publish.gs_publish.requests.post",
                       return_value=upload_resp or self._upload_resp()) as post, \
-                patch("gs_publish.time.sleep") as sleep_mock:
+                patch("shorts_bot.publish.gs_publish.time.sleep") as sleep_mock:
             yield types.SimpleNamespace(
                 wt=wt, vk=vk, manual=manual, post=post, sleep=sleep_mock)
 
@@ -962,10 +962,10 @@ class TestPublishVk(unittest.TestCase):
                 patch.object(gs_publish, "USER_TOKEN", user), \
                 patch.object(gs_publish, "vk_refresh_user_token", return_value=None), \
                 patch.object(gs_publish, "vk_api", side_effect=fn) as vk, \
-                patch("gs_publish.requests.post",
+                patch("shorts_bot.publish.gs_publish.requests.post",
                       return_value=post_return if post_effect is None else self._upload_ok(),
                       side_effect=post_effect) as post, \
-                patch("gs_publish.time.sleep") as sleep_mock:
+                patch("shorts_bot.publish.gs_publish.time.sleep") as sleep_mock:
             yield types.SimpleNamespace(vk=vk, post=post, sleep=sleep_mock, log=log)
 
     def _calls(self, log, method):

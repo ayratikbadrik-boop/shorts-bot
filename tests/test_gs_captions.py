@@ -15,7 +15,7 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 
 install_moviepy_stub()
 
-import gs_captions  # noqa: E402
+from shorts_bot.media import gs_captions  # noqa: E402
 
 
 class _FakeFont:

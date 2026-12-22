@@ -30,7 +30,7 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-import gs_hf_animate  # noqa: E402
+from shorts_bot.hf import gs_hf_animate  # noqa: E402
 
 _VIDEO_REF = {"url": "https://example.invalid/v.mp4"}
 _MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048

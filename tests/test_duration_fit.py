@@ -13,7 +13,7 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-from gs_render import XF, base_timeline_seconds  # noqa: E402
+from shorts_bot.media.gs_render import XF, base_timeline_seconds  # noqa: E402
 
 
 class _Clip:

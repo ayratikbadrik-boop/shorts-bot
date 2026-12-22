@@ -12,7 +12,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-import gs_qa  # noqa: E402
+from shorts_bot.qa import gs_qa  # noqa: E402
 
 _FULL_STREAMS = [
     {"codec_type": "video", "codec_name": "h264"},

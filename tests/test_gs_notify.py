@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
-import gs_notify
+from shorts_bot.publish import gs_notify
 
 
 class TestEsc(unittest.TestCase):
@@ -38,7 +38,7 @@ class TestSend(unittest.TestCase):
         with patch.object(gs_notify, "NOTIFY_ENABLED", True), \
              patch.object(gs_notify, "TG_TOKEN", "123:ABC"), \
              patch.object(gs_notify, "TG_STATUS_CHAT_ID", "1"), \
-             patch("gs_notify.requests.post", return_value=fake):
+             patch("shorts_bot.publish.gs_notify.requests.post", return_value=fake):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 gs_notify._send("hello")
@@ -52,7 +52,7 @@ class TestSend(unittest.TestCase):
         with patch.object(gs_notify, "NOTIFY_ENABLED", True), \
              patch.object(gs_notify, "TG_TOKEN", "123:ABC"), \
              patch.object(gs_notify, "TG_STATUS_CHAT_ID", "1"), \
-             patch("gs_notify.requests.post", side_effect=boom):
+             patch("shorts_bot.publish.gs_notify.requests.post", side_effect=boom):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 gs_notify._send("hello")
@@ -62,7 +62,7 @@ class TestSend(unittest.TestCase):
 
     def test_disabled_skips(self):
         with patch.object(gs_notify, "NOTIFY_ENABLED", False), \
-             patch("gs_notify.requests.post") as mock_post:
+             patch("shorts_bot.publish.gs_notify.requests.post") as mock_post:
             gs_notify._send("hello")
             mock_post.assert_not_called()
 

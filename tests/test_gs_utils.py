@@ -12,7 +12,7 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 
 install_moviepy_stub()
 
-import gs_utils  # noqa: E402
+from shorts_bot.media import gs_utils  # noqa: E402
 
 
 class TestDialogueLines(unittest.TestCase):

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import gs_state
+from shorts_bot.infra import gs_state
 
 
 class TestState(unittest.TestCase):

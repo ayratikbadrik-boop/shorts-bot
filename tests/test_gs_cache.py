@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import gs_cache
+from shorts_bot.infra import gs_cache
 
 class TestImageCacheKey(unittest.TestCase):
     def key(self, **env):
@@ -117,7 +117,7 @@ class TestMetaCache(unittest.TestCase):
         self.assertFalse((self._run_dir("r1") / "meta.json").exists())
 
     def test_os_replace_error_cleans_tmp(self):
-        with patch("gs_cache.os.replace", side_effect=OSError("replace failed")):
+        with patch("shorts_bot.infra.gs_cache.os.replace", side_effect=OSError("replace failed")):
             gs_cache.mark_stage("r1", "images")  # не должно бросить
         d = self._run_dir("r1")
         self.assertFalse((d / "meta.json.tmp").exists())
@@ -125,7 +125,7 @@ class TestMetaCache(unittest.TestCase):
 
     def test_os_replace_error_keeps_existing_meta(self):
         self._write_meta("r1", '{"stages_done": ["old"]}')
-        with patch("gs_cache.os.replace", side_effect=OSError("replace failed")):
+        with patch("shorts_bot.infra.gs_cache.os.replace", side_effect=OSError("replace failed")):
             gs_cache.mark_stage("r1", "new")
         self.assertEqual(gs_cache.get_meta("r1"), {"stages_done": ["old"]})
         self.assertFalse((self._run_dir("r1") / "meta.json.tmp").exists())

@@ -18,11 +18,11 @@ from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
 import generate_short  # noqa: E402
-import gs_api  # noqa: E402
-import gs_hf_animate  # noqa: E402
-import gs_hf_image  # noqa: E402
-import gs_kaggle  # noqa: E402
-import gs_llm  # noqa: E402
+from shorts_bot.media import gs_api  # noqa: E402
+from shorts_bot.hf import gs_hf_animate  # noqa: E402
+from shorts_bot.hf import gs_hf_image  # noqa: E402
+from shorts_bot.media import gs_kaggle  # noqa: E402
+from shorts_bot.content import gs_llm  # noqa: E402
 
 
 class _Clock:

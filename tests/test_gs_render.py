@@ -18,7 +18,7 @@ if _ROOT not in sys.path:
 from tests._stubs import install_moviepy_stub  # noqa: E402
 install_moviepy_stub()
 
-import gs_render  # noqa: E402
+from shorts_bot.media import gs_render  # noqa: E402
 
 
 class _Clip:
