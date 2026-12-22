@@ -76,7 +76,13 @@ class TestTestsWorkflowGuards(unittest.TestCase):
     def test_utf8_mode_enabled(self):
         self.assertIn('PYTHONUTF8: "1"', TESTS)
         self.assertIn('PYTHONIOENCODING: "utf-8"', TESTS)
-        self.assertIn("python -X utf8 -m unittest", TESTS)
+        self.assertIn("python -X utf8 -m pytest", TESTS)
+
+    def test_pytest_is_pinned_and_unittest_discover_retired(self):
+        self.assertIn('pytest==9.2.0', TESTS)
+        self.assertNotIn("-m unittest", TESTS)
+        self.assertNotIn("-m unittest discover", SHORTS)
+        self.assertIn("python -X utf8 -m pytest", SHORTS)
 
     def test_runtime_commits_do_not_trigger_tests(self):
         self.assertIn("paths-ignore:", TESTS)

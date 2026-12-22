@@ -72,3 +72,19 @@ files = [
     "shorts_bot/publish/gs_notify.py",
     "shorts_bot/pipeline.py",
 ]
+
+[tool.pytest.ini_options]
+# Единая команда запуска: python -X utf8 -m pytest (из корня репозитория).
+# Pytest совместим с unittest.TestCase: непереведённые модули собираются как есть.
+minversion = "8.0"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+# -ra: в конце — причины skip/xfail; strict-markers/strict-config: опечатка в
+# маркере или ключе конфигурации — ошибка, а не тихое игнорирование.
+addopts = "-ra --strict-markers --strict-config"
+# Тестовая обвязка (заглушка moviepy) ставится в tests/conftest.py до сбора.
+# Временные каталоги (.test-deps-runtime, .profile-render, .pip-tmp) pytest
+# не обходит: каталоги с точкой исключены из рекурсии по умолчанию.
+norecursedirs = [".*", "build", "dist", "CVS", "_darcs", "{arch}", "node_modules", "venv"]

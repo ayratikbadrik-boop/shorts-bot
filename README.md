@@ -62,22 +62,23 @@ python generate_short.py --stage publish --dry-run   # только этап п�
   запуск по расписанию (несколько cron-слотов) или вручную (`workflow_dispatch`);
   после прогона job `save-state` коммитит `state.json`, job `rotate-token` обновляет
   зашифрованный VK refresh-токен.
-- [`.github/workflows/tests.yml`](.github/workflows/tests.yml) — CI: `unittest`, `ruff`,
+- [`.github/workflows/tests.yml`](.github/workflows/tests.yml) — CI: `pytest`, `ruff`,
   `mypy`, проверка `requirements.txt`/`requirements.lock`.
 
 ## Структура репозитория
 
 ```
-generate_short.py          оркестратор пайплайна (9 этапов), точка входа
+generate_short.py          тонкая точка входа (делегирует в shorts_bot.pipeline)
 shorts_bot/                пакет подсистем:
+  pipeline.py              оркестратор пайплайна (9 этапов)
   gs_cli.py                CLI: аргументы, этапы, publish-only
   infra/                   настройки, окружение, состояние, темы, логирование, кэш, HTTP, секреты (17)
   hf/                      Hugging Face: Gradio-клиент, общие хелперы, анимация, картинки (4)
-  media/                   видео, звук, кадры, рендер, Kaggle + шаблон ядра (11 + ресурс)
+  media/                   видео, звук, кадры, рендер, композит, Kaggle + шаблон ядра (12 + ресурс)
   content/                 LLM-текст, сценарий, выбор темы, TTS, стили + prompts/styles.json (5 + ресурс)
   publish/                 публикация в Telegram/YouTube/VK и уведомления (5)
   qa/                      контроль качества ролика (1)
-tests/                     unittest-набор (44 файла + заглушки); ~1150 тестов
+tests/                     pytest-набор (43 файла test_*.py + conftest.py и заглушки); ~1210 тестов
 scripts/                   служебные скрипты CI (lock-файлы, проверка requirements)
 docs/                      метрики, отчёт о проверке, ADR
 .github/workflows/         CI и расписание генерации
@@ -94,7 +95,7 @@ state.json, used_topics.txt  состояние публикаций и журн
 | Инфраструктура | `shorts_bot/infra` | `gs_settings.py`, `gs_config.py`, `gs_config_check.py`, `gs_env.py`, `gs_dotenv.py`, `gs_logging.py`, `gs_redact.py`, `gs_http.py`, `gs_state.py`, `gs_topics.py`, `gs_cache.py`, `gs_manifest.py`, `gs_token_seal.py`, `gs_pil_compat.py` (ещё три модуля инфраструктуры — `gs_stage_policy.py`, `gs_run_summary.py`, `gs_progress.py` — отнесены к оркестрации) |
 | Контент и текст | `shorts_bot/content` | `gs_llm.py`, `gs_script.py`, `gs_topic_choice.py`, `gs_tts.py`, `gs_styles.py`, ресурс `prompts/styles.json` |
 | HF и оживление | `shorts_bot/hf` | `gs_hf_animate.py`, `gs_hf_image.py`, `gs_hf_common.py`, `gs_gradio_client.py` |
-| Медиа | `shorts_bot/media` | `gs_api.py`, `gs_imaging.py`, `gs_thumbnail.py`, `gs_sound.py`, `gs_render.py`, `gs_clips.py`, `gs_captions.py`, `gs_duration_fit.py`, `gs_kaggle.py`, `gs_utils.py`, `gs_animate_batch.py`, ресурс `kaggle_kernel_template.txt` |
+| Медиа | `shorts_bot/media` | `gs_api.py`, `gs_imaging.py`, `gs_thumbnail.py`, `gs_sound.py`, `gs_render.py`, `gs_compose.py`, `gs_clips.py`, `gs_captions.py`, `gs_duration_fit.py`, `gs_kaggle.py`, `gs_utils.py`, `gs_animate_batch.py`, ресурс `kaggle_kernel_template.txt` |
 | Публикация | `shorts_bot/publish` | `gs_publish.py`, `gs_publish_tg.py`, `gs_publish_youtube.py`, `gs_publish_stage.py`, `gs_notify.py` |
 | QA | `shorts_bot/qa` | `gs_qa.py` |
 
@@ -126,15 +127,22 @@ state.json, used_topics.txt  состояние публикаций и журн
 ## Тесты и проверки
 
 ```powershell
-python -X utf8 -m unittest discover -s tests -v
+python -m pip install pytest          # однократно; в CI ставится пином pytest==9.2.0
+python -X utf8 -m pytest              # или: python -X utf8 -m pytest -v
 python -m ruff check .
 python -m mypy
-python scripts/check_lock.py
-python scripts/test_requirements.py
+python -X utf8 scripts/check_lock.py
+python -X utf8 scripts/test_requirements.py
 ```
 
+Настройки pytest — в `pyproject.toml` (`[tool.pytest.ini_options]`: `testpaths = ["tests"]`,
+`addopts = "-ra --strict-markers --strict-config"`). Конверт набора — pytest: часть модулей
+уже написана в нативном pytest-стиле (функции, `parametrize`, `tmp_path`), остальные
+по-прежнему `unittest.TestCase` и собираются pytest без изменений; `python -m unittest`
+больше не является штатной командой (в CI и workflow генерации — только pytest).
+
 Тесты не требуют сети и реальных генераций: сетевые вызовы замоканы, moviepy
-подменяется заглушкой (`tests/_stubs.py`).
+подменяется заглушкой (`tests/_stubs.py`, ставится в `tests/conftest.py`).
 
 ## Состояние и данные
 

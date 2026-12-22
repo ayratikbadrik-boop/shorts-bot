@@ -197,3 +197,111 @@ docs/verification.md).
 
 Живые генерации/оживление, сетевые вызовы и публикации не выполнялись. Изменения
 опубликованы в `main` (fast-forward, без отдельной ветки на GitHub).
+
+## 10. Локальные улучшения (22.12.2026)
+
+Работа велась в локальной ветке `feature/local-improvements` (от `main` = `518a0f2`,
+клон `.worktrees/repo-structure`), каждый шаг — отдельный коммит. Ничего не
+публиковалось в GitHub (`git push`, PR и merge не выполнялись); реальные генерации,
+оживление, публикации и сетевые вызовы в тестах не использовались.
+
+### 10.1. Оркестратор вынесен в пакет
+
+- Тело `generate_short.py` перенесено в `shorts_bot/pipeline.py` без изменения логики;
+  в корне осталась тонкая точка входа с прежним CLI, стадиями и кодами возврата:
+  `--help`/`--check-config` обслуживает `shorts_bot.gs_cli` до импорта пайплайна.
+- Ленивые циклические импорты в подсистемах переведены с `generate_short as gs` на
+  `shorts_bot.pipeline as gs`: 25 мест в 6 модулях (`content/gs_topic_choice.py`,
+  `infra/gs_logging.py`, `infra/gs_run_summary.py`, `media/gs_animate_batch.py`,
+  `media/gs_duration_fit.py`, `publish/gs_publish_stage.py`) и 4 ленивых
+  `from generate_short import ...` (`gs_cli.py`, `gs_run_summary.py`, `gs_duration_fit.py`,
+  `gs_publish_stage.py`). На `main` упоминаний импорта `generate_short` в подсистемах
+  было 29 (в ROADMAP фигурировало «7 модулей» — по факту 6); на HEAD — 0.
+- Импорты и цели `mock.patch` в тестах (`tests/test_generate_short_stages.py`,
+  `test_gs_refactor.py`, `test_stage_policy.py`, `test_budget_and_kaggle.py`,
+  `test_config_check.py`, `test_duration_fit.py`, `test_gs_styles_integration.py`,
+  `test_hf_anim_parallel.py`, `test_publish_idempotency.py`, `test_publish_stage.py`)
+  указывают на `shorts_bot.pipeline`; `pyproject.toml` (`[tool.mypy].files`, ruff)
+  дополнен путём `shorts_bot/pipeline.py`.
+- Публичные контракты сохранены: `python generate_short.py ...`,
+  `shorts_bot.<пакет>.gs_*`, `python -m shorts_bot.<пакет>.gs_<модуль>`. Корневые
+  shim-модули `gs_*.py` не возвращались. `test_gs_refactor.py` проверяет, что в корне
+  из Python-файлов остался только `generate_short.py` и что `generate_short` —
+  алиас `shorts_bot.pipeline`.
+
+### 10.2. Профилирование и оптимизация рендера
+
+Подробный отчёт с методикой и замерами — `docs/RENDER_PROFILING.md`. Стенд —
+`scripts/profile_render.py` (синтетический RU-ролик и матрица `gs_render`: 5 сцен,
+3:4→9:16, 4:5→9:16, 9:16→9:16, 1:1→9:16 × 3:4→9:16, 16:9→9:16). Узкое место:
+попиксельный Python-композит сцен (base-paste + RGBA-alpha в циклах) — ~210 из ~226 с
+в `assemble_and_render`. Решения: `shorts_bot/media/gs_compose.py` — FFmpeg-композит
+базы с RGBA-оверлеями из готовых PNG (включён по умолчанию, `RENDER_FAST=0/off`
+возвращает прежний Pillow-путь) и базовый слой сцен-подложек в один проход `gs_render`
+(включён по умолчанию, `RENDER_BASE_SINGLE_PASS=0/off` возвращает прежний путь).
+Итог на стенде: `assemble_and_render` 225,9→44,3 с (×5,10), сцены 210,8→27,7 с (×7,60),
+весь стенд 229,7→48,2 с (×4,77); PSNR неподвижного слоя 45,51 дБ, SSIM 0,99607,
+разрешение/частота/звук без изменений.
+
+### 10.3. Интерполяция кадров до 60 fps
+
+`ANIM_INTERP_FPS` (по умолчанию `0`/выкл; целое 24–120, например `60`) — в
+`shorts_bot/media/gs_animate_batch.py::_upscale_anim` клипы оживления после апскейла
+прогоняются через `minterpolate` (`fps=<N>:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1`)
+и кодируются прежними параметрами (`libx264 -crf 17 -preset veryfast -pix_fmt yuv420p`,
+звук copy). `ANIM_UPSCALE=off` при заданном `ANIM_INTERP_FPS` оставляет только
+интерполяцию. При выключенной опции команда ffmpeg в точности прежняя. `gs_config_check`
+валидирует значение; `.env.example`, `README.md`, `ROADMAP.md` обновлены. Тесты —
+`tests/test_anim_interp.py` (моки subprocess, без сети и реального оживления);
+вне тестов проверено реальным ffmpeg: 270×480 30 fps 0,5 с → 1080×1920 60 fps.
+
+### 10.4. Новые шаблоны стилей
+
+В `shorts_bot/content/prompts/styles.json` добавлено 7 шаблонов (всего 14):
+`neon-cyberpunk`, `watercolor`, `retro-poster`, `claymation`, `comic-ink`,
+`isometric-3d`, `macro-photo`. Синхронизированы `FALLBACK_STYLES` в
+`shorts_bot/content/gs_styles.py` и `STYLES` в `shorts_bot/infra/gs_config.py`;
+`_normalize_styles` дедуплицирует `niches`. Тесты в `tests/test_gs_styles.py` покрывают
+валидацию, авто-подбор по нишам, выбор по фиксированному id и дедупликацию. Новые
+площадки публикации не добавлялись.
+
+### 10.5. Переход на pytest
+
+- `pyproject.toml`: `[tool.pytest.ini_options]` (`minversion = "8.0"`,
+  `testpaths = ["tests"]`, `python_files = ["test_*.py"]`,
+  `addopts = "-ra --strict-markers --strict-config"`, `norecursedirs`).
+- CI: `.github/workflows/tests.yml` — шаги `Install pytest` (`pytest==9.2.0`) и
+  `Run tests` (`python -X utf8 -m pytest`); `.github/workflows/shorts.yml` — шаг
+  `Unit tests (pytest)` (`python -m pip install "pytest==9.2.0"` и `python -X utf8 -m pytest -q`).
+  `pytest` — тестовая зависимость и в `requirements.txt` не входит (как `ruff`/`mypy`;
+  `scripts/test_requirements.py` проверяет ровно 5 тестовых пинов из `requirements.txt`).
+- Guard-тесты `tests/test_workflow_guards.py` обновлены: проверяют `python -X utf8 -m pytest`
+  и пин `pytest==9.2.0` в CI и отсутствие `-m unittest discover` в workflow генерации.
+- Нативные pytest-модули (функции, `parametrize`, `pytest.raises`, фикстуры `tmp_path`):
+  `tests/test_anim_interp.py`, `tests/test_gs_compose.py`, `tests/test_gs_styles.py`,
+  `tests/test_workflow_guards.py`, `tests/test_requirements_and_audit.py` и мелкие
+  модули без классов. Остальные файлы остаются на `unittest.TestCase` и собираются
+  pytest без изменений; штатная команда набора — `python -X utf8 -m pytest`.
+
+### 10.6. Что не делалось
+
+- Параллельные генерация изображений и TTS (кандидат ROADMAP) — не реализовано,
+  поведение по умолчанию прежнее (последовательно).
+- Пункт 2 из «Ближайших шагов» ROADMAP: тесты реальных веток
+  `shorts_bot/hf/gs_hf_animate.py`, сводка батча оживления в `run_summary`, поднятие
+  `HF_ANIM_PARALLEL` с 2 до 3 — не трогались.
+- Новые площадки публикации не добавлялись.
+
+### Результаты проверок (итог ветки)
+
+| Команда (в `.worktrees/repo-structure`) | Результат |
+|---|---|
+| `python -X utf8 -m pytest` | итог после этапа 6 — в отчёте агента; на этапе внедрения конфигурации: 1188 passed, 23 skipped, 415 subtests passed |
+| `python -m ruff check .` | `All checks passed!` |
+| `python -m mypy` | `Success: no issues found in 38 source files` |
+| `python -X utf8 scripts/check_lock.py` | `OK: requirements.lock актуален: 25 пинов … записей в lock 86` |
+| `python -X utf8 scripts/test_requirements.py` | проверка 5 тестовых пинов пройдена |
+| `python -X utf8 generate_short.py --help` | справка точки входа, код возврата 0 |
+
+Живые генерации/оживление, сетевые вызовы и публикации не выполнялись; ничего не
+публиковалось в GitHub.
