@@ -1,5 +1,9 @@
 # Отчёт о проверке (волны 1–3b)
 
+> Пути к модулям в разделах 1–7 актуализированы под пакет `shorts_bot/` (этап 2,
+> 22.12.2026): исторические результаты волн сохранены как есть, актуальные итоги
+> рефакторинга — в разделе 8.
+
 Проверка выполнена 20.12.2026 локально, **без сети и без публикаций**, после волн 1–3b
 (коммиты `f23fb90`, `d544945`, `d14c108`, `f34858c`, `b754fc7`). Рабочая папка проекта при
 проверке не менялась; все ручные запуски выполнялись в отдельной временной папке
@@ -20,7 +24,7 @@
 - Python 3.12, `cwd` — временная папка, `PYTHONPATH` не задавался, все данные (state, runs,
   run_summary.json, run.log) оставались во временной папке.
 - В локальном окружении не установлен `moviepy`, поэтому прямой запуск `generate_short.py`
-  падает на импорте: `ModuleNotFoundError: No module named 'moviepy'` (`gs_clips.py:44`).
+  падает на импорте: `ModuleNotFoundError: No module named 'moviepy'` (`shorts_bot/media/gs_clips.py:44`).
   Для CLI-проверок использовалась та же заглушка, что и в unit-тестах, —
   `tests/_stubs.py:install_moviepy_stub()` (временный runner: `sys.path` на репозиторий,
   `runpy.run_path("generate_short.py", run_name="__main__")`). На поведение проверяемых
@@ -102,18 +106,63 @@ docs/verification.md).
 ## 6. Волна 5 (локально, 20.12.2026)
 
 - `python -X utf8 -m unittest discover -s tests` → `Ran 981 tests in 6.4s`, `OK (skipped=23)`; `python -m ruff check .` → `All checks passed!`.
-- Стадия `qa` (`gs_qa.py`; вызов в `generate_short.py` после миниатюр и до публикации, без ретраев): `QA_ENABLED` (по умолчанию on), `QA_GATE` (по умолчанию on — error-issues останавливают публикацию, текст «QA: брак — публикация остановлена — …»); отчёты `runs/<run_id>/qa_{ru,en}.json`; сводка в `run_summary.json` → `qa`.
+- Стадия `qa` (`shorts_bot/qa/gs_qa.py`; вызов в `generate_short.py` после миниатюр и до публикации, без ретраев): `QA_ENABLED` (по умолчанию on), `QA_GATE` (по умолчанию on — error-issues останавливают публикацию, текст «QA: брак — публикация остановлена — …»); отчёты `runs/<run_id>/qa_{ru,en}.json`; сводка в `run_summary.json` → `qa`.
 - LUFS-цель QA по умолчанию приведена к рендеру loudnorm: `DEFAULT_LUFS_TARGET = -14.0` (было −16).
 - Адаптивный темп TTS (`gs_tts.tts_words_per_sec`/`record_tts_speed`, `<TTS_CACHE_DIR>/tts_speed.json`, EMA α=0.3), бюджет слов от скорости (`gs_script.words_budget`), стадия `tts` (`_stage_tts`) с ранним fail при превышении `MAX_TOTAL_SEC`; `timings` и `cache` (hits/misses tts/images) в `run_summary.json`.
-- moviepy last-frame и порядок выбора HF Space (`gs_clips.py`, `gs_hf_common.py`, `gs_hf_image.py`, `gs_hf_animate.py`).
+- moviepy last-frame и порядок выбора HF Space (`shorts_bot/media/gs_clips.py`, `shorts_bot/hf/gs_hf_common.py`, `shorts_bot/hf/gs_hf_image.py`, `shorts_bot/hf/gs_hf_animate.py`).
 - Живые TTS/ffmpeg/сеть/платные API не вызывались — только mocked unit-тесты.
 
 ## 7. Волна 6 (локально, 20.12.2026)
 
 - `python -X utf8 -m unittest discover -s tests` → `Ran 1031 tests in 6.9s`, `OK (skipped=23)`; `python -m ruff check .` → `All checks passed!`.
-- Библиотека визуальных стилей кадров: `gs_styles.py` + `prompts/styles.json` (версия 1; 7 стилей: `pixar-3d`, `soft-2d`, `flat-2d`, `cinematic-3d`, `netflix-kids`, `realistic-3d`, `pastel-digital`; поля `id`, `title`, `visual`, `niches`). При отсутствии или поломке файла — встроенный запасной список `FALLBACK_STYLES` и предупреждение в лог.
+- Библиотека визуальных стилей кадров: `shorts_bot/content/gs_styles.py` + `shorts_bot/content/prompts/styles.json` (версия 1; 7 стилей: `pixar-3d`, `soft-2d`, `flat-2d`, `cinematic-3d`, `netflix-kids`, `realistic-3d`, `pastel-digital`; поля `id`, `title`, `visual`, `niches`). При отсутствии или поломке файла — встроенный запасной список `FALLBACK_STYLES` и предупреждение в лог.
 - `PROMPT_STYLE` (`auto` по умолчанию — стиль по ключевым словам темы из `niches`, без повтора предыдущего стиля; `random` — случайный, как раньше; `<id>` — закрепить один стиль, напр. `PROMPT_STYLE=pixar-3d`; неизвестный id → предупреждение и откат в `auto`). Выбор — `gs_styles.choose_style(topic, last_id=...)` в `gs_script.make_video_prompt`; в лог пишется строка «Стиль: <title> (<id>), режим <mode>».
-- `gs_state.py`: `last_prompt_style()` / `set_last_prompt_style()` — ключ `last_prompt_style` в `state.json` (запись под `state_lock`), чтобы стиль не повторялся между запусками; `generate_short.py` сохраняет id стиля после успешной стадии `script`.
-- `gs_run_summary.py`: в `run_summary.json` добавлено поле `style`: `{"id", "title", "mode"}` (или `{}`, если стадия `script` не дошла).
-- Новые файлы: `gs_styles.py`, `prompts/styles.json`, `tests/test_gs_styles.py`, `tests/test_gs_styles_integration.py`. Изменённые: `gs_script.py`, `gs_state.py`, `generate_short.py`, `gs_run_summary.py`, `.env.example`, `README.md`, `ROADMAP.md`, `docs/verification.md`.
+- `shorts_bot/infra/gs_state.py`: `last_prompt_style()` / `set_last_prompt_style()` — ключ `last_prompt_style` в `state.json` (запись под `state_lock`), чтобы стиль не повторялся между запусками; `generate_short.py` сохраняет id стиля после успешной стадии `script`.
+- `shorts_bot/infra/gs_run_summary.py`: в `run_summary.json` добавлено поле `style`: `{"id", "title", "mode"}` (или `{}`, если стадия `script` не дошла).
+- Новые файлы: `shorts_bot/content/gs_styles.py`, `shorts_bot/content/prompts/styles.json`, `tests/test_gs_styles.py`, `tests/test_gs_styles_integration.py`. Изменённые: `shorts_bot/content/gs_script.py`, `shorts_bot/infra/gs_state.py`, `generate_short.py`, `shorts_bot/infra/gs_run_summary.py`, `.env.example`, `README.md`, `ROADMAP.md`, `docs/verification.md`.
 - Живые TTS/ffmpeg/сеть/платные API не вызывались — только mocked unit-тесты.
+
+## 8. Этап 2: структурный рефакторинг (локально, 22.12.2026)
+
+Работа выполнена в ветке `refactor/repo-structure` (worktree `.worktrees/repo-structure`) от
+актуального `origin/main` (`266b2ba`), без сети и публикаций; `main` не изменялся, push и PR
+не выполнялись.
+
+- **Структура.** 43 модуля `gs_*.py` перенесены в пакет `shorts_bot/`:
+  `infra/` (17), `hf/` (4), `media/` (11 + `kaggle_kernel_template.txt`), `content/`
+  (5 + `prompts/styles.json`), `publish/` (5), `qa/` (1); `gs_cli.py` — в корень пакета.
+  Точка входа `generate_short.py` осталась в корне. Импорты кода переведены на пакетные
+  пути (129 замен в 33 файлах), динамические имена модулей в `gs_stage_policy` — на
+  `shorts_bot.*` (`importlib.import_module`).
+- **Обратная совместимость.** В корне оставлены 44 тонких shim-модуля `gs_*.py`: при
+  импорте подменяют себя модулем пакета (`sys.modules[__name__]`), при запуске скриптом
+  вызывают `runpy.run_module(..., run_name="__main__")`. Старые импорты мигрируют на новый
+  код без дублирования модулей (один объект), поэтому атрибутные патчи и
+  `python gs_topics.py --self-test` работают и через shim. Это переходный слой;
+  основной код и тесты используют `shorts_bot`.
+- **Тесты.** 41 файл: 86 импортов, 73 строковые цели `mock.patch`, 3 subprocess-строки,
+  `test_gs_refactor` (пакетные модули через `importlib.import_module`), ожидание self-test
+  в `test_gs_hf_image`. `test_hf_common_refactor` проверяет лист пакетных импортов по
+  `common.__file__`. `patch.object`-цели и контракт атрибутов `generate_short` сохранены.
+- **CI и конфигурация.** `shorts.yml`: self-test — `python -m shorts_bot.infra.gs_topics`,
+  `...content.gs_tts`, `...hf.gs_hf_animate`, `...hf.gs_hf_image`; inline-импорты
+  `gs_token_seal` в шагах шифрования и ротации VK refresh-токена — из
+  `shorts_bot.infra.gs_token_seal`. `pyproject.toml`: `[tool.mypy].files` — 36 путей
+  модулей пакета.
+- **Документация.** `README.md`, `ROADMAP.md`, `docs/verification.md`,
+  `docs/adr/0002-vk-refresh-token-sealing.md` обновлены под новые пути.
+
+### Результаты проверок
+
+| Команда (в `.worktrees/repo-structure`) | Результат |
+|---|---|
+| `python -X utf8 -m unittest discover -s tests -v` | `Ran 1155 tests`, `OK (skipped=23)` |
+| `python -m ruff check .` | `All checks passed!` |
+| `python -m mypy` | `Success: no issues found in 36 source files` |
+| `python -X utf8 scripts/check_lock.py` | `OK: requirements.lock актуален: 25 пинов … записей в lock 86` |
+
+Проверки после каждого коммита давали тот же результат (для шагов с промежуточным
+состоянием рабочей копии — на чистом checkout HEAD в отдельном worktree). Живые
+генерации/оживление, сетевые вызовы, публикации и реальный запуск GitHub Actions не
+выполнялись. Разделы 1–7 — исторические результаты волн на 20.12.2026 (857, 981 и 1031
+тест соответственно), они не пересчитывались.
