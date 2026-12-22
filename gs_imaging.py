@@ -1,16 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Базовые операции с изображениями (leaf-модуль, без moviepy)."""
+"""Совместимость импорта: код перенесён в ``shorts_bot.media.gs_imaging``.
 
-from PIL import Image
+Тонкий shim для старых импортов ``import gs_imaging`` / ``from gs_imaging import ...`` и
+запуска ``python gs_imaging.py ...``. Новый код импортирует из пакета ``shorts_bot``.
+"""
+import sys
 
+if __name__ == "__main__":
+    import runpy
 
-def cover_crop(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
-    """Кадрирование с заполнением целевого прямоугольника (как в gs_clips)."""
-    scale = max(target_w / img.width, target_h / img.height)
-    new_w = max(target_w, int(round(img.width * scale)))
-    new_h = max(target_h, int(round(img.height * scale)))
-    if (new_w, new_h) != img.size:
-        img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    left = (new_w - target_w) // 2
-    top = (new_h - target_h) // 2
-    return img.crop((left, top, left + target_w, top + target_h))
+    runpy.run_module("shorts_bot.media.gs_imaging", run_name="__main__", alter_sys=True)
+else:
+    from shorts_bot.media import gs_imaging as _module
+
+    sys.modules[__name__] = _module

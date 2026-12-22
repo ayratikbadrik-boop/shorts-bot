@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Совместимость Pillow 10+ с MoviePy 1.0.3.
+"""Совместимость импорта: код перенесён в ``shorts_bot.infra.gs_pil_compat``.
 
-MoviePy 1.0.3 обращается к Image.ANTIALIAS, который удалён в Pillow 10.
-Импортировать этот модуль нужно ДО `moviepy`.
+Тонкий shim для старых импортов ``import gs_pil_compat`` / ``from gs_pil_compat import ...`` и
+запуска ``python gs_pil_compat.py ...``. Новый код импортирует из пакета ``shorts_bot``.
 """
-import PIL.Image
+import sys
 
-# Типы Pillow не объявляют устаревший алиас ANTIALIAS, а на Pillow < 9.1
-# у Image нет перечисления Resampling — берём LANCZOS оттуда, где он есть.
-_pil_lanczos = getattr(PIL.Image, "Resampling", PIL.Image).LANCZOS
-if not hasattr(PIL.Image, "ANTIALIAS"):
-    # Алиаса ANTIALIAS нет в типах Pillow — присваиваем его точечно.
-    PIL.Image.ANTIALIAS = _pil_lanczos  # type: ignore[attr-defined]
+if __name__ == "__main__":
+    import runpy
+
+    runpy.run_module("shorts_bot.infra.gs_pil_compat", run_name="__main__", alter_sys=True)
+else:
+    from shorts_bot.infra import gs_pil_compat as _module
+
+    sys.modules[__name__] = _module

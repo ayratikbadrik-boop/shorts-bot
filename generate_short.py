@@ -82,7 +82,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-import gs_dotenv
+from shorts_bot.infra import gs_dotenv
 gs_dotenv.load_env_file()  # .env: override=False, тихий no-op если файла/пакета нет
 
 if __name__ == "__main__" and any(
@@ -90,29 +90,29 @@ if __name__ == "__main__" and any(
 ):
     # --help и --check-config не должны требовать moviepy и прочих
     # зависимостей рендера: отвечаем на них до тяжёлых импортов ниже.
-    import gs_cli
+    from shorts_bot import gs_cli
 
     def _cli_only_runner(**_kwargs):  # pragma: no cover - сюда не попадаем
         return 0
 
     sys.exit(gs_cli.main(sys.argv[1:], runner=_cli_only_runner))
 
-import gs_api
-import gs_cache
-import gs_cli
-import gs_manifest
-import gs_progress
-import gs_settings
-import gs_publish
-import gs_stage_policy as stage_policy
-import gs_styles
+from shorts_bot.media import gs_api
+from shorts_bot.infra import gs_cache
+from shorts_bot import gs_cli
+from shorts_bot.infra import gs_manifest
+from shorts_bot.infra import gs_progress
+from shorts_bot.infra import gs_settings
+from shorts_bot.publish import gs_publish
+from shorts_bot.infra import gs_stage_policy as stage_policy
+from shorts_bot.content import gs_styles
 
-from gs_cache import mark_stage, run_dir, stage_done
-from gs_clips import _prepare_image, build_anim_clip, make_clip
-from gs_config_check import check_config
-from gs_env import env_bool
-from gs_redact import redact
-from gs_config import (
+from shorts_bot.infra.gs_cache import mark_stage, run_dir, stage_done
+from shorts_bot.media.gs_clips import _prepare_image, build_anim_clip, make_clip
+from shorts_bot.infra.gs_config_check import check_config
+from shorts_bot.infra.gs_env import env_bool
+from shorts_bot.infra.gs_redact import redact
+from shorts_bot.infra.gs_config import (
     CHANNELS,
     CHANNELS_EN,
     COMMUNITY_TOKEN,
@@ -130,10 +130,10 @@ from gs_config import (
     YA_API_KEY,
     YT_MADE_FOR_KIDS,  # noqa: F401
 )
-from gs_hf_animate import HFAnimSkipped, hf_animate_scenes_batch  # noqa: F401
-from gs_kaggle import KaggleSkipped, animate_scenes_batch as kaggle_animate_scenes_batch  # noqa: F401
-from gs_notify import notify_failure, notify_manual, notify_success  # noqa: F401
-from gs_publish import (
+from shorts_bot.hf.gs_hf_animate import HFAnimSkipped, hf_animate_scenes_batch  # noqa: F401
+from shorts_bot.media.gs_kaggle import KaggleSkipped, animate_scenes_batch as kaggle_animate_scenes_batch  # noqa: F401
+from shorts_bot.publish.gs_notify import notify_failure, notify_manual, notify_success  # noqa: F401
+from shorts_bot.publish.gs_publish import (
     PublishSkipped,
     VkAmbiguous,
     VK_MODE,
@@ -142,8 +142,8 @@ from gs_publish import (
     send_tg,
     upload_youtube,
 )
-from gs_render import assemble_and_render, base_timeline_seconds  # noqa: F401
-from gs_script import (
+from shorts_bot.media.gs_render import assemble_and_render, base_timeline_seconds  # noqa: F401
+from shorts_bot.content.gs_script import (
     _fit_scene_text,  # noqa: F401
     _is_cta,
     make_hashtags,
@@ -154,22 +154,22 @@ from gs_script import (
     make_topic,  # noqa: F401
     make_video_prompt,
 )
-from gs_state import (is_platform_published, is_published, mark_failed, mark_published,
+from shorts_bot.infra.gs_state import (is_platform_published, is_published, mark_failed, mark_published,
                       record_publication, set_last_prompt_style, topic_on_cooldown)
-from gs_thumbnail import _add_thumb_caption, make_thumbnail
-from gs_topics import (
+from shorts_bot.media.gs_thumbnail import _add_thumb_caption, make_thumbnail
+from shorts_bot.infra.gs_topics import (
     _pick_fallback_topic,  # noqa: F401
     holiday_seed,
     read_used_topics,
     save_used_topic,
 )
-from gs_utils import plain_text  # noqa: F401
+from shorts_bot.media.gs_utils import plain_text  # noqa: F401
 
-from gs_logging import (  # noqa: F401
+from shorts_bot.infra.gs_logging import (  # noqa: F401
     _setup_logging,
     _RedactingFormatter,
 )
-from gs_animate_batch import (  # noqa: F401
+from shorts_bot.media.gs_animate_batch import (  # noqa: F401
     _upscale_anim,
     _MIN_PIPELINE_LEFT,
     _kaggle_policy,
@@ -177,13 +177,13 @@ from gs_animate_batch import (  # noqa: F401
     _accepts_deadline,
     _animate_batch,
 )
-from gs_topic_choice import (  # noqa: F401
+from shorts_bot.content.gs_topic_choice import (  # noqa: F401
     _topics_similar,
     _BANNED_STARTS,
     _is_template_topic,
     _choose_topic,
 )
-from gs_run_summary import (  # noqa: F401
+from shorts_bot.infra.gs_run_summary import (  # noqa: F401
     _utc_iso,
     _PLATFORM_BY_NAME,
     _report_result,
@@ -194,7 +194,7 @@ from gs_run_summary import (  # noqa: F401
     _build_run_summary,
     _write_run_summary,
 )
-from gs_publish_stage import (  # noqa: F401
+from shorts_bot.publish.gs_publish_stage import (  # noqa: F401
     MANIFEST_VIDEO_RU,
     MANIFEST_VIDEO_EN,
     _persist_thumb,
@@ -206,7 +206,7 @@ from gs_publish_stage import (  # noqa: F401
     _plan_from_manifest,
     _state_from_manifest,
 )
-from gs_duration_fit import (  # noqa: F401
+from shorts_bot.media.gs_duration_fit import (  # noqa: F401
     _FIT_MIN_WORDS,
     _FIT_MARGIN_SEC,
     _FIT_MAX_ROUNDS,
@@ -519,8 +519,8 @@ def _stage_tts(st: _RunState):
     Перегенерации сценария нет by design. Аудио остаётся в st.tmp_ru
     (vo{i}.wav), стадия clips возьмёт его из TTS-кэша без повторного синтеза.
     """
-    import gs_clips as _clips
-    import gs_tts as _tts
+    from shorts_bot.media import gs_clips as _clips
+    from shorts_bot.content import gs_tts as _tts
 
     durs = []
     total_words = 0
@@ -567,7 +567,7 @@ def _probe_image_cache(scene, i, st: _RunState, reuse):
     Повторяет выбор промта из gs_clips._prepare_image, ничего не создавая.
     """
     try:
-        import gs_clips as _cl
+        from shorts_bot.media import gs_clips as _cl
         cache_dir = getattr(_cl, "IMAGE_CACHE_DIR", "") or ""
         if not cache_dir:
             return None
@@ -972,8 +972,8 @@ def _qa_captions(tmp_dir, clips, n_scenes) -> list | None:
     gs_render._timeline_xf), а не на сумму длительностей клипов.
     None — если таймингов нет ни у одной сцены.
     """
-    import gs_captions
-    import gs_render
+    from shorts_bot.media import gs_captions
+    from shorts_bot.media import gs_render
 
     durs = []
     for i in range(n_scenes):
@@ -1011,7 +1011,7 @@ def _stage_qa(st: _RunState) -> None:
     найденные ошибки только печатаются в лог и попадают в отчёт.
     Стадия вызывается напрямую (не через _run_stage), поэтому без ретраев.
     """
-    import gs_qa
+    from shorts_bot.qa import gs_qa
 
     qa_enabled = gs_settings.get_bool("QA_ENABLED", True)
     st.qa = {"ok": True, "enabled": bool(qa_enabled), "reports": {}}

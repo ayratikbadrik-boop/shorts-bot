@@ -35,14 +35,23 @@ class TestRefactorStructure(unittest.TestCase):
             self.assertEqual(getattr(hi, name), getattr(common, name), name)
 
     def test_common_is_leaf(self):
-        src = (_ROOT / "gs_hf_common.py").read_text(encoding="utf-8")
+        src = Path(common.__file__).read_text(encoding="utf-8")
         tree = ast.parse(src)
         mods = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 mods.update(a.name.split(".")[0] for a in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
-                mods.add(node.module.split(".")[0])
+                if node.module.startswith("shorts_bot."):
+                    # Пакетная форма: from shorts_bot.infra import gs_settings
+                    # или from shorts_bot.infra.gs_settings import ...
+                    parts = node.module.split(".")
+                    if len(parts) >= 3:
+                        mods.add(parts[2])
+                    else:
+                        mods.update(a.name for a in node.names)
+                else:
+                    mods.add(node.module.split(".")[0])
         # gs_settings — новый leaf-слой настроек (только stdlib, без gs_*).
         self.assertEqual(mods - set(sys.stdlib_module_names) - {"gs_settings"}, set())
 

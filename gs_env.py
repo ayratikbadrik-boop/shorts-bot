@@ -1,28 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Совместимый фасад чтения настроек из переменных окружения.
+"""Совместимость импорта: код перенесён в ``shorts_bot.infra.gs_env``.
 
-Реализация живёт в gs_settings; имена clean_env/env_int/env_float/env_bool
-и их поведение (включая on_invalid и дефолт при кривом значении) сохранены.
+Тонкий shim для старых импортов ``import gs_env`` / ``from gs_env import ...`` и
+запуска ``python gs_env.py ...``. Новый код импортирует из пакета ``shorts_bot``.
 """
+import sys
 
-from gs_settings import get_bool, get_float, get_int, get_str
+if __name__ == "__main__":
+    import runpy
 
+    runpy.run_module("shorts_bot.infra.gs_env", run_name="__main__", alter_sys=True)
+else:
+    from shorts_bot.infra import gs_env as _module
 
-def clean_env(name):
-    return get_str(name, "")
-
-
-def _ignore_invalid(raw):
-    return None
-
-
-def env_int(name, default, *, on_invalid=None):
-    return get_int(name, default, on_invalid=on_invalid or _ignore_invalid)
-
-
-def env_float(name, default, *, on_invalid=None):
-    return get_float(name, default, on_invalid=on_invalid or _ignore_invalid)
-
-
-def env_bool(name, default=False, *, on_invalid=None):
-    return get_bool(name, default, on_invalid=on_invalid or _ignore_invalid)
+    sys.modules[__name__] = _module
