@@ -64,7 +64,7 @@ jobs:
         run: |
           python - <<'PY'
           import importlib.util
-          # gs_hf_animate.py работает с Gradio 5.x REST API напрямую
+          # shorts_bot/hf/gs_hf_animate.py работает с Gradio 5.x REST API напрямую
           # через httpx (БЕЗ gradio_client), поэтому критичная проверка —
           # httpx, а не gradio_client.
           #
@@ -84,10 +84,10 @@ jobs:
 
       - name: Self-tests
         run: |
-          python gs_topics.py --self-test
-          python gs_tts.py --self-test
-          python gs_hf_animate.py --self-test
-          python gs_hf_image.py --self-test
+          python -m shorts_bot.infra.gs_topics --self-test
+          python -m shorts_bot.content.gs_tts --self-test
+          python -m shorts_bot.hf.gs_hf_animate --self-test
+          python -m shorts_bot.hf.gs_hf_image --self-test
 
       - name: Lint with Ruff
         run: |
@@ -101,7 +101,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/torch
-          # Пин ревизии Silero (тот же SHA в gs_tts.py): torch.hub с ветки
+          # Пин ревизии Silero (тот же SHA в shorts_bot/content/gs_tts.py): torch.hub с ветки
           # main исполняет произвольный код из репозитория.
           key: silero-${{ vars.SILERO_REPO || 'snakers4/silero-models' }}-e382298387332f2bf461fe6eadfde99104611b0c-py312
 
@@ -169,14 +169,14 @@ jobs:
           DIALOGUE_PAUSE: ${{ vars.DIALOGUE_PAUSE || '0.35' }}
           LINK_DONATE: ${{ vars.LINK_DONATE }}
           PARTNER_LINKS: ${{ vars.PARTNER_LINKS }}
-          # HF_TOKEN — PRO-аккаунт. gs_hf_animate.py работает с Gradio 5.x
+          # HF_TOKEN — PRO-аккаунт. shorts_bot/hf/gs_hf_animate.py работает с Gradio 5.x
           # REST API напрямую через httpx. HF_I2V_SPACE — owner/name,
           # НЕ "in" и не пустое имя.
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           USE_HF_ANIM: ${{ vars.USE_HF_ANIM || 'on' }}
           # Дефолт HunyuanVideo 1.5 I2V (multimodalart/Hunyuan-Video-1-5).
           HF_I2V_SPACE: ${{ vars.HF_I2V_SPACE || 'multimodalart/Hunyuan-Video-1-5' }}
-          # Дефолты Hunyuan-параметров теперь в самом gs_hf_animate.py (v12):
+          # Дефолты Hunyuan-параметров теперь в самом shorts_bot/hf/gs_hf_animate.py (v12):
           # steps=12, guidance=1.0, do_rewrite=True, shift=5.0, seed=42,
           # length=61. Переменные ниже — только если нужно переопределить.
           # HF_STEPS / HF_GUIDANCE / HF_DO_REWRITE / HF_SEED / HF_LENGTH /
@@ -185,7 +185,7 @@ jobs:
           # Включение: Settings → Variables → USE_HF_IMAGE=on.
           # HF_IMAGE_SPACE — owner/name Space (по умолчанию официальный
           # black-forest-labs/FLUX.1-schnell); кадры и обложка идут через
-          # gs_api._flux_safe → gs_hf_image.py, при сбое — откат на ART.
+          # shorts_bot/media/gs_api.py:_flux_safe → shorts_bot/hf/gs_hf_image.py, при сбое — откат на ART.
           # В HF Space уходит английский промт (перевод через gpt/gs_llm).
           USE_HF_IMAGE: ${{ vars.USE_HF_IMAGE || 'off' }}
           HF_IMAGE_SPACE: ${{ vars.HF_IMAGE_SPACE || 'black-forest-labs/FLUX.1-schnell' }}
@@ -238,7 +238,7 @@ jobs:
           #   (DeepSeek в HF роутере сжигал лимит размышлениями, этапы
           #   2–3 длились по 4 мин на холостых ретраях);
           #   GEN_BACKEND=hf — HF основной, Yandex fallback.
-          # HF_TEXT_MODEL — модель HF-текста, сильнее дефолта в gs_api.py.
+          # HF_TEXT_MODEL — модель HF-текста, сильнее дефолта в shorts_bot/media/gs_api.py.
           GEN_BACKEND: ${{ vars.GEN_BACKEND || 'hf' }}
           HF_TEXT_MODEL: ${{ vars.HF_TEXT_MODEL || 'deepseek-ai/DeepSeek-V4-Pro' }}
         run: python -u generate_short.py
@@ -308,7 +308,7 @@ jobs:
         run: |
           python - <<'PY'
           import json, os, pathlib
-          from gs_token_seal import seal_token
+          from shorts_bot.infra.gs_token_seal import seal_token
 
           src = pathlib.Path("vk_new_refresh.txt")
           dst = pathlib.Path("vk_refresh_sealed.json")
@@ -364,7 +364,7 @@ jobs:
           python-version: "3.12"
 
       - name: Checkout
-        # Нужен только gs_token_seal.py для расшифровки; без credentials,
+        # Нужен только shorts_bot/infra/gs_token_seal.py для расшифровки; без credentials,
         # чтобы job с GH_PAT не мог коммитить от имени репозитория.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -393,7 +393,7 @@ jobs:
           python - <<'PY'
           import base64, json, os, pathlib, time, urllib.request
           from nacl import encoding, public
-          from gs_token_seal import open_token
+          from shorts_bot.infra.gs_token_seal import open_token
 
           sealed_path = pathlib.Path("token-artifact/vk_refresh_sealed.json")
           if not sealed_path.is_file():

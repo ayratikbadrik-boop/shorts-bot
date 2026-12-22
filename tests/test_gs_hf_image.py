@@ -585,7 +585,7 @@ class TestWorkflowSchedule(unittest.TestCase):
         self.assertIn("YT_MADE_FOR_KIDS: ${{ vars.YT_MADE_FOR_KIDS || 'off' }}", yml)
         self.assertIn("HF_IMAGE_SPACE: ${{ vars.HF_IMAGE_SPACE || "
                       "'black-forest-labs/FLUX.1-schnell' }}", yml)
-        self.assertIn("python gs_hf_image.py --self-test", yml)
+        self.assertIn("python -m shorts_bot.hf.gs_hf_image --self-test", yml)
 
     def test_env_example_disabled_by_default(self):
         env = (_ROOT / ".env.example").read_text(encoding="utf-8")
