@@ -115,6 +115,7 @@ REPORT_FIELDS = (
     "STAGE_TIMEOUT_SEC",
     "HF_ANIM_PARALLEL",
     "HF_ANIM_DEADLINE_SEC",
+    "ANIM_INTERP_FPS",
 )
 REPORT_DEFAULTS = {
     "PLATFORMS": DEFAULT_PLATFORMS,
@@ -135,6 +136,7 @@ REPORT_DEFAULTS = {
     "STAGE_RETRY_BACKOFF_SEC": "5",
     "STAGE_TIMEOUT_SEC": "0 (без ограничения)",
     "HF_ANIM_PARALLEL": "2",
+    "ANIM_INTERP_FPS": "0",
 }
 
 _YT_REQUIRED = ("YT_REFRESH_TOKEN", "YT_CLIENT_ID", "YT_CLIENT_SECRET")
@@ -347,6 +349,20 @@ def _check_numbers(env, errors, warnings) -> None:
         errors.append(f"HF_ANIM_DEADLINE_SEC: {bad} — ожидается число секунд больше 0")
     elif value is not None and value <= 0:
         errors.append(f"HF_ANIM_DEADLINE_SEC: {value} — должно быть больше 0 (секунды)")
+
+    # ANIM_INTERP_FPS: 0 — выкл, иначе целое 24..120; вне этого код выключает
+    # интерполяцию кадров (gs_animate_batch._interp_target_fps).
+    raw_interp = _clean(_raw(env, "ANIM_INTERP_FPS")).lower()
+    if raw_interp not in ("off", "no", "false"):
+        value, bad = _int_value(_raw(env, "ANIM_INTERP_FPS"))
+        if bad:
+            errors.append(
+                f"ANIM_INTERP_FPS: {bad} — ожидается целое число 0 (выкл) или 24..120; "
+                "сейчас интерполяция будет выключена")
+        elif value is not None and value != 0 and not 24 <= value <= 120:
+            errors.append(
+                f"ANIM_INTERP_FPS: {value} — допустимо 0 (выкл) или 24..120; "
+                "сейчас интерполяция будет выключена")
 
 
 def _check_bool_flags(env, warnings) -> None:

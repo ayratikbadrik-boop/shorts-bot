@@ -3,17 +3,52 @@
 from __future__ import annotations
 
 
+ANIM_INTERP_MIN_FPS = 24
+ANIM_INTERP_MAX_FPS = 120
+
+
+def _interp_target_fps(gs):
+    """Целевой fps интерполяции кадров из ANIM_INTERP_FPS (0 — выключено).
+
+    Пусто/не задано/off/0/мусор/вне диапазона 24..120 — интерполяция выключена
+    (прежнее поведение). По умолчанию 0: старые ролики не меняются.
+    """
+    raw = (gs.gs_settings.get_raw("ANIM_INTERP_FPS") or "").strip().lower()
+    if not raw or raw in ("off", "no", "false"):
+        return 0
+    try:
+        fps = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    if ANIM_INTERP_MIN_FPS <= fps <= ANIM_INTERP_MAX_FPS:
+        return fps
+    return 0
+
+
+def _interp_filter(target_fps):
+    """Фильтр ffmpeg: motion-compensated интерполяция кадров до target_fps."""
+    return (f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:"
+            "me_mode=bidir:vsbmc=1")
+
+
 def _upscale_anim(paths):
     """Перегоняет HF-клипы (480p) до 1080p: lanczos + unsharp.
 
     Space отдаёт клипы в 480p (480x848), а финал рендерится в 1080x1920 —
     растяжение в 2,25 раза даёт «мыло». Управление через env:
     ANIM_UPSCALE=on/off, ANIM_UPSCALE_STRENGTH (0.2..1.5, дефолт 0.7).
+    Интерполяция кадров (опционально): ANIM_INTERP_FPS=0 — выключена
+    (по умолчанию, прежнее поведение); 24..120 (например, 60) — добавить в
+    тот же проход ffmpeg фильтр minterpolate (mci/aobmc/bidir) до апскейла;
+    клипы, у которых fps уже >= целевого, не трогаются. Работает и при
+    ANIM_UPSCALE=off (тогда только интерполяция, без scale/unsharp).
     Замена на месте (os.replace), любые ошибки возвращают исходный путь —
-    апскейл не может уронить прогон.
+    апскейл/интерполяция не могут уронить прогон.
     """
     import shorts_bot.pipeline as gs
-    if not gs.env_bool("ANIM_UPSCALE", True):
+    upscale = gs.env_bool("ANIM_UPSCALE", True)
+    target_fps = _interp_target_fps(gs)
+    if not upscale and not target_fps:
         return paths
     try:
         strength = max(0.2, min(1.5, gs.gs_settings.get_float("ANIM_UPSCALE_STRENGTH", 0.7)))
@@ -29,6 +64,7 @@ def _upscale_anim(paths):
         if not p or not gs.os.path.exists(p):
             out.append(p)
             continue
+        kind = "апскейл" if upscale else "интерполяция"
         try:
             r = gs.subprocess.run(
                 [ff, "-i", p], capture_output=True, text=True, timeout=30)
@@ -37,27 +73,54 @@ def _upscale_anim(paths):
                 out.append(p)
                 continue
             w, h = int(m.group(1)), int(m.group(2))
-            short = min(w, h)
-            f = max(1080 / short, 1.0)
-            tw = max(2, int(w * f) // 2 * 2)
-            th = max(2, int(h * f) // 2 * 2)
-            if (tw, th) == (w, h):
+            if upscale:
+                short = min(w, h)
+                f = max(1080 / short, 1.0)
+                tw = max(2, int(w * f) // 2 * 2)
+                th = max(2, int(h * f) // 2 * 2)
+            else:
+                tw, th = w, h
+            need_scale = upscale and (tw, th) != (w, h)
+            cur_fps = 0.0
+            interp = False
+            if target_fps:
+                mf = gs.re.search(r"(\d+(?:\.\d+)?)\s*fps\b", r.stderr or "")
+                if mf:
+                    try:
+                        cur_fps = float(mf.group(1))
+                    except ValueError:
+                        cur_fps = 0.0
+                interp = not cur_fps or cur_fps < target_fps - 0.01
+            if not need_scale and not interp:
                 out.append(p)
                 continue
+            if not need_scale:
+                kind = "интерполяция"
+            vf = []
+            if interp:
+                vf.append(_interp_filter(target_fps))
+            if need_scale:
+                vf.append(f"scale={tw}:{th}:flags=lanczos,unsharp=5:5:{strength}:5:5:0.0")
             tmp = p + ".up.mp4"
             r2 = gs.subprocess.run(
-                [ff, "-y", "-i", p,
-                 "-vf", f"scale={tw}:{th}:flags=lanczos,unsharp=5:5:{strength}:5:5:0.0",
+                [ff, "-y", "-i", p, "-vf", ",".join(vf),
                  "-c:v", "libx264", "-crf", "17", "-preset", "veryfast",
                  "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
                  tmp],
                 capture_output=True, text=True, timeout=300)
             if r2.returncode == 0 and gs.os.path.exists(tmp) and gs.os.path.getsize(tmp) > 1000:
                 gs.os.replace(tmp, p)
-                print(f"  апскейл: {w}x{h} → {tw}x{th} ({gs.os.path.basename(p)})")
+                if need_scale:
+                    label = f"апскейл: {w}x{h} → {tw}x{th}"
+                else:
+                    label = "интерполяция"
+                if interp:
+                    label += (f", {cur_fps:g}→{target_fps} fps" if cur_fps
+                              else f", →{target_fps} fps")
+                print(f"  {label} ({gs.os.path.basename(p)})")
                 out.append(p)
             else:
-                print(f"  апскейл: ffmpeg код {r2.returncode} — оставляю как есть")
+                print(f"  {kind}: ffmpeg код {r2.returncode} — оставляю как есть")
                 try:
                     if gs.os.path.exists(tmp):
                         gs.os.remove(tmp)
@@ -65,7 +128,7 @@ def _upscale_anim(paths):
                     pass
                 out.append(p)
         except Exception as e:
-            print(f"  апскейл: пропущен ({str(e)[:60]})")
+            print(f"  {kind}: пропущен ({str(e)[:60]})")
             out.append(p)
     return out
 
