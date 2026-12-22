@@ -17,6 +17,7 @@ import time
 from typing import Any
 
 from PIL import Image
+from shorts_bot.media.gs_compose import fast_compose_enabled, render_scene_fast
 from shorts_bot.media.gs_imaging import cover_crop
 from shorts_bot.infra.gs_config import (AUDIO_COMP_RATIO, AUDIO_COMP_THRESHOLD_DB, AUDIO_HIGHPASS_HZ,
                        AUDIO_LOWPASS_HZ, LOOP_TAIL, MAX_TOTAL_SEC, MUSIC_DUCK,
@@ -155,12 +156,28 @@ def _render_scene(clip, path):
     # audio=False — принципиально. Звук промежуточных scene_i.mp4 НИКТО
     # не использует: в _build_video аудио приходит только из микса, а
     # голос собирается в _build_audio_mix_sidechain из _wav_path клипов.
+    #
+    # OPT: быстрый композит (RENDER_FAST, по умолчанию включён) — база идёт
+    # в ffmpeg напрямую, Python отдаёт только RGBA-оверлеи. Прежний путь
+    # moviepy (~95% времени сцены — покадровый blit) остаётся запасным:
+    # при RENDER_FAST=0, для нестандартных клипов (анимация) и при сбое.
     try:
-        clip.write_videofile(
-            path, fps=RENDER_FPS, codec="libx264",
-            audio=False, preset="veryfast", threads=os.cpu_count(),
-            ffmpeg_params=["-crf", "16", "-pix_fmt", "yuv420p"],
-            logger=None)
+        rendered = False
+        if fast_compose_enabled():
+            try:
+                rendered = render_scene_fast(
+                    clip, path, RENDER_FPS, ffmpeg_exe=_ffmpeg_exe(),
+                    threads=os.cpu_count())
+            except Exception as e:
+                print(f"Сцена {os.path.basename(path)}: быстрый композит не удался "
+                      f"({type(e).__name__}: {str(e)[:160]}) — рендерю прежним путём")
+                rendered = False
+        if not rendered:
+            clip.write_videofile(
+                path, fps=RENDER_FPS, codec="libx264",
+                audio=False, preset="veryfast", threads=os.cpu_count(),
+                ffmpeg_params=["-crf", "16", "-pix_fmt", "yuv420p"],
+                logger=None)
     finally:
         layers = list(getattr(clip, "clips", None) or [])
         try:
@@ -432,6 +449,9 @@ def assemble_and_render(clips, tmp, out_path):
     if not clips:
         raise RuntimeError("assemble_and_render: пустой список клипов")
     t0 = time.time()
+    # Профилирование: длительность каждого шага сборки в секундах.
+    # На логику и результат не влияет, только печать в лог.
+    timings: dict[str, float] = {}
 
     durs = [float(c.duration) for c in clips]
     # FIX: раньше XF не валидировался. Если TTS/рендер дал сцену короче
@@ -460,6 +480,7 @@ def assemble_and_render(clips, tmp, out_path):
 
     print(f"Рендер сцен: {len(clips)} шт")
     scene_files = []
+    _t = time.time()
     for i, c in enumerate(clips):
         p = os.path.join(tmp, f"scene_{i}.mp4")
         try:
@@ -473,7 +494,9 @@ def assemble_and_render(clips, tmp, out_path):
                 except OSError:
                     pass
             raise
+    timings["сцены"] = time.time() - _t
 
+    _t = time.time()
     tail_file = None
     tail_fade = 0.0
     if LOOP_TAIL > 0:
@@ -489,6 +512,7 @@ def assemble_and_render(clips, tmp, out_path):
                 print(f"Петля финала: кроссфейд в первый кадр (+{LOOP_TAIL:.1f} с)")
             except Exception as e:
                 print(f"Хвост петли не добавился ({str(e)[:80]})")
+    timings["хвост"] = time.time() - _t
     total = base_total + LOOP_TAIL - tail_fade if tail_file else base_total
 
     if MAX_TOTAL_SEC > 0 and total > MAX_TOTAL_SEC:
@@ -508,8 +532,11 @@ def assemble_and_render(clips, tmp, out_path):
             )
 
     music_path = os.path.join(tmp, "music.wav")
+    _t = time.time()
     make_music(total + 0.5, music_path)
+    timings["музыка"] = time.time() - _t
 
+    _t = time.time()
     pop_path = os.path.join(tmp, "pop.wav")
     whoosh_path = os.path.join(tmp, "whoosh.wav")
     pops = [(s, POP_VOLUME) for s in starts]
@@ -527,7 +554,9 @@ def assemble_and_render(clips, tmp, out_path):
             make_whoosh(whoosh_path)
         except Exception as e:
             print(f"whoosh не сгенерировался ({e})")
+    timings["эффекты"] = time.time() - _t
 
+    _t = time.time()
     mix_wav = os.path.join(tmp, "final_mix.wav")
     _build_audio_mix_sidechain(
         clips, starts, durs, tmp, total, mix_wav,
@@ -535,14 +564,19 @@ def assemble_and_render(clips, tmp, out_path):
         duck_amount=MUSIC_DUCK,
     )
     mix_dur = _probe_audio_dur(mix_wav)
+    timings["микс"] = time.time() - _t
     print(f"Микс собран: длительность {mix_dur} с (ожидалось {total:.1f} с)")
 
     print(f"Итоговая длительность: {total:.1f} с (цель 38-50)")
     tmp_out = out_path + ".tmp.mp4"
+    _t = time.time()
     try:
         _build_video(scene_files, tail_file, tail_fade, durs[-1], durs[0], tmp,
                      starts, total, mix_wav, tmp_out, xf=xf_eff)
+        timings["видео"] = time.time() - _t
+        _t = time.time()
         normalize_audio(tmp_out)
+        timings["нормализация"] = time.time() - _t
         os.replace(tmp_out, out_path)
     except Exception:
         try:
@@ -555,4 +589,7 @@ def assemble_and_render(clips, tmp, out_path):
         size_mib = os.path.getsize(out_path) // 1024 // 1024
     except OSError:
         size_mib = -1
-    print(f"Файл готов: {out_path} ({size_mib} MiB), сборка {time.time() - t0:.1f} c")
+    elapsed = time.time() - t0
+    profile = ", ".join(f"{k} {v:.1f} с" for k, v in timings.items())
+    print(f"[profile] сборка: {profile}, итого {elapsed:.1f} с")
+    print(f"Файл готов: {out_path} ({size_mib} MiB), сборка {elapsed:.1f} c")

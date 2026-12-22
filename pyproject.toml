@@ -62,6 +62,7 @@ files = [
     "shorts_bot/media/gs_api.py",
     "shorts_bot/media/gs_captions.py",
     "shorts_bot/media/gs_clips.py",
+    "shorts_bot/media/gs_compose.py",
     "shorts_bot/media/gs_duration_fit.py",
     "shorts_bot/media/gs_imaging.py",
     "shorts_bot/media/gs_render.py",
