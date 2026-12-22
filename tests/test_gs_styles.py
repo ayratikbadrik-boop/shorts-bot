@@ -16,7 +16,10 @@ from shorts_bot.content import gs_styles
 EXPECTED_IDS = [
     "pixar-3d", "soft-2d", "flat-2d", "cinematic-3d",
     "netflix-kids", "realistic-3d", "pastel-digital",
+    "neon-cyberpunk", "watercolor", "retro-poster", "claymation",
+    "comic-ink", "isometric-3d", "macro-photo",
 ]
+NEW_IDS = EXPECTED_IDS[7:]
 
 
 def _write(path, data):
@@ -127,6 +130,31 @@ class TestLoadStyles(unittest.TestCase):
             {"id": "b", "title": "b", "visual": "v2", "niches": []},
         ])
 
+    def test_repo_styles_extra_validation(self):
+        raw = json.loads(gs_styles.STYLES_PATH.read_text(encoding="utf-8"))
+        styles = raw["styles"]
+        ids = [s["id"] for s in styles]
+        self.assertEqual(len(ids), len(set(ids)), "id стилей должны быть уникальны")
+        self.assertGreaterEqual(len(styles), 10)
+        for s in styles:
+            self.assertEqual(set(s.keys()), {"id", "title", "visual", "niches"})
+            self.assertGreaterEqual(len(s["title"]), 2)
+            self.assertGreaterEqual(len(s["visual"]), 20)
+            self.assertEqual(len(s["niches"]), len(set(s["niches"])),
+                             f"{s['id']}: повторы в niches")
+            for n in s["niches"]:
+                self.assertGreaterEqual(len(n), 3)
+
+    def test_new_templates_present_in_file_and_fallback(self):
+        loaded = gs_styles.load_styles()
+        by_id = {s["id"]: s for s in loaded}
+        self.assertEqual([i for i in NEW_IDS if i in by_id], NEW_IDS)
+        fallback_by_id = {s["id"]: s for s in gs_styles.FALLBACK_STYLES}
+        for sid in NEW_IDS:
+            self.assertEqual(by_id[sid], fallback_by_id[sid], sid)
+            self.assertIn(by_id[sid]["visual"], gs_config.STYLES, sid)
+            self.assertNotEqual(by_id[sid]["title"], sid, sid)
+
     def test_fallback_returns_fresh_copies(self):
         with tempfile.TemporaryDirectory() as d:
             missing = os.path.join(d, "nope.json")
@@ -212,6 +240,48 @@ class TestChooseStyle(unittest.TestCase):
         self.assertEqual(len(fake.pools[0]), len(EXPECTED_IDS))
         self.assertEqual(chosen["id"], "pixar-3d")  # last не исключается
         self.assertEqual(gs_styles.last_choice()["mode"], "random")
+
+    def test_auto_matches_new_style_niches(self):
+        cases = {
+            "Будущее нейросетей и роботов": "neon-cyberpunk",
+            "Путешествие на остров: закат и пейзаж": "watercolor",
+            "История ретро-плаката и моды": "retro-poster",
+            "Лепка из пластилина своими руками": "claymation",
+            "Как стать чемпионом: спорт и футбол": "comic-ink",
+            "Деньги, финансы и инвестиции": "isometric-3d",
+            "Макросъёмка капли росы": "macro-photo",
+        }
+        for topic, expected in cases.items():
+            with self.subTest(topic=topic):
+                chosen = gs_styles.choose_style(topic, mode="auto",
+                                                rng=random.Random(1))
+                self.assertEqual(chosen["id"], expected)
+                self.assertEqual(gs_styles.last_choice()["mode"], "auto")
+
+    def test_new_style_available_for_fixed_id(self):
+        for sid in NEW_IDS:
+            chosen = gs_styles.choose_style("любая тема", mode=sid)
+            self.assertEqual(chosen["id"], sid)
+            self.assertEqual(gs_styles.last_choice()["mode"], sid)
+        chosen = gs_styles.choose_style("тема", mode="WATERCOLOR")
+        self.assertEqual(chosen["id"], "watercolor")
+
+    def test_unknown_id_warning_lists_new_styles(self):
+        _chosen, out = _capture_stdout(lambda: gs_styles.choose_style(
+            "Интересные факты о котах", mode="no-such-style",
+            rng=random.Random(0)))
+        for sid in NEW_IDS:
+            self.assertIn(sid, out)
+
+    def test_normalize_strips_duplicate_niches(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = _write(Path(d) / "dupniches.json", {"styles": [
+                {"id": "x", "visual": "v", "niches": [" Кот ", "кот", "", "  ", "пёс"]},
+                {"id": "y", "visual": "v", "niches": [123, "  пёс "]},
+            ]})
+            styles = gs_styles.load_styles(p)
+        self.assertEqual(styles[0]["niches"], ["кот", "пёс"])
+        self.assertEqual(styles[1]["niches"], ["123", "пёс"])
 
     def test_fixed_id_mode(self):
         chosen = gs_styles.choose_style("любая тема", mode="flat-2d",
