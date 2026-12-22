@@ -8,6 +8,9 @@ env/
 
 # Кэш и временные данные
 .cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 *.tmp
 tests/tmp*/
 tests/.state-test-*

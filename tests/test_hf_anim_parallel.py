@@ -407,6 +407,11 @@ class TestQuotaAndErrors(_Base):
             # Первый воркер: дождаться, пока второй войдёт в конструктор,
             # затем зафиксировать квоту.
             second_in_factory.wait(timeout=3.0)
+            # Сначала фиксируем квоту (quota_hit — тот же объект, что stop_event),
+            # и только потом отпускаем второй поток: иначе гонка — он успевал
+            # выйти из конструктора и пройти проверку квоты до _note_quota.
+            if stop_event is not None:
+                stop_event.set()
             quota.set()
             raise gs_hf_animate.HFQuotaExhausted("quota ZeroGPU")
 

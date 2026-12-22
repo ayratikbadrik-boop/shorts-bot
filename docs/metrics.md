@@ -94,7 +94,7 @@
 
 ## Как пересобрать метрики
 
-1. Взять токен `GITHUB_MCP_TOKEN` из `C:\Users\ayrat\.dsh\.credentials.yaml` (не коммитить и не печатать). Использовать `requests.Session()` с заголовками `Authorization: Bearer <token>`, `User-Agent: v`, `Accept: application/vnd.github+json` и retry-циклом (в этом окружении возможны `SSL CERTIFICATE_VERIFY_FAILED`).
+1. Взять токен `GITHUB_MCP_TOKEN` из переменной окружения (не коммитить и не печатать; в CI он доступен как секрет репозитория). Использовать `requests.Session()` с заголовками `Authorization: Bearer <token>`, `User-Agent: v`, `Accept: application/vnd.github+json` и retry-циклом (в этом окружении возможны `SSL CERTIFICATE_VERIFY_FAILED`).
 2. Запросить метаданные прогона: `GET https://api.github.com/repos/ayratikbadrik-boop/shorts-bot/actions/runs/<run_id>` → `created_at`, `updated_at`, `conclusion`, `head_sha`, `run_number`.
 3. Запросить джобы и шаги: `GET .../actions/runs/<run_id>/jobs?per_page=100` → `started_at` / `completed_at` по джобам и шагам.
 4. Скачать логи: `GET .../actions/runs/<run_id>/logs` (редирект на zip), распаковать, взять файл `generate/<N>_Run generator.txt` (в старых выгрузках — `3_generate.txt`). Логи большие — фильтровать скриптом и печатать только выжимки.
