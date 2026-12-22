@@ -490,7 +490,8 @@ class TestSpaceOrderAndPreference(unittest.TestCase):
             c.space = space
             return c
 
-        def fake_retry(client, img_path, prompt, scene_deadline, token):
+        def fake_retry(client, img_path, prompt, scene_deadline, token,
+                       stop_event=None):
             attempted.append(client.space)
             if client.space == "owner/a":
                 return None
