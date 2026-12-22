@@ -277,11 +277,15 @@ docs/verification.md).
   `scripts/test_requirements.py` проверяет ровно 5 тестовых пинов из `requirements.txt`).
 - Guard-тесты `tests/test_workflow_guards.py` обновлены: проверяют `python -X utf8 -m pytest`
   и пин `pytest==9.2.0` в CI и отсутствие `-m unittest discover` в workflow генерации.
-- Нативные pytest-модули (функции, `parametrize`, `pytest.raises`, фикстуры `tmp_path`):
-  `tests/test_anim_interp.py`, `tests/test_gs_compose.py`, `tests/test_gs_styles.py`,
-  `tests/test_workflow_guards.py`, `tests/test_requirements_and_audit.py` и мелкие
-  модули без классов. Остальные файлы остаются на `unittest.TestCase` и собираются
-  pytest без изменений; штатная команда набора — `python -X utf8 -m pytest`.
+- Переведено на нативный pytest (функции, `parametrize`, `pytest.raises`, фикстуры
+  `tmp_path`/`monkeypatch`; 9 файлов): `tests/test_anim_interp.py`, `tests/test_gs_compose.py`,
+  `tests/test_gs_styles.py`, `tests/test_workflow_guards.py`, `tests/test_requirements_and_audit.py`,
+  `tests/test_gs_env.py`, `tests/test_gs_config.py`, `tests/test_duration_fit.py`,
+  `tests/test_gs_dotenv.py`. Сохранены все прежние сценарии (включая реальный
+  ffmpeg-smoke в `test_gs_compose.py`).
+- Остальные 37 файлов `tests/test_*.py` (из 46) остаются на `unittest.TestCase`
+  и собираются/исполняются pytest без изменений; штатная команда набора —
+  `python -X utf8 -m pytest`.
 
 ### 10.6. Что не делалось
 
@@ -296,7 +300,7 @@ docs/verification.md).
 
 | Команда (в `.worktrees/repo-structure`) | Результат |
 |---|---|
-| `python -X utf8 -m pytest` | итог после этапа 6 — в отчёте агента; на этапе внедрения конфигурации: 1188 passed, 23 skipped, 415 subtests passed |
+| `python -X utf8 -m pytest` | `1271 passed, 23 skipped, 401 subtests passed in 29.04s` (pytest 9.2.0; 23 skip — PyNaCl/шифрование и Windows-only/сетевые ветки) |
 | `python -m ruff check .` | `All checks passed!` |
 | `python -m mypy` | `Success: no issues found in 38 source files` |
 | `python -X utf8 scripts/check_lock.py` | `OK: requirements.lock актуален: 25 пинов … записей в lock 86` |
