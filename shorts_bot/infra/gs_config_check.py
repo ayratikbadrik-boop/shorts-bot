@@ -114,6 +114,8 @@ REPORT_FIELDS = (
     "STAGE_RETRY_BACKOFF_SEC",
     "STAGE_TIMEOUT_SEC",
     "HF_ANIM_PARALLEL",
+    "IMAGES_PARALLEL",
+    "TTS_PARALLEL",
     "HF_ANIM_DEADLINE_SEC",
     "ANIM_INTERP_FPS",
 )
@@ -136,6 +138,8 @@ REPORT_DEFAULTS = {
     "STAGE_RETRY_BACKOFF_SEC": "5",
     "STAGE_TIMEOUT_SEC": "0 (без ограничения)",
     "HF_ANIM_PARALLEL": "2",
+    "IMAGES_PARALLEL": "1",
+    "TTS_PARALLEL": "1",
     "ANIM_INTERP_FPS": "0",
 }
 
@@ -349,6 +353,20 @@ def _check_numbers(env, errors, warnings) -> None:
         errors.append(f"HF_ANIM_DEADLINE_SEC: {bad} — ожидается число секунд больше 0")
     elif value is not None and value <= 0:
         errors.append(f"HF_ANIM_DEADLINE_SEC: {value} — должно быть больше 0 (секунды)")
+
+    # IMAGES_PARALLEL / TTS_PARALLEL: число воркеров 1..4; дефолт 1 —
+    # последовательно. Нечисловое/вне диапазона код безопасно заменяет
+    # на 1 (pipeline._media_parallel_workers).
+    for name in ("IMAGES_PARALLEL", "TTS_PARALLEL"):
+        value, bad = _int_value(_raw(env, name))
+        if bad:
+            errors.append(
+                f"{name}: {bad} — ожидается целое число 1..4; сейчас будет использовано 1 "
+                "(последовательно)")
+        elif value is not None and not 1 <= value <= 4:
+            errors.append(
+                f"{name}: {value} — допустимо от 1 до 4 (1 — последовательно, 4 — максимум); "
+                "сейчас будет использовано 1")
 
     # ANIM_INTERP_FPS: 0 — выкл, иначе целое 24..120; вне этого код выключает
     # интерполяцию кадров (gs_animate_batch._interp_target_fps).
