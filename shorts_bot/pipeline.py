@@ -84,6 +84,7 @@ import subprocess  # noqa: F401
 import sys
 import tempfile
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, cast
@@ -516,6 +517,114 @@ def _run_stage(st: _RunState, name: str, fn):
         st.stage_policy_name, st.stage_timeout_sec, st.stage_deadline_ts = prev
 
 
+# ---------- Ограниченно-параллельная генерация медиа ----------
+#
+# IMAGES_PARALLEL и TTS_PARALLEL — число воркеров соответствующей стадии
+# (целое 1..4). Дефолт 1 = выключено: работает буквально прежний
+# последовательный путь без пула. Нечисловое, пустое или меньшее 1
+# значение логируется и заменяется на 1; больше 4 — ограничивается 4.
+_MEDIA_PARALLEL_MAX_WORKERS = 4
+_DEFAULT_IMAGES_PARALLEL = 1
+_DEFAULT_TTS_PARALLEL = 1
+
+
+def _media_parallel_workers(name: str, default: int) -> int:
+    """Число воркеров стадии из env: 1.._MEDIA_PARALLEL_MAX_WORKERS.
+
+    Не задано/пусто/нечисловое → default (1 — последовательно).
+    Меньше 1 → default (1); больше максимума → максимум (4).
+    """
+    def _invalid(raw):
+        log.warning(
+            "%s=%r: ожидается целое 1..%d — использую %d (последовательно)",
+            name, raw, _MEDIA_PARALLEL_MAX_WORKERS, default)
+
+    value = gs_settings.get_int(name, default, on_invalid=_invalid)
+    if value < 1:
+        log.warning(
+            "%s=%d меньше 1 — использую %d (последовательно)",
+            name, value, default)
+        return default
+    if value > _MEDIA_PARALLEL_MAX_WORKERS:
+        log.warning(
+            "%s=%d больше максимума %d — использую %d",
+            name, value, _MEDIA_PARALLEL_MAX_WORKERS,
+            _MEDIA_PARALLEL_MAX_WORKERS)
+        return _MEDIA_PARALLEL_MAX_WORKERS
+    return value
+
+
+def _images_parallel() -> int:
+    """Воркеры генерации изображений сцен (env IMAGES_PARALLEL, дефолт 1)."""
+    return _media_parallel_workers("IMAGES_PARALLEL", _DEFAULT_IMAGES_PARALLEL)
+
+
+def _tts_parallel() -> int:
+    """Воркеры озвучки сцен (env TTS_PARALLEL, дефолт 1)."""
+    return _media_parallel_workers("TTS_PARALLEL", _DEFAULT_TTS_PARALLEL)
+
+
+def _tts_scene(i: int, s: Any, tmp_ru: str) -> tuple[float, int]:
+    """Синтез озвучки одной сцены i (1-based): (raw_dur, words).
+
+    Выполняется в воркере пула TTS_PARALLEL или последовательно в главном
+    потоке. Не трогает st и общие счётчики: пишет только свои файлы
+    vo{i}.wav/cap_t{i}.json. Текст сцены синтезируется целиком одним
+    вызовом _tts.tts (внутренний пул реплик Yandex не ломаем).
+    record_tts_speed и проверка хронометража — после сбора результатов.
+    """
+    from shorts_bot.content import gs_tts as _tts
+
+    text = str(s.get("text") or "").strip()
+    audio_path = os.path.join(tmp_ru, f"vo{i}.wav")
+    timing_path = os.path.join(tmp_ru, f"cap_t{i}.json")
+    _tts.tts(text, audio_path, timing_path, lang="ru")
+    wav_path = _tts.mp3_to_wav(audio_path)
+    _tts.trim_wav_edges(wav_path)
+    raw_dur = float(_tts._wav_duration(wav_path) or 0.0)
+    if raw_dur <= 0:
+        raise RuntimeError(
+            f"TTS: сцена {i} — пустое аудио (0 с), озвучка не удалась")
+    words = len(plain_text(text).split())
+    return raw_dur, words
+
+
+def _tts_run_parallel(items: list[tuple[int, Any]], tmp_ru: str,
+                      workers: int) -> list[tuple[float, int]]:
+    """Ограниченный пул озвучки: не более `workers` сцен одновременно.
+
+    Новая сцена подаётся только пока нет ошибок; после первой ошибки
+    уже запущенные сцены дорабатывают, а новые не запускаются. Затем
+    пробрасывается исключение сцены с минимальным индексом. Результаты
+    возвращаются в порядке сцен (по индексам), а не по завершению.
+    """
+    results: dict[int, tuple[float, int]] = {}
+    failed: list[tuple[int, BaseException]] = []
+    next_pos = 0
+    running: dict[Any, int] = {}
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="tts") as ex:
+        while True:
+            while (not failed and next_pos < len(items)
+                   and len(running) < workers):
+                i, s = items[next_pos]
+                running[ex.submit(_tts_scene, i, s, tmp_ru)] = i
+                next_pos += 1
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for fut in done:
+                idx = running.pop(fut)
+                try:
+                    results[idx] = fut.result()
+                except BaseException as exc:  # noqa: BLE001
+                    failed.append((idx, exc))
+    if failed:
+        failed.sort(key=lambda pair: pair[0])
+        raise failed[0][1]
+    return [results[i] for i, _ in items]
+
+
 def _stage_tts(st: _RunState):
     """Ранняя озвучка всех RU-сцен: фактический хронометраж и скорость TTS.
 
@@ -524,25 +633,25 @@ def _stage_tts(st: _RunState):
     здесь понятным сообщением, не тратя деньги на изображения/анимацию.
     Перегенерации сценария нет by design. Аудио остаётся в st.tmp_ru
     (vo{i}.wav), стадия clips возьмёт его из TTS-кэша без повторного синтеза.
+
+    TTS_PARALLEL>1 — ограниченный пул воркеров по сценам; порядок
+    результатов и durs — порядок сцен. TTS_PARALLEL=1 (дефолт) — прежний
+    последовательный путь.
     """
     from shorts_bot.media import gs_clips as _clips
     from shorts_bot.content import gs_tts as _tts
 
+    items = list(enumerate(st.scenes, 1))
+    workers = _tts_parallel()
+    if workers > 1 and len(items) > 1:
+        results = _tts_run_parallel(items, st.tmp_ru, workers)
+    else:
+        results = [_tts_scene(i, s, st.tmp_ru) for i, s in items]
+
     durs = []
     total_words = 0
     total_audio_sec = 0.0
-    for i, s in enumerate(st.scenes, 1):
-        text = str(s.get("text") or "").strip()
-        audio_path = os.path.join(st.tmp_ru, f"vo{i}.wav")
-        timing_path = os.path.join(st.tmp_ru, f"cap_t{i}.json")
-        _tts.tts(text, audio_path, timing_path, lang="ru")
-        wav_path = _tts.mp3_to_wav(audio_path)
-        _tts.trim_wav_edges(wav_path)
-        raw_dur = float(_tts._wav_duration(wav_path) or 0.0)
-        if raw_dur <= 0:
-            raise RuntimeError(
-                f"TTS: сцена {i} — пустое аудио (0 с), озвучка не удалась")
-        words = len(plain_text(text).split())
+    for raw_dur, words in results:
         total_words += words
         total_audio_sec += raw_dur
         durs.append(max(_clips.MIN_SCENE_DUR, raw_dur + _clips.SCENE_TAIL_SEC))
@@ -595,6 +704,139 @@ def _probe_image_cache(scene, i, st: _RunState, reuse):
         return None
 
 
+def _log_images_budget_exhausted(st: _RunState, i: int, n: int) -> None:
+    """Лог/печать пропуска сцен i..n-1 (0-based i) при исчерпании бюджета."""
+    log.warning(
+        "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
+        st.budget_sec,
+        i,
+        n - 1,
+    )
+    print(
+        f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
+        f"сцены {i + 1}/{n} не генерим"
+    )
+
+
+def _images_prepare_one(i: int, s: Any, st: _RunState, deadline: float,
+                        reuse: Any = None) -> tuple[int, Any, str, Any] | None:
+    """Подготовить кадр сцены i (0-based): дедлайн/бюджет → probe → _prepare_image.
+
+    Выполняется в воркере пула IMAGES_PARALLEL или в главном потоке.
+    Не мутирует st и st.items_ru (их собирает главный поток в порядке
+    сцен). Не трогает счётчики gs_cache: метрику по expected_hit пишет
+    главный поток. Пишет только свои img{i}.png и потокобезопасный
+    файловый кэш. None — бюджет прогона исчерпан, сцена пропускается.
+    """
+    _check_stage_deadline(st)
+    if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
+        return None
+    expected_hit = _probe_image_cache(s, i, st, reuse)
+    if _accepts_deadline(_prepare_image):
+        # gs_clips._prepare_image не принимает deadline_ts; ветка
+        # включается только для моков/реализаций с **kwargs.
+        img = cast(Any, _prepare_image)(
+            s, i, st.tmp_ru, st.style, st.master, reuse,
+            deadline_ts=deadline,
+        )
+    else:
+        img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse)
+    prompt = f"{s.get('prompt') or st.master}, {st.master}, {st.style}"
+    return i, img, prompt, expected_hit
+
+
+def _record_images_cache(expected_hit: Any) -> None:
+    """Учёт кэш-хита/промаха картинок (в главном потоке, в порядке сцен)."""
+    if expected_hit is True:
+        gs_cache.record_cache_hit("images")
+    elif expected_hit is False:
+        gs_cache.record_cache_miss("images")
+
+
+def _images_run_parallel(st: _RunState, deadline: float,
+                         workers: int) -> list[tuple[Any, str]]:
+    """Ограниченно-параллельная подготовка кадров (IMAGES_PARALLEL>1).
+
+    Окно из не более чем `workers` одновременно запущенных сцен: перед
+    запуском каждой новой сцены (как и в последовательном пути)
+    проверяются таймаут стадии и бюджет прогона. При исчерпании бюджета
+    новые сцены не запускаются, уже запущенные дорабатывают (без жёсткой
+    отмены). Последняя CTA-сцена использует reuse img{i-1}.png и
+    запускается в главном потоке после готовности предыдущей сцены.
+    items_ru собирается по индексам сцен, а не по порядку завершения.
+    """
+    n = len(st.scenes)
+    cta_idx = n - 1 if n > 1 and _is_cta(st.scenes[n - 1]) else None
+    pool_end = cta_idx if cta_idx is not None else n
+    results: dict[int, tuple[Any, str, Any]] = {}
+    skipped: list[int] = []
+    failed: list[tuple[int, BaseException]] = []
+    next_i = 0
+    budget_exhausted = False
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="images") as ex:
+        running: dict[Any, int] = {}
+        while True:
+            while (not budget_exhausted and not failed and next_i < pool_end
+                   and len(running) < workers):
+                _check_stage_deadline(st)
+                if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
+                    skipped.append(next_i)
+                    budget_exhausted = True
+                    break
+                fut = ex.submit(
+                    _images_prepare_one, next_i, st.scenes[next_i], st,
+                    deadline, None)
+                running[fut] = next_i
+                next_i += 1
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for fut in done:
+                idx = running.pop(fut)
+                # Исключение воркера не теряется: копим и бросаем после
+                # завершения уже запущенных (минимальный индекс сцены).
+                try:
+                    res = fut.result()
+                except BaseException as exc:  # noqa: BLE001
+                    failed.append((idx, exc))
+                    continue
+                if res is None:
+                    skipped.append(idx)
+                    budget_exhausted = True
+                else:
+                    results[res[0]] = (res[1], res[2], res[3])
+    if failed:
+        # Ошибка воркера: стадия падает и ретраится stage_policy, как и в
+        # последовательном пути; при нескольких — сцена с минимальным индексом.
+        failed.sort(key=lambda pair: pair[0])
+        raise failed[0][1]
+    if skipped:
+        _log_images_budget_exhausted(st, min(skipped), n)
+    elif cta_idx is not None:
+        _check_stage_deadline(st)
+        if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
+            _log_images_budget_exhausted(st, cta_idx, n)
+        else:
+            reuse = os.path.join(st.tmp_ru, f"img{cta_idx - 1}.png")
+            res = _images_prepare_one(
+                cta_idx, st.scenes[cta_idx], st, deadline, reuse)
+            if res is None:
+                _log_images_budget_exhausted(st, cta_idx, n)
+            else:
+                results[res[0]] = (res[1], res[2], res[3])
+    # Пропуск из-за бюджета всегда отсекает хвост сцен: если воркер сцены
+    # с индексом skip_from не успел начать до исчерпания бюджета, а
+    # запущенная раньше сцена с большим индексом успела завершиться, её
+    # результат отбрасывается — items_ru остаётся префиксом сцен.
+    skip_from = min(skipped) if skipped else n
+    ordered = [results[i] for i in sorted(results) if i < skip_from]
+    # Учёт кэша — главным потоком и в порядке сцен (как в последовательном пути).
+    for _, _, expected_hit in ordered:
+        _record_images_cache(expected_hit)
+    return [(img, prompt) for img, prompt, _ in ordered]
+
+
 def _stage_images(st: _RunState):
     st.items_ru = []
     deadline = _pipeline_deadline(st)
@@ -602,38 +844,28 @@ def _stage_images(st: _RunState):
     # gs_api, чтобы _flux_safe/перевод/gpt не ретраили за его пределами.
     gs_api.set_pipeline_deadline(deadline)
     try:
+        n = len(st.scenes)
+        workers = _images_parallel()
+        if workers > 1 and n > 1:
+            # IMAGES_PARALLEL>1: ограниченный пул; st.items_ru — в порядке
+            # сцен (по индексам, не по завершению).
+            st.items_ru = _images_run_parallel(st, deadline, workers)
+            return
+        # IMAGES_PARALLEL=1 (дефолт): прежний последовательный путь.
         for i, s in enumerate(st.scenes):
             _check_stage_deadline(st)
             if _pipeline_left(st) < _MIN_PIPELINE_LEFT:
-                log.warning(
-                    "пайплайн: бюджет %d с исчерпан, пропускаем сцены %d..%d",
-                    st.budget_sec,
-                    i,
-                    len(st.scenes) - 1,
-                )
-                print(
-                    f"Пайплайн: бюджет {st.budget_sec} с исчерпан — "
-                    f"сцены {i + 1}/{len(st.scenes)} не генерим"
-                )
+                _log_images_budget_exhausted(st, i, n)
                 break
             reuse = None
-            if i == len(st.scenes) - 1 and i > 0 and _is_cta(s):
+            if i == n - 1 and i > 0 and _is_cta(s):
                 reuse = os.path.join(st.tmp_ru, f"img{i - 1}.png")
-            expected_hit = _probe_image_cache(s, i, st, reuse)
-            if _accepts_deadline(_prepare_image):
-                # gs_clips._prepare_image не принимает deadline_ts; ветка
-                # включается только для моков/реализаций с **kwargs.
-                img = cast(Any, _prepare_image)(
-                    s, i, st.tmp_ru, st.style, st.master, reuse,
-                    deadline_ts=deadline,
-                )
-            else:
-                img = _prepare_image(s, i, st.tmp_ru, st.style, st.master, reuse)
-            if expected_hit is True:
-                gs_cache.record_cache_hit("images")
-            elif expected_hit is False:
-                gs_cache.record_cache_miss("images")
-            prompt = f"{s.get('prompt') or st.master}, {st.master}, {st.style}"
+            res = _images_prepare_one(i, s, st, deadline, reuse)
+            if res is None:
+                _log_images_budget_exhausted(st, i, n)
+                break
+            _, img, prompt, expected_hit = res
+            _record_images_cache(expected_hit)
             st.items_ru.append((img, prompt))
     finally:
         gs_api.set_pipeline_deadline(None)

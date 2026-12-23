@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -122,28 +123,35 @@ _CACHE_STATS = {
     "tts": {"hits": 0, "misses": 0},
     "images": {"hits": 0, "misses": 0},
 }
+# Счётчики общие на процесс: при параллельной генерации (пулы сцен)
+# record_cache_* зовутся из потоков — инкременты под локом, без потерь.
+_CACHE_STATS_LOCK = threading.Lock()
 
 
 def reset_cache_stats() -> None:
-    for kind in _CACHE_STATS:
-        _CACHE_STATS[kind] = {"hits": 0, "misses": 0}
+    with _CACHE_STATS_LOCK:
+        for kind in _CACHE_STATS:
+            _CACHE_STATS[kind] = {"hits": 0, "misses": 0}
 
 
 def record_cache_hit(kind: str) -> None:
-    if kind in _CACHE_STATS:
-        _CACHE_STATS[kind]["hits"] += 1
+    with _CACHE_STATS_LOCK:
+        if kind in _CACHE_STATS:
+            _CACHE_STATS[kind]["hits"] += 1
 
 
 def record_cache_miss(kind: str) -> None:
-    if kind in _CACHE_STATS:
-        _CACHE_STATS[kind]["misses"] += 1
+    with _CACHE_STATS_LOCK:
+        if kind in _CACHE_STATS:
+            _CACHE_STATS[kind]["misses"] += 1
 
 
 def get_cache_stats() -> dict:
-    stats: dict[str, Any] = {
-        kind: {"hits": int(v["hits"]), "misses": int(v["misses"])}
-        for kind, v in _CACHE_STATS.items()
-    }
+    with _CACHE_STATS_LOCK:
+        stats: dict[str, Any] = {
+            kind: {"hits": int(v["hits"]), "misses": int(v["misses"])}
+            for kind, v in _CACHE_STATS.items()
+        }
     hits = sum(v["hits"] for v in stats.values())
     misses = sum(v["misses"] for v in stats.values())
     stats["hits"] = hits

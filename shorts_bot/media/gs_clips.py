@@ -37,6 +37,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance
@@ -397,6 +398,50 @@ def _cached_image_path(img_prompt, master, style):
     return os.path.join(IMAGE_CACHE_DIR, f"{key}.png")
 
 
+def _atomic_write_bytes(path, data):
+    """Атомарно записать байты: уникальный tmp в том же каталоге + os.replace.
+
+    При параллельной генерации (IMAGES_PARALLEL>1) несколько потоков могут
+    писать один и тот же файл кэша или читать кадр — читатель не должен
+    увидеть частично записанный PNG.
+    """
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy(src, dst):
+    """Атомарная копия файла: tmp рядом с dst + os.replace."""
+    d = os.path.dirname(dst) or "."
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{os.path.basename(dst)}.", suffix=".tmp", dir=d)
+    os.close(fd)
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _placeholder_image(prompt, path, w=PRE_CROP_W, h=PRE_CROP_H):
     try:
         top = np.array([30, 40, 90], dtype=np.float32)
@@ -450,7 +495,7 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
             pass
     if reuse_image and os.path.exists(reuse_image):
         if os.path.abspath(reuse_image) != os.path.abspath(img_path):
-            shutil.copy(reuse_image, img_path)
+            _atomic_copy(reuse_image, img_path)
     else:
         raw_prompt = scene.get("prompt")
         if isinstance(raw_prompt, str) and raw_prompt.strip():
@@ -463,7 +508,7 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
         cache_path = _cached_image_path(img_prompt, master, style)
         if cache_path and os.path.exists(cache_path):
             try:
-                shutil.copy(cache_path, img_path)
+                _atomic_copy(cache_path, img_path)
                 cached = True
                 print(f"  кадр {i}: из кеша")
             except Exception as e:
@@ -472,11 +517,10 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
             print(f"Промт кадра {i}: {img_prompt[:100]}...")
             data = _flux_safe(img_prompt, master, style, label=f"кадр {i}")
             if data is not None:
-                with open(img_path, "wb") as f:
-                    f.write(data)
+                _atomic_write_bytes(img_path, data)
                 if cache_path:
                     try:
-                        shutil.copy(img_path, cache_path)
+                        _atomic_write_bytes(cache_path, data)
                     except Exception:
                         pass
             else:
@@ -496,7 +540,19 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
         pil = _cover_crop(pil, PRE_CROP_W, PRE_CROP_H)
     pil = ImageEnhance.Contrast(pil).enhance(1.06)
     pil = ImageEnhance.Brightness(pil).enhance(1.02)
-    pil.save(img_path)
+    d = os.path.dirname(img_path) or "."
+    fd, tmp_png = tempfile.mkstemp(
+        prefix=f".{os.path.basename(img_path)}.", suffix=".png", dir=d)
+    os.close(fd)
+    try:
+        pil.save(tmp_png)
+        os.replace(tmp_png, img_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_png)
+        except OSError:
+            pass
+        raise
     return img_path
 
 
