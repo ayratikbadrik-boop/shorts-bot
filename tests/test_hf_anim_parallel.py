@@ -710,9 +710,12 @@ class TestSpacesState(_Base):
         отказу конструктора не применяется)."""
         items = self._make_items(4)
         lock = threading.Lock()
-        state = {"good": None, "calls": 0, "fails": 0}
+        state = {"good": None, "calls": 0, "fails": 0, "good_scene": None}
         bad_done = threading.Event()
         results = {}
+        # Большой запас на загруженном CI-раннере: потоки пула могут
+        # стартовать с задержкой, и прежние 3/5 с давали ложные падения.
+        wait_sec = 30.0
 
         def make_client(space, tok):
             tid = threading.get_ident()
@@ -729,9 +732,17 @@ class TestSpacesState(_Base):
             raise RuntimeError("fetch_info: read timeout")
 
         def retry(client, img_path, prompt, deadline, token, stop_event=None):
-            if _idx(img_path) == 0:
-                # Держим «хороший» воркер, чтобы второй поток взял сцену 1.
-                bad_done.wait(timeout=3.0)
+            idx = _idx(img_path)
+            if threading.get_ident() == state["good"]:
+                # Какой из потоков пула первым создаст клиент, недетерминировано:
+                # им может оказаться воркер любой сцены. Поэтому «хороший»
+                # поток вычисляем по thread id, а не по номеру сцены, и держим
+                # именно его, пока плохой поток дважды не упадёт на своей
+                # сцене в конструкторе клиента.
+                with lock:
+                    if state["good_scene"] is None:
+                        state["good_scene"] = idx
+                bad_done.wait(timeout=wait_sec)
             return dict(_VIDEO_REF)
 
         def runner():
@@ -741,21 +752,28 @@ class TestSpacesState(_Base):
 
         th = threading.Thread(target=runner, daemon=True)
         th.start()
-        th.join(timeout=5.0)
+        th.join(timeout=2 * wait_sec)
         self.assertFalse(th.is_alive(), "батч завис на сбое конструктора")
         out = results["out"]
         self.assertTrue(bad_done.is_set())
-        # «Хороший» поток успел оживить сцену 0; сцена 1, на которой второй
-        # поток дважды не смог поднять клиент, завершилась None (без цикла).
-        # Сцены 2 и 3 либо успел забрать «хороший» поток со своим живым
-        # клиентом (тогда успех), либо Space уже помечен мёртвым (тогда None).
-        self.assertEqual(out[0], self._out(0))
-        self.assertIsNone(out[1])
-        for i in (2, 3):
-            self.assertIn(out[i], (None, self._out(i)))
+        # «Хороший» поток (создавший первый живой клиент) успел оживить сцену,
+        # которую держал в retry. Номер этой сцены зависит от планировщика:
+        # сцену 0 мог взять и «плохой» поток — тогда None у неё, а не у сцены 1.
+        good_scene = state["good_scene"]
+        self.assertIsNotNone(good_scene)
+        self.assertEqual(out[good_scene], self._out(good_scene))
+        # Сцена, на которой второй поток дважды не смог поднять клиент,
+        # завершилась None (без цикла). Остальные сцены либо успел забрать
+        # «хороший» поток со своим живым клиентом (тогда успех), либо Space
+        # уже помечен мёртвым (тогда None).
+        others = [out[i] for i in range(len(items)) if i != good_scene]
+        self.assertIn(None, others)
+        for i in range(len(items)):
+            if i != good_scene:
+                self.assertIn(out[i], (None, self._out(i)))
         # Главное: попытки конечны и ограничены. На одну сцену — не больше
         # двух отказов конструктора (client_fails), плюс один успешный
-        # конструктор «хорошего» потока; успех сцены 0 мог снять dead-метку,
+        # конструктор «хорошего» потока; успех мог снять dead-метку,
         # и тогда следующие сцены второго потока снова пробуют по разу.
         self.assertLessEqual(state["calls"], 1 + 2 * len(items))
         self.assertLessEqual(state["fails"], 2 * len(items))
