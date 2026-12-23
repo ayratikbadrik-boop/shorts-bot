@@ -35,6 +35,7 @@ import io
 import json
 import logging
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -76,6 +77,11 @@ _quota_exhausted = False
 _dead_spaces: set[str] = set()
 _fail_streak: dict[str, int] = {}
 _last_ok_space = None  # последний успешный Space (приоритет на след. вызов)
+# Предохранители общие на процесс: при параллельной генерации сцен
+# (IMAGES_PARALLEL>1) generate() вызывается из нескольких потоков. Лок
+# держим только вокруг коротких операций с состоянием — сеть, создание
+# клиентов и sleep идут вне него.
+_STATE_LOCK = threading.RLock()
 
 
 class HFImageSkipped(Exception):
@@ -89,10 +95,11 @@ class HFImageQuotaExhausted(Exception):
 def reset_hf_image_state():
     """Сбросить состояние предохранителей (для тестов/нового прогона)."""
     global _quota_exhausted, _last_ok_space
-    _quota_exhausted = False
-    _last_ok_space = None
-    _dead_spaces.clear()
-    _fail_streak.clear()
+    with _STATE_LOCK:
+        _quota_exhausted = False
+        _last_ok_space = None
+        _dead_spaces.clear()
+        _fail_streak.clear()
 
 
 # ─────────────────────────────────────────────────────────────── env
@@ -121,10 +128,11 @@ def hf_space_skip_reason(token: Optional[str] = None) -> str:
     tok = (token if token is not None else get_secret("HF_TOKEN")).strip()
     if not tok:
         return "нет HF_TOKEN"
-    if _quota_exhausted:
-        return "квота ZeroGPU исчерпана"
-    if all(s in _dead_spaces for s in spaces):
-        return "все Space помечены мёртвыми"
+    with _STATE_LOCK:
+        if _quota_exhausted:
+            return "квота ZeroGPU исчерпана"
+        if all(s in _dead_spaces for s in spaces):
+            return "все Space помечены мёртвыми"
     return ""
 
 def _spaces_list() -> list:
@@ -565,9 +573,12 @@ def generate(prompt: str, token: Optional[str] = None, *,
     tok = (token if token is not None else get_secret("HF_TOKEN")).strip()
     if not tok:
         raise HFImageSkipped("нет HF_TOKEN")
-    if _quota_exhausted:
-        raise HFImageQuotaExhausted(
-            "дневная квота ZeroGPU уже исчерпана в этом прогоне")
+    with _STATE_LOCK:
+        if _quota_exhausted:
+            raise HFImageQuotaExhausted(
+                "дневная квота ZeroGPU уже исчерпана в этом прогоне")
+        dead_snapshot = frozenset(_dead_spaces)
+        last_ok = _last_ok_space
 
     deadline = time.time() + get_float(
         "HF_IMAGE_DEADLINE_SEC", _DEFAULT_DEADLINE,
@@ -584,11 +595,12 @@ def generate(prompt: str, token: Optional[str] = None, *,
     # Детерминированный приоритет: последний успешный Space первым,
     # мёртвые исключены, остальные — в порядке HF_IMAGE_SPACE.
     candidates = _hf_common.order_spaces(
-        spaces, last_ok=_last_ok_space, dead=_dead_spaces)
+        spaces, last_ok=last_ok, dead=dead_snapshot)
     try:
         for space in candidates:
-            if space in _dead_spaces:
-                continue
+            with _STATE_LOCK:
+                if space in _dead_spaces:
+                    continue
             if time.time() >= deadline:
                 last_err = RuntimeError("дедлайн картинки истёк")
                 break
@@ -602,9 +614,10 @@ def generate(prompt: str, token: Optional[str] = None, *,
                 # M2: одна ошибка конструктора не убивает Space — считаем
                 # серию; мёртвым помечаем только после _DEAD_STREAK подряд.
                 last_err = e
-                _fail_streak[space] = _fail_streak.get(space, 0) + 1
-                if _fail_streak[space] >= _DEAD_STREAK:
-                    _dead_spaces.add(space)
+                with _STATE_LOCK:
+                    _fail_streak[space] = _fail_streak.get(space, 0) + 1
+                    if _fail_streak[space] >= _DEAD_STREAK:
+                        _dead_spaces.add(space)
                 log.warning("HF Space image: %s не поднялся (%s: %s)",
                             space, type(e).__name__, _mask(str(e)[:160], tok))
                 continue
@@ -614,13 +627,19 @@ def generate(prompt: str, token: Optional[str] = None, *,
                     last_err = RuntimeError("дедлайн картинки истёк")
                     deadline_hit = True
                     break
+                with _STATE_LOCK:
+                    if _quota_exhausted:
+                        raise HFImageQuotaExhausted(
+                            "дневная квота ZeroGPU уже исчерпана в этом прогоне")
                 try:
                     data = client.generate(prompt, deadline_ts=deadline)
-                    _fail_streak.pop(space, None)
-                    _last_ok_space = space
+                    with _STATE_LOCK:
+                        _fail_streak.pop(space, None)
+                        _last_ok_space = space
                     return data
                 except HFImageQuotaExhausted as e:
-                    _quota_exhausted = True
+                    with _STATE_LOCK:
+                        _quota_exhausted = True
                     last_err = e
                     log.warning("HF Space image: квота ZeroGPU исчерпана (%s)",
                                 _mask(str(e)[:160], tok))
@@ -640,13 +659,16 @@ def generate(prompt: str, token: Optional[str] = None, *,
                 # Дедлайн истёк — не помечаем Space мёртвым и не идём
                 # к следующему: любой новый клиент/запрос выйдет за лимит.
                 break
-            _fail_streak[space] = _fail_streak.get(space, 0) + 1
-            if _fail_streak[space] >= _DEAD_STREAK:
-                _dead_spaces.add(space)
+            with _STATE_LOCK:
+                _fail_streak[space] = _fail_streak.get(space, 0) + 1
+                streak = _fail_streak[space]
+                if streak >= _DEAD_STREAK:
+                    _dead_spaces.add(space)
+            if streak >= _DEAD_STREAK:
                 log.warning(
                     "HF Space image: %s помечен мёртвым после %d картинок "
                     "подряд — пропускаю до конца прогона",
-                    space, _fail_streak[space])
+                    space, streak)
         if last_err is not None:
             raise RuntimeError(
                 f"HF Space image: все Space не ответили ({type(last_err).__name__}: "
