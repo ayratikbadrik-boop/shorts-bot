@@ -325,14 +325,14 @@ class TestQuotaAndErrors(_Base):
                     two.set()
             if idx == 0:
                 # Источник квоты: ждём, пока вторая сцена реально стартует.
-                two.wait(timeout=3.0)
+                two.wait(timeout=30.0)
                 quota.set()
                 raise gs_hf_animate.HFQuotaExhausted("quota ZeroGPU")
             if idx == 1:
                 # Уже запущенная сцена дожидается результата и сохраняет его,
                 # хотя квота уже исчерпана.
-                two.wait(timeout=3.0)
-                quota.wait(timeout=3.0)
+                two.wait(timeout=30.0)
+                quota.wait(timeout=30.0)
                 return dict(_VIDEO_REF)
             return dict(_VIDEO_REF)
 
@@ -360,12 +360,12 @@ class TestQuotaAndErrors(_Base):
                 # Разведка: первый Space жив — last_ok=owner/a.
                 return dict(_VIDEO_REF)
             if idx == 1:
-                two.wait(timeout=3.0)
+                two.wait(timeout=30.0)
                 quota.set()
                 raise gs_hf_animate.HFQuotaExhausted("quota ZeroGPU")
             if idx == 2:
-                two.wait(timeout=3.0)
-                quota.wait(timeout=3.0)
+                two.wait(timeout=30.0)
+                quota.wait(timeout=30.0)
                 return dict(_VIDEO_REF)
             return dict(_VIDEO_REF)
 
@@ -386,27 +386,33 @@ class TestQuotaAndErrors(_Base):
         items = self._make_items(3)
         lock = threading.Lock()
         calls = []
-        state = {"clients": 0}
+        state = {"clients": 0, "first_client_thread": None}
         second_in_factory = threading.Event()
         quota = threading.Event()
+        # Большой запас: на загруженном CI-раннере поток пула может
+        # проснуться позже, чем за прежние 3 с, и тогда оба воркера
+        # проходили проверку квоты до её установки (ложное падение).
+        wait_sec = 30.0
 
         def make_client(space, tok):
             with lock:
                 state["clients"] += 1
                 n = state["clients"]
+                if n == 1:
+                    state["first_client_thread"] = threading.get_ident()
             if n == 2:
                 # Второй воркер «завис» в конструкторе клиента (fetch_info).
                 second_in_factory.set()
-                quota.wait(timeout=3.0)
+                quota.wait(timeout=wait_sec)
             return mock.Mock()
 
         def retry(client, img_path, prompt, deadline, token, stop_event=None):
             idx = _idx(img_path)
             with lock:
-                calls.append(idx)
+                calls.append((idx, threading.get_ident()))
             # Первый воркер: дождаться, пока второй войдёт в конструктор,
             # затем зафиксировать квоту.
-            second_in_factory.wait(timeout=3.0)
+            second_in_factory.wait(timeout=wait_sec)
             # Сначала фиксируем квоту (quota_hit — тот же объект, что stop_event),
             # и только потом отпускаем второй поток: иначе гонка — он успевал
             # выйти из конструктора и пройти проверку квоты до _note_quota.
@@ -417,7 +423,12 @@ class TestQuotaAndErrors(_Base):
 
         out = self._run(items, retry, env={"HF_ANIM_PARALLEL": "2"},
                         make_client=make_client)
-        self.assertEqual(calls, [0])
+        # Какой из потоков пула первым возьмёт сцену 0, недетерминировано,
+        # поэтому проверяем поток, а не номер сцены: в retry попал ровно один
+        # воркер — тот, что первым поднял клиент; «зависавший» в конструкторе
+        # воркер после выхода из него новую GPU-задачу не запускает.
+        self.assertEqual([tid for _, tid in calls],
+                         [state["first_client_thread"]])
         self.assertEqual(out, [None, None, None])
 
     def test_sequential_mode_quota(self):
