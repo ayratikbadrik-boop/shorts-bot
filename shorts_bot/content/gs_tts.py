@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from typing import Any
@@ -23,6 +24,18 @@ from shorts_bot.infra.gs_redact import redact
 from shorts_bot.infra.gs_settings import get_bool, get_raw, get_str
 from shorts_bot.infra.gs_cache import record_cache_hit, record_cache_miss
 from shorts_bot.infra.gs_settings import get_float
+
+# При TTS_PARALLEL>1 сцены синтезируются в нескольких потоках. Модель
+# Silero и её загрузка не потокобезопасны — весь локальный синтез идёт под
+# этим RLock (get_silero вызывает себя повторно внутри синтеза). Сетевой
+# Yandex-путь лок не берёт и параллелится.
+_SILERO_LOCK = threading.RLock()
+# Запись оценки скорости речи (read-modify-write json) — под замком.
+_TTS_SPEED_LOCK = threading.Lock()
+# Файловый кэш TTS: один ключ (backend/lang/текст) — один синтез; разные
+# сцены с разным текстом синтезируются параллельно под своими локами.
+_TTS_CACHE_GUARD = threading.Lock()
+_TTS_CACHE_LOCKS: dict[str, threading.RLock] = {}
 
 
 def slow_wav(path):
@@ -102,23 +115,33 @@ _SILERO_FATAL_MARKERS = ("Repository Not Found", "404", "Cannot find",
 def get_silero(lang):
     if _SILERO_CONFIG_ERROR:
         raise RuntimeError(_SILERO_CONFIG_ERROR)
-    import torch
-    # OPT: единая директория torch.hub — веса Silero (~1 ГБ) переживают
-    # перезапуски процесса. Без явного set_dir torch кэширует в
-    # ~/.cache/torch по умолчанию, что на CI теряется между джобами.
-    try:
-        torch.hub.set_dir(get_raw("TORCH_HOME") or
-                          os.path.join(os.path.expanduser("~"), ".cache", "torch"))
-    except Exception:
-        pass
-    if lang not in _silero_models:
+    model = _silero_models.get(lang)
+    if model is not None:
+        return model
+    # При TTS_PARALLEL>1 несколько сцен (потоков) могут одновременно
+    # дойти до первой загрузки: лок гарантирует один torch.hub.load, а
+    # остальные потоки ждут и получают уже готовую модель.
+    with _SILERO_LOCK:
+        model = _silero_models.get(lang)
+        if model is not None:
+            return model
+        import torch
+        # OPT: единая директория torch.hub — веса Silero (~1 ГБ) переживают
+        # перезапуски процесса. Без явного set_dir torch кэширует в
+        # ~/.cache/torch по умолчанию, что на CI теряется между джобами.
+        try:
+            torch.hub.set_dir(get_raw("TORCH_HOME") or
+                              os.path.join(os.path.expanduser("~"), ".cache", "torch"))
+        except Exception:
+            pass
+        loaded: Any = None
         last_err = None
         for attempt in range(1, 4):
             print(f"Загружаю модель Silero ({lang}) из {_SILERO_LOAD_SPEC} (попытка {attempt}/3)...")
             try:
-                model, _ = torch.hub.load(_SILERO_LOAD_SPEC, "silero_tts", language=lang,
-                                          speaker="v4_ru" if lang == "ru" else "v3_en",
-                                          trust_repo=True)
+                loaded, _ = torch.hub.load(_SILERO_LOAD_SPEC, "silero_tts", language=lang,
+                                           speaker="v4_ru" if lang == "ru" else "v3_en",
+                                           trust_repo=True)
                 last_err = None
                 break
             except Exception as e:
@@ -130,16 +153,16 @@ def get_silero(lang):
                         f"Проверьте vars.SILERO_REPO. Причина: {msg}") from None
                 if attempt < 3:
                     time.sleep(5)
-        if last_err is not None:
+        if last_err is not None or loaded is None:
             raise RuntimeError(
                 f"Silero {lang} не загрузилась после 3 попыток. Причина: {last_err}") from None
         try:
-            model.to(torch.device("cpu"))
+            loaded.to(torch.device("cpu"))
         except Exception:
             pass
-        _silero_models[lang] = model
+        _silero_models[lang] = loaded
         print("Silero готова")
-    return _silero_models[lang]
+        return loaded
 
 
 _silero_models: dict[str, Any] = {}
@@ -332,12 +355,24 @@ def _tts_cache_store(cdir, cached_wav, cached_timing, path, timing_path, raw):
                     pass
 
 
+def _tts_key_lock(key):
+    """Отдельный RLock на ключ кэша TTS (разные ключи не блокируют друг друга)."""
+    with _TTS_CACHE_GUARD:
+        lock = _TTS_CACHE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _TTS_CACHE_LOCKS[key] = lock
+        return lock
+
+
 def _tts_cached(backend, text, path, timing_path, lang):
     """Синтез с кэшем.
 
     Хит → валидируем пару (WAV-заголовок, размер, длительность, json),
     копируем wav + timing и возвращаем raw из json. Повреждённая пара
     отбрасывается и синтез выполняется заново; запись в кэш атомарная.
+    Один ключ (backend/lang/текст) — один синтез: при TTS_PARALLEL>1
+    одинаковые реплики в разных сценах не синтезируются дважды.
     """
     if not _tts_cache_enabled():
         return _tts_synthesize(backend, text, path, timing_path, lang)
@@ -345,6 +380,11 @@ def _tts_cached(backend, text, path, timing_path, lang):
     if not cdir:
         return _tts_synthesize(backend, text, path, timing_path, lang)
     key = _tts_cache_key(backend, lang, text)
+    with _tts_key_lock(key):
+        return _tts_cached_locked(backend, text, path, timing_path, lang, cdir, key)
+
+
+def _tts_cached_locked(backend, text, path, timing_path, lang, cdir, key):
     cached_wav = os.path.join(cdir, f"{key}.wav")
     cached_timing = os.path.join(cdir, f"{key}.json")
     if os.path.exists(cached_wav) or os.path.exists(cached_timing):
@@ -460,6 +500,8 @@ def record_tts_speed(words, audio_sec, lang="ru"):
 
     words — слов в озвученном тексте, audio_sec — длительность аудио (с).
     Слишком короткие/пустые замеры игнорируются (возврат None).
+    Read-modify-write файла скорости идёт под _TTS_SPEED_LOCK, чтобы
+    параллельные вызовы не затирали samples/words_per_sec друг друга.
     """
     try:
         words = float(words)
@@ -469,6 +511,11 @@ def record_tts_speed(words, audio_sec, lang="ru"):
     if words < TTS_SPEED_MIN_WORDS or audio_sec < TTS_SPEED_MIN_AUDIO_SEC:
         return None
     sample = _clamp_tts_speed(words / audio_sec)
+    with _TTS_SPEED_LOCK:
+        return _record_tts_speed_locked(sample, lang)
+
+
+def _record_tts_speed_locked(sample, lang):
     path = _tts_speed_path(create=True)
     if not path:
         return None
@@ -521,6 +568,14 @@ def record_tts_speed(words, audio_sec, lang="ru"):
 # ---------- Silero (fallback) ----------
 
 def _tts_silero(text, path, timing_path=None, lang="ru"):
+    # Модель Silero и её внутреннее состояние не потокобезопасны: при
+    # TTS_PARALLEL>1 локальный синтез сериализуется под _SILERO_LOCK.
+    # Yandex-путь лок не берёт и идёт параллельно.
+    with _SILERO_LOCK:
+        return _tts_silero_locked(text, path, timing_path, lang)
+
+
+def _tts_silero_locked(text, path, timing_path=None, lang="ru"):
     import torch
     model = get_silero(lang)
     # FIX: пустые строки в dialogue_lines ломают apply_tts (пустой текст).
