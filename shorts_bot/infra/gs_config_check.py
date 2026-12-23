@@ -355,8 +355,9 @@ def _check_numbers(env, errors, warnings) -> None:
         errors.append(f"HF_ANIM_DEADLINE_SEC: {value} — должно быть больше 0 (секунды)")
 
     # IMAGES_PARALLEL / TTS_PARALLEL: число воркеров 1..4; дефолт 1 —
-    # последовательно. Нечисловое/вне диапазона код безопасно заменяет
-    # на 1 (pipeline._media_parallel_workers).
+    # последовательно. Нечисловое, пустое или меньшее 1 значение код
+    # заменяет на 1, больше 4 — ограничивает 4
+    # (pipeline._media_parallel_workers).
     for name in ("IMAGES_PARALLEL", "TTS_PARALLEL"):
         value, bad = _int_value(_raw(env, name))
         if bad:

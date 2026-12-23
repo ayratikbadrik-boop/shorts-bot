@@ -521,8 +521,8 @@ def _run_stage(st: _RunState, name: str, fn):
 #
 # IMAGES_PARALLEL и TTS_PARALLEL — число воркеров соответствующей стадии
 # (целое 1..4). Дефолт 1 = выключено: работает буквально прежний
-# последовательный путь без пула. Нечисловое/вне диапазона значение
-# логируется и заменяется безопасным дефолтом 1.
+# последовательный путь без пула. Нечисловое, пустое или меньшее 1
+# значение логируется и заменяется на 1; больше 4 — ограничивается 4.
 _MEDIA_PARALLEL_MAX_WORKERS = 4
 _DEFAULT_IMAGES_PARALLEL = 1
 _DEFAULT_TTS_PARALLEL = 1
@@ -589,6 +589,42 @@ def _tts_scene(i: int, s: Any, tmp_ru: str) -> tuple[float, int]:
     return raw_dur, words
 
 
+def _tts_run_parallel(items: list[tuple[int, Any]], tmp_ru: str,
+                      workers: int) -> list[tuple[float, int]]:
+    """Ограниченный пул озвучки: не более `workers` сцен одновременно.
+
+    Новая сцена подаётся только пока нет ошибок; после первой ошибки
+    уже запущенные сцены дорабатывают, а новые не запускаются. Затем
+    пробрасывается исключение сцены с минимальным индексом. Результаты
+    возвращаются в порядке сцен (по индексам), а не по завершению.
+    """
+    results: dict[int, tuple[float, int]] = {}
+    failed: list[tuple[int, BaseException]] = []
+    next_pos = 0
+    running: dict[Any, int] = {}
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="tts") as ex:
+        while True:
+            while (not failed and next_pos < len(items)
+                   and len(running) < workers):
+                i, s = items[next_pos]
+                running[ex.submit(_tts_scene, i, s, tmp_ru)] = i
+                next_pos += 1
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for fut in done:
+                idx = running.pop(fut)
+                try:
+                    results[idx] = fut.result()
+                except BaseException as exc:  # noqa: BLE001
+                    failed.append((idx, exc))
+    if failed:
+        failed.sort(key=lambda pair: pair[0])
+        raise failed[0][1]
+    return [results[i] for i, _ in items]
+
+
 def _stage_tts(st: _RunState):
     """Ранняя озвучка всех RU-сцен: фактический хронометраж и скорость TTS.
 
@@ -608,13 +644,7 @@ def _stage_tts(st: _RunState):
     items = list(enumerate(st.scenes, 1))
     workers = _tts_parallel()
     if workers > 1 and len(items) > 1:
-        # Futures в порядке сцен: result() первого по порядку упавшего
-        # воркера пробрасывается наружу (стадия падает/ретраится
-        # stage_policy, как и в последовательном пути).
-        with ThreadPoolExecutor(max_workers=workers,
-                                thread_name_prefix="tts") as ex:
-            futures = [ex.submit(_tts_scene, i, s, st.tmp_ru) for i, s in items]
-            results = [f.result() for f in futures]
+        results = _tts_run_parallel(items, st.tmp_ru, workers)
     else:
         results = [_tts_scene(i, s, st.tmp_ru) for i, s in items]
 

@@ -635,6 +635,7 @@ def generate(prompt: str, token: Optional[str] = None, *,
                     data = client.generate(prompt, deadline_ts=deadline)
                     with _STATE_LOCK:
                         _fail_streak.pop(space, None)
+                        _dead_spaces.discard(space)
                         _last_ok_space = space
                     return data
                 except HFImageQuotaExhausted as e:

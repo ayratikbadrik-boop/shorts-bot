@@ -486,13 +486,21 @@ def test_images_parallel_worker_error_propagates_same_object(
     st = _state(tmp_path, _scenes(3))
     boom = RuntimeError("бум в сцене 1")
     names = []
+    calls = []
     lock = threading.Lock()
+    failed1 = threading.Event()
 
     def prep(scene, i, tmp, style, master, reuse, **kwargs):
         with lock:
             names.append(threading.current_thread().name)
+            calls.append(i)
         if i == 1:
+            failed1.set()
             raise boom
+        # сцена 0 дорабатывает после ошибки сцены 1 и завершается заведомо
+        # позже неё, чтобы главный поток успел увидеть ошибку
+        assert failed1.wait(timeout=3), "сцена 1 не упала"
+        time.sleep(0.05)
         return f"img{i}.png"
 
     monkeypatch.setattr(generate_short, "_prepare_image", prep)
@@ -503,10 +511,10 @@ def test_images_parallel_worker_error_propagates_same_object(
     assert names and all(n.startswith("images") for n in names)
     assert _alive_threads("images") == []
     assert gs_api.get_pipeline_deadline() is None
-    # стадия не заполняет items_ru после упавшей сцены (индекс 1)
-    assert len(st.items_ru) <= 1
-    if st.items_ru:
-        assert st.items_ru[0][0] in ("img0.png", os.path.join(str(tmp_path), "img0.png"))
+    # стадия не заполняет items_ru при ошибке воркера
+    assert st.items_ru == []
+    # после ошибки сцены 1 новая сцена 2 не запускалась
+    assert sorted(calls) == [0, 1]
 
 
 def test_images_parallel_multiple_errors_pick_min_index(
@@ -974,10 +982,20 @@ def test_tts_parallel_scene_error_propagates_without_record(
     monkeypatch.setenv("TTS_PARALLEL", "2")
     st = _state(tmp_path, [{"text": "раз два"}, {"text": "три четыре"},
                            {"text": "пять шесть"}])
+    calls = []
+    lock = threading.Lock()
+    failed2 = threading.Event()
 
     def fake_tts(text, path, timing_path=None, lang="ru"):
+        with lock:
+            calls.append(os.path.basename(path))
         if os.path.basename(path) == "vo2.wav":
+            failed2.set()
             raise RuntimeError("нет сети")
+        # сцена 1 дорабатывает после ошибки сцены 2 и завершается заведомо
+        # позже неё, чтобы главный поток успел увидеть ошибку
+        assert failed2.wait(timeout=3), "сцена 2 не упала"
+        time.sleep(0.05)
 
     m = _patch_tts_simple(monkeypatch, durations_by_index=None)
     monkeypatch.setattr(gs_tts, "tts", fake_tts)
@@ -986,6 +1004,8 @@ def test_tts_parallel_scene_error_propagates_without_record(
     assert str(ei.value) == "нет сети"
     assert m["rec"] == []
     assert _alive_threads("tts") == []
+    # после ошибки сцены 2 новая сцена 3 не запускалась
+    assert sorted(calls) == ["vo1.wav", "vo2.wav"]
 
 
 def test_tts_parallel_over_limit_after_pool(monkeypatch, tmp_path):
