@@ -243,6 +243,10 @@ jobs:
           # HF_TEXT_MODEL — модель HF-текста, сильнее дефолта в shorts_bot/media/gs_api.py.
           GEN_BACKEND: ${{ vars.GEN_BACKEND || 'hf' }}
           HF_TEXT_MODEL: ${{ vars.HF_TEXT_MODEL || 'deepseek-ai/DeepSeek-V4-Pro' }}
+          # Ограниченно-параллельная генерация медиа (диапазон 1..4, дефолт в коде 1):
+          # 4 воркера на генерацию картинок сцен и 4 — на озвучку сцен.
+          IMAGES_PARALLEL: "4"
+          TTS_PARALLEL: "4"
         run: python -u generate_short.py
 
       - name: Upload run summary
