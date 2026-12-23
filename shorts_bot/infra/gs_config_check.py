@@ -364,9 +364,10 @@ def _check_numbers(env, errors, warnings) -> None:
                 f"{name}: {bad} — ожидается целое число 1..4; сейчас будет использовано 1 "
                 "(последовательно)")
         elif value is not None and not 1 <= value <= 4:
+            safe = max(1, min(4, value))
             errors.append(
                 f"{name}: {value} — допустимо от 1 до 4 (1 — последовательно, 4 — максимум); "
-                "сейчас будет использовано 1")
+                f"сейчас будет использовано {safe}")
 
     # ANIM_INTERP_FPS: 0 — выкл, иначе целое 24..120; вне этого код выключает
     # интерполяцию кадров (gs_animate_batch._interp_target_fps).
