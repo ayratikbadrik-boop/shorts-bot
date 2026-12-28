@@ -33,7 +33,7 @@ pillow==13.0.0
 moviepy==1.0.3
 # 2.38.2: снят верхний предел pillow<10.1.0 (в 2.31.6 он конфликтует
 # с pillow 13). Требует Python >=3.11; в workflow используется Python 3.12.
-imageio==2.38.2
+imageio==2.39.0
 # 0.5.1 — актуальный патч бинарного ffmpeg-враппера imageio.
 imageio-ffmpeg==0.8.2
 proglog==0.1.12
