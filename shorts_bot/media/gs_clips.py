@@ -33,6 +33,7 @@
 #    ответа Space и зависимость от gradio_client.
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -53,6 +54,8 @@ except ImportError:
     print("still-motion не установлен — Ken Burns останется на ffmpeg zoompan")
 
 from shorts_bot.media.gs_api import _flux_safe
+from shorts_bot.infra.gs_errors import ImageFrameFailed
+from shorts_bot.infra.gs_redact import redact
 from shorts_bot.media.gs_captions import (cta_overlay, hook_overlay, tease_overlay, dynamic_captions,
                          load_font, vignette_clip, watermark_clip, wrap_words)
 from shorts_bot.media.gs_imaging import cover_crop as _cover_crop
@@ -67,6 +70,8 @@ from shorts_bot.infra.gs_settings import get_float, get_str
 MIN_SCENE_DUR = 0.3
 PAN_DX_FRACTION = 35 / VIEW_W
 PAN_DY_FRACTION = 50 / VIEW_H
+
+log = logging.getLogger(__name__)
 
 # KENBURNS_FADE = 0.0 — НЕ ИСПОЛЬЗУЕТСЯ. Оставлено как маркер: если
 # когда-нибудь понадобится fade in/out на Ken Burns base, реализовать
@@ -474,7 +479,8 @@ def _placeholder_image(prompt, path, w=PRE_CROP_W, h=PRE_CROP_H):
         return False
 
 
-def _prepare_image(scene, i, tmp, style, master, reuse_image):
+def _prepare_image(scene, i, tmp, style, master, reuse_image, *,
+                   deadline_ts=None):
     """Кадр сцены: reuse → кеш → генерация → заглушка, плюс лёгкая коррекция.
 
     Промт и мастер-описание перед ART проходят санитизацию. Санитизация
@@ -484,18 +490,31 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
     (кадр подготовлен в отдельном шаге батч-оживления), функция возвращает
     его как есть — без повторной генерации и без shutil.copy(src == dst),
     который падает с SameFileError.
+
+    deadline_ts (keyword, по умолчанию None) — абсолютный epoch-дедлайн
+    пайплайна; пробрасывается в _flux_safe (ART-каскад/HF/перевод).
+    При отказе всех провайдеров финальный img{i}.png НЕ создаётся: заглушка
+    сохраняется только под диагностическим именем img{i}.placeholder.png,
+    чтобы повторный вызов снова шёл в генерацию, а не принимал заглушку за
+    готовый кадр. Бросается ImageFrameFailed (неретраибельно).
     """
+    t0 = time.time()
     img_path = os.path.join(tmp, f"img{i}.png")
     if os.path.exists(img_path):
         try:
             with Image.open(img_path) as im:
                 if im.size == (PRE_CROP_W, PRE_CROP_H):
+                    log.info("кадр %d: готовый кадр уже в tmp — путь=%s "
+                             "(reuse без генерации, %.2f с)",
+                             i, img_path, time.time() - t0)
                     return img_path
         except Exception:
             pass
     if reuse_image and os.path.exists(reuse_image):
         if os.path.abspath(reuse_image) != os.path.abspath(img_path):
             _atomic_copy(reuse_image, img_path)
+            log.info("кадр %d: путь=reuse (%s), %.2f с",
+                     i, reuse_image, time.time() - t0)
     else:
         raw_prompt = scene.get("prompt")
         if isinstance(raw_prompt, str) and raw_prompt.strip():
@@ -511,11 +530,24 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
                 _atomic_copy(cache_path, img_path)
                 cached = True
                 print(f"  кадр {i}: из кеша")
+                log.info("кадр %d: путь=кэш (%s), %.2f с",
+                         i, cache_path, time.time() - t0)
             except Exception as e:
                 print(f"  кадр {i}: кеш не прочитался ({str(e)[:60]})")
+                log.warning("кадр %d: кэш не прочитался (%s: %s)",
+                            i, type(e).__name__, redact(str(e))[:200])
         if not cached:
             print(f"Промт кадра {i}: {img_prompt[:100]}...")
-            data = _flux_safe(img_prompt, master, style, label=f"кадр {i}")
+            t_gen = time.time()
+            log.info("кадр %d: путь=генерация (промт %d симв., deadline_ts=%s)",
+                     i, len(img_prompt or ""),
+                     "нет" if deadline_ts is None else f"{float(deadline_ts):.0f}")
+            if deadline_ts is not None:
+                data = _flux_safe(img_prompt, master, style,
+                                  label=f"кадр {i}", deadline_ts=deadline_ts)
+            else:
+                data = _flux_safe(img_prompt, master, style, label=f"кадр {i}")
+            gen_elapsed = time.time() - t_gen
             if data is not None:
                 _atomic_write_bytes(img_path, data)
                 if cache_path:
@@ -523,13 +555,30 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
                         _atomic_write_bytes(cache_path, data)
                     except Exception:
                         pass
+                log.info("кадр %d: путь=генерация OK за %.2f с "
+                         "(всего %.2f с)", i, gen_elapsed, time.time() - t0)
             else:
                 print(f"  кадр {i}: Alice ART отказал — рисую заглушку")
-                if not _placeholder_image(img_prompt, img_path):
-                    Image.new("RGB", (PRE_CROP_W, PRE_CROP_H), (30, 40, 90)).save(img_path)
+                # Заглушка — только диагностический артефакт: финальный
+                # img{i}.png при отказе не создаём, иначе повторный вызов
+                # примет её за готовый кадр (существующий файл нужного
+                # размера возвращается без генерации).
+                placeholder_path = os.path.join(tmp, f"img{i}.placeholder.png")
+                try:
+                    if not _placeholder_image(img_prompt, placeholder_path):
+                        Image.new("RGB", (PRE_CROP_W, PRE_CROP_H),
+                                  (30, 40, 90)).save(placeholder_path)
+                except Exception as e:
+                    log.warning("кадр %d: заглушку не удалось сохранить (%s: %s)",
+                                i, type(e).__name__, redact(str(e))[:200])
+                log.error(
+                    "кадр %d: ОКОНЧАТЕЛЬНЫЙ ОТКАЗ генерации (путь=генерация, "
+                    "%.2f с, заглушка=%s, финальный %s не создан)",
+                    i, gen_elapsed, placeholder_path, img_path,
+                )
                 # Заглушка с текстом промта в готовом ролике — брак.
                 # Лучше упасть, чем публиковать такое.
-                raise RuntimeError(
+                raise ImageFrameFailed(
                     f"Кадр {i}: не удалось сгенерировать изображение "
                     f"(ART/HF) — публиковать заглушку нельзя"
                 )
@@ -553,6 +602,8 @@ def _prepare_image(scene, i, tmp, style, master, reuse_image):
         except OSError:
             pass
         raise
+    log.info("кадр %d: готов (путь=reuse/кэш, итог %.2f с)",
+             i, time.time() - t0)
     return img_path
 
 

@@ -733,8 +733,8 @@ def _images_prepare_one(i: int, s: Any, st: _RunState, deadline: float,
         return None
     expected_hit = _probe_image_cache(s, i, st, reuse)
     if _accepts_deadline(_prepare_image):
-        # gs_clips._prepare_image не принимает deadline_ts; ветка
-        # включается только для моков/реализаций с **kwargs.
+        # gs_clips._prepare_image принимает deadline_ts (keyword-only) и
+        # пробрасывает его в _flux_safe; ветка также покрывает моки с **kwargs.
         img = cast(Any, _prepare_image)(
             s, i, st.tmp_ru, st.style, st.master, reuse,
             deadline_ts=deadline,
@@ -840,8 +840,9 @@ def _images_run_parallel(st: _RunState, deadline: float,
 def _stage_images(st: _RunState):
     st.items_ru = []
     deadline = _pipeline_deadline(st)
-    # gs_clips не принимает deadline_ts: объявляем абсолютный дедлайн в
-    # gs_api, чтобы _flux_safe/перевод/gpt не ретраили за его пределами.
+    # Объявляем абсолютный дедлайн в gs_api (для перевода/gpt) и передаём его
+    # в каждый _prepare_image → _flux_safe, чтобы ART-каскад не ретраил за его
+    # пределами.
     gs_api.set_pipeline_deadline(deadline)
     try:
         n = len(st.scenes)

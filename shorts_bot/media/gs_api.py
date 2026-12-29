@@ -25,6 +25,7 @@
 import base64
 import binascii
 import io
+import logging
 import re
 import time
 from typing import Any, List, Optional
@@ -52,6 +53,8 @@ from shorts_bot.hf.gs_hf_image import (
 
 # GEN_BACKEND и HF_TOKEN реэкспортированы из gs_llm: для картинок
 # GEN_BACKEND ("hf" / "yandex") переключает основной путь так же, как раньше.
+
+log = logging.getLogger(__name__)
 
 HF_IMAGE_MODEL = (get_raw("HF_IMAGE_MODEL")
                   or "black-forest-labs/FLUX.1-schnell").strip()
@@ -233,6 +236,10 @@ _FLUX_MIN_DEADLINE_LEFT = 8.0
 _HF_PROVIDER_MIN_TIMEOUT = 15.0
 # M4: общий предел отката HF Inference на один кадр, с (env-переопределение).
 _HF_IMAGE_TOTAL_TIMEOUT_SEC = 120.0
+# Общий бюджет ART-каскада на один кадр, с (env ART_TOTAL_BUDGET_SEC).
+# По умолчанию равен жёсткому дедлайну одного запроса ART (420 с):
+# три варианта промта больше не могут занять ~21 минуту на один кадр.
+ART_TOTAL_BUDGET_SEC = HARD_DEADLINE_SEC
 
 # Абсолютный дедлайн текущего прогона (epoch-секунды) для вызовов, которые
 # идут через модули без параметра deadline_ts (например, gs_clips/обложка).
@@ -339,6 +346,11 @@ def _hf_image(full_prompt: str, *, deadline_ts: Optional[float] = None) -> bytes
             if remaining < _HF_PROVIDER_MIN_TIMEOUT:
                 print(f"  HF image: до дедлайна {remaining:.1f} с — "
                       f"провайдер {prov} не запускаю")
+                log.warning(
+                    "HF image: дедлайн на исходе (осталось %.1f с, порог %.0f с) "
+                    "— провайдер %s не запускаю",
+                    remaining, _HF_PROVIDER_MIN_TIMEOUT, prov,
+                )
                 if last is not None:
                     break
                 raise RuntimeError(
@@ -350,6 +362,8 @@ def _hf_image(full_prompt: str, *, deadline_ts: Optional[float] = None) -> bytes
         else:
             prov_timeout = 180
         t_att = time.time()
+        log.info("HF image: провайдер %s — старт (timeout=%.0f с, "
+                 "промт %d симв.)", prov, prov_timeout, len(full_prompt))
         try:
             client = InferenceClient(api_key=HF_TOKEN, provider=prov, timeout=prov_timeout)
             img = client.text_to_image(
@@ -367,10 +381,20 @@ def _hf_image(full_prompt: str, *, deadline_ts: Optional[float] = None) -> bytes
             img.save(buf, format="PNG")
             print(f"  HF image: OK через {prov} ({img.size[0]}x{img.size[1]}) "
                   f"за {time.time() - t_att:.1f} с")
+            log.info("HF image: провайдер %s OK за %.2f с (%dx%d, %d байт)",
+                     prov, time.time() - t_att, img.size[0], img.size[1],
+                     len(buf.getvalue()))
             return buf.getvalue()
         except Exception as e:
             last = e
             remaining = _deadline_left(eff_deadline)
+            err_text = redact(str(e))[:300]
+            log.warning(
+                "HF image: провайдер %s не сработал за %.2f с "
+                "(%s: %s); осталось до дедлайна %.1f с",
+                prov, time.time() - t_att, type(e).__name__, err_text,
+                remaining if remaining is not None else -1.0,
+            )
             if remaining is not None and remaining < _HF_PROVIDER_MIN_TIMEOUT:
                 print(f"  HF image: провайдер {prov} не сработал "
                       f"({type(e).__name__}: {redact(str(e))[:120]}) — "
@@ -379,7 +403,10 @@ def _hf_image(full_prompt: str, *, deadline_ts: Optional[float] = None) -> bytes
             print(f"  HF image: провайдер {prov} не сработал "
                   f"({type(e).__name__}: {redact(str(e))[:120]}) — пробую следующего")
     if last is None:
+        log.error("HF image: дедлайн истёк до запуска провайдеров")
         raise RuntimeError("HF image: дедлайн пайплайна истёк — провайдеры не запускались")
+    log.error("HF image: ни один провайдер не ответил (последняя ошибка: %s: %s)",
+              type(last).__name__, redact(str(last))[:300])
     raise RuntimeError(f"HF image: ни один провайдер не ответил "
                        f"({type(last).__name__}: {redact(str(last))[:200]})")
 
@@ -410,17 +437,36 @@ def _yandex_flux(prompt: str, master: str = "", style: str = "",
     if deadline_ts is not None:
         left = _deadline_left(deadline_ts)
         if left is None or left <= 0:
+            log.warning(
+                "Alice AI ART: дедлайн истёк (осталось %.1f с) — запрос не отправляю",
+                left if left is not None else -1.0,
+            )
             raise RuntimeError("Alice AI ART: дедлайн пайплайна истёк — "
                                "запрос не отправляю")
         extra["deadline_sec"] = min(HARD_DEADLINE_SEC, max(1.0, left))
 
-    return post_with_retry(
-        ART_URL,
-        {"model": f"art://{FOLDER}/aliceai-image-art-3.0", "prompt": full},
-        label="Alice AI ART",
-        parser=_parse,
-        **extra,
-    )
+    t0 = time.time()
+    deadline_sec = extra.get("deadline_sec", HARD_DEADLINE_SEC)
+    log.info("Alice AI ART: запрос (промт %d симв., deadline_sec=%.1f с)",
+             len(full), deadline_sec)
+    try:
+        data = post_with_retry(
+            ART_URL,
+            {"model": f"art://{FOLDER}/aliceai-image-art-3.0", "prompt": full},
+            label="Alice AI ART",
+            parser=_parse,
+            **extra,
+        )
+    except Exception as e:
+        log.warning(
+            "Alice AI ART: отказ за %.2f с (deadline_sec=%.1f с): %s: %s",
+            time.time() - t0, deadline_sec, type(e).__name__,
+            redact(str(e))[:300],
+        )
+        raise
+    log.info("Alice AI ART: OK за %.2f с (%d байт)",
+             time.time() - t0, len(data) if isinstance(data, (bytes, bytearray)) else 0)
+    return data
 
 
 
@@ -439,15 +485,19 @@ def _flux_safe(
         deadline_ts = _PIPELINE_DEADLINE_TS
     scene = (prompt or "").strip()
     fb = fallback_prompt or _DEFAULT_FALLBACK_PROMPT
+    tag = label or "кадр"
 
-    def _expired() -> bool:
-        left = _deadline_left(deadline_ts)
+    def _expired(at: Optional[float]) -> bool:
+        left = _deadline_left(at)
         return left is not None and left < _FLUX_MIN_DEADLINE_LEFT
 
-    def _bail() -> Optional[bytes]:
-        left = _deadline_left(deadline_ts)
+    def _bail(at: Optional[float]) -> Optional[bytes]:
+        left = _deadline_left(at)
         print(f"  {label or 'кадр'}: дедлайн пайплайна истёк/на исходе "
               f"({left:.1f} с) — прекращаю попытки генерации картинки")
+        log.warning("%s: дедлайн истёк/на исходе (осталось %.1f с) — "
+                    "прекращаю попытки генерации картинки",
+                    tag, left if left is not None else -1.0)
         return None
 
     # Санитизация по scene и master — нужна для Yandex ART, для HF безобидна.
@@ -455,11 +505,12 @@ def _flux_safe(
     master_clean = _sanitize_for_art(master)
     style_clean = _sanitize_for_art(style)
 
-    if _expired():
-        return _bail()
+    if _expired(deadline_ts):
+        return _bail(deadline_ts)
 
     # Отдельный HF Space (ZeroGPU) — выключен по умолчанию.
     if hf_image_enabled():
+        t_space = time.time()
         try:
             # M3: сначала дешёвая проверка (токен/квота/список и статус Space)
             # без сети — до платного перевода промта.
@@ -473,39 +524,70 @@ def _flux_safe(
             if not en_prompt:
                 raise HFImageSkipped(
                     "не удалось перевести промт на английский")
-            if _expired():
-                return _bail()
+            if _expired(deadline_ts):
+                return _bail(deadline_ts)
             print(f"  {label or 'кадр'}: HF Space промт (EN): {en_prompt}")
             data = _hf_space_image(en_prompt, deadline_ts=deadline_ts)
             print(f"  {label or 'кадр'}: HF Space image OK")
+            log.info("%s: HF Space OK за %.2f с", tag, time.time() - t_space)
             return data
         except HFImageQuotaExhausted as e:
             print(f"  {label or 'кадр'}: HF Space квота ZeroGPU исчерпана "
                   f"({redact(str(e))[:120]}) — откат на штатный путь")
+            log.warning("%s: HF Space квота исчерпана за %.2f с (%s) — "
+                        "откат на штатный путь", tag, time.time() - t_space,
+                        redact(str(e))[:200])
         except HFImageSkipped as e:
             print(f"  {label or 'кадр'}: HF Space пропущен "
                   f"({redact(str(e))[:120]}) — штатный путь")
+            log.info("%s: HF Space пропущен за %.2f с (%s) — штатный путь",
+                     tag, time.time() - t_space, redact(str(e))[:200])
         except Exception as e:
             print(f"  {label or 'кадр'}: HF Space не ответил "
                   f"({type(e).__name__}: {redact(str(e))[:120]}) — "
                   f"откат на штатный путь")
-        if _expired():
-            return _bail()
+            log.warning("%s: HF Space не ответил за %.2f с (%s: %s) — "
+                        "откат на штатный путь", tag, time.time() - t_space,
+                        type(e).__name__, redact(str(e))[:200])
+        if _expired(deadline_ts):
+            return _bail(deadline_ts)
 
     # HF основной путь (GEN_BACKEND=yandex выключает).
     if GEN_BACKEND != "yandex":
-        if _expired():
-            return _bail()
+        if _expired(deadline_ts):
+            return _bail(deadline_ts)
+        t_hf = time.time()
         try:
             full = _compose_prompt(scene_clean, master_clean, style_clean)
             data = _hf_image(full, deadline_ts=deadline_ts)
             print(f"  {label or 'кадр'}: HF image OK")
+            log.info("%s: HF image OK за %.2f с", tag, time.time() - t_hf)
             return data
         except Exception as e:
             print(f"  {label or 'кадр'}: HF image не ответил "
                   f"({type(e).__name__}: {redact(str(e))[:120]}) — откат на Yandex ART")
-            if _expired():
-                return _bail()
+            log.warning("%s: HF image не ответил за %.2f с (%s: %s) — "
+                        "откат на Yandex ART", tag, time.time() - t_hf,
+                        type(e).__name__, redact(str(e))[:200])
+            if _expired(deadline_ts):
+                return _bail(deadline_ts)
+
+    # Общий бюджет ART-каскада: три варианта промта не должны занимать
+    # больше ART_TOTAL_BUDGET_SEC (по умолчанию HARD_DEADLINE_SEC = 420 с).
+    try:
+        art_budget = float(get_float("ART_TOTAL_BUDGET_SEC",
+                                     ART_TOTAL_BUDGET_SEC))
+    except Exception:
+        art_budget = float(ART_TOTAL_BUDGET_SEC)
+    if art_budget <= 0:
+        art_budget = float(ART_TOTAL_BUDGET_SEC)
+    art_deadline_ts = time.time() + art_budget
+    if deadline_ts is not None:
+        art_deadline_ts = min(art_deadline_ts, float(deadline_ts))
+    log.info("%s: ART-каскад — бюджет %.0f с, дедлайн через %.0f с "
+             "(общий дедлайн %s)", tag, art_budget,
+             max(0.0, art_deadline_ts - time.time()),
+             "не задан" if deadline_ts is None else f"{deadline_ts:.0f}")
 
     # Yandex: три прежние попытки — полный промт, обрезанный, fallback.
     attempts = [
@@ -513,26 +595,47 @@ def _flux_safe(
         (scene_clean[:120], master_clean, style_clean),
         (fb, "", ""),
     ]
+    last_err: Optional[str] = None
     for idx, (p, m, s) in enumerate(attempts, 1):
-        if _expired():
-            return _bail()
+        if _expired(art_deadline_ts):
+            log.warning("%s: ART-бюджет исчерпан — вариант %d/3 не запускаю "
+                        "(последняя ошибка: %s)", tag, idx, last_err or "нет")
+            return _bail(art_deadline_ts)
+        t_art = time.time()
         try:
-            return _yandex_flux(p, m, s, deadline_ts=deadline_ts)
+            data = _yandex_flux(p, m, s, deadline_ts=art_deadline_ts)
+            log.info("%s: ART вариант %d/3 OK за %.2f с",
+                     tag, idx, time.time() - t_art)
+            return data
         except Exception as e:
             err = redact(str(e))
+            last_err = f"{type(e).__name__}: {err[:200]}"
             print(f"  {label or 'кадр'}: попытка {idx}/3 ({p[:60]}…) — {err[:300]}")
+            log.warning("%s: ART вариант %d/3 не удался за %.2f с (%s: %s)",
+                        tag, idx, time.time() - t_art, type(e).__name__,
+                        err[:300])
 
     # GEN_BACKEND=yandex отключает HF как основной путь, но при полном
     # отказе ART HF-картинка лучше, чем остановка/заглушка.
     if GEN_BACKEND == "yandex" and HF_TOKEN:
-        if _expired():
-            return _bail()
+        if _expired(art_deadline_ts):
+            log.warning("%s: ART-каскад исчерпан — fallback HF не запускаю",
+                        tag)
+            return _bail(art_deadline_ts)
+        t_fb = time.time()
         try:
             full = _compose_prompt(scene_clean, master_clean, style_clean)
-            data = _hf_image(full, deadline_ts=deadline_ts)
+            data = _hf_image(full, deadline_ts=art_deadline_ts)
             print(f"  {label or 'кадр'}: ART не ответил — fallback HF image OK")
+            log.info("%s: fallback HF image OK за %.2f с",
+                     tag, time.time() - t_fb)
             return data
         except Exception as e:
             print(f"  {label or 'кадр'}: fallback HF image не удался "
                   f"({type(e).__name__}: {redact(str(e))[:120]})")
+            log.warning("%s: fallback HF image не удался за %.2f с (%s: %s)",
+                        tag, time.time() - t_fb, type(e).__name__,
+                        redact(str(e))[:300])
+    log.error("%s: все провайдеры отказали — ART-каскад исчерпан "
+              "(последняя ошибка: %s)", tag, last_err or "нет")
     return None

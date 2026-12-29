@@ -84,13 +84,25 @@ def post_with_retry(
 
         for attempt in range(1, attempts_for_url + 1):
             remaining = deadline_sec - (time.time() - t_all)
+            status_code: Optional[int] = None
             if remaining <= 0:
+                log.warning(
+                    "%s: общий дедлайн %.0f с истёк за %.0f с — прерываю "
+                    "(последняя ошибка: %s)",
+                    label, deadline_sec, time.time() - t_all, last_err,
+                )
                 raise RuntimeError(
                     f"{label}: общий дедлайн {deadline_sec} с истёк за "
                     f"{time.time() - t_all:.0f} с. Причина: {last_err}"
                 )
 
             t_att = time.time()
+            log.info(
+                "%s: попытка %d/%d старт (url=%s, timeout=%.0f с, "
+                "deadline_sec=%.0f с)",
+                label, attempt, attempts_for_url, current_url,
+                min(timeout_per_attempt, remaining), deadline_sec,
+            )
             r: Optional[requests.Response] = None
             try:
                 r = requests.post(
@@ -99,6 +111,7 @@ def post_with_retry(
                     json=request_payload,
                     timeout=min(timeout_per_attempt, remaining),
                 )
+                status_code = r.status_code
                 if r.status_code == 200:
                     try:
                         result = parser(r)
@@ -109,12 +122,25 @@ def post_with_retry(
                             f"  {label}: OK за {time.time() - t_att:.2f} c "
                             f"(суммарно {time.time() - t_all:.2f} c)"
                         )
+                        log.info(
+                            "%s: попытка %d/%d OK (HTTP 200) за %.2f с "
+                            "(суммарно %.2f с, deadline_sec=%.0f с)",
+                            label, attempt, attempts_for_url,
+                            time.time() - t_att, time.time() - t_all,
+                            deadline_sec,
+                        )
                         return result
                 elif 400 <= r.status_code < 500 and r.status_code != 429:
                     # 4xx (кроме 429) на этом URL повторять бессмысленно, но
                     # резервный эндпоинт может быть работоспособен — идём к нему.
                     last_err = redact(f"HTTP {r.status_code}: {r.text[:300]}")
                     print(f"  {label}: {current_url} отклонил запрос — {last_err}")
+                    log.warning(
+                        "%s: попытка %d/%d — HTTP %d (4xx, без повтора на этом "
+                        "URL) за %.2f с: %s",
+                        label, attempt, attempts_for_url, r.status_code,
+                        time.time() - t_att, last_err,
+                    )
                     break
                 else:
                     last_err = redact(f"HTTP {r.status_code}: {r.text[:200]}")
@@ -122,6 +148,11 @@ def post_with_retry(
                 last_err = redact(f"сеть: {e}")
                 if is_connection_error(e):
                     print(f"  {label}: {current_url} недоступен ({last_err[:120]})")
+                    log.warning(
+                        "%s: попытка %d/%d — сеть: %s недоступен за %.2f с (%s)",
+                        label, attempt, attempts_for_url, current_url,
+                        time.time() - t_att, last_err[:200],
+                    )
                     if is_fallback:
                         break
             except RuntimeError:
@@ -131,14 +162,36 @@ def post_with_retry(
                 f"  {label}: попытка {attempt}/{attempts_for_url} не удалась за "
                 f"{time.time() - t_att:.2f} c — {last_err}"
             )
+            log.warning(
+                "%s: попытка %d/%d не удалась за %.2f с "
+                "(HTTP=%s, deadline_sec=%.0f с) — %s",
+                label, attempt, attempts_for_url, time.time() - t_att,
+                status_code if status_code is not None else "нет ответа",
+                deadline_sec, last_err,
+            )
             if attempt < attempts_for_url:
                 remaining = deadline_sec - (time.time() - t_all)
                 if remaining <= 0:
+                    log.warning(
+                        "%s: после попытки %d/%d дедлайн %.0f с истёк — пауза "
+                        "и повтор не выполняются (last_err=%s)",
+                        label, attempt, attempts_for_url, deadline_sec, last_err,
+                    )
                     break
                 wait = min(retry_after_seconds(r, default=3), remaining)
                 print(f"  ждём {wait:.1f} c...")
+                log.info(
+                    "%s: пауза %.1f с перед попыткой %d/%d "
+                    "(deadline_sec=%.0f с, last_err=%s)",
+                    label, wait, attempt + 1, attempts_for_url,
+                    deadline_sec, last_err,
+                )
                 time.sleep(wait)
 
+    log.error(
+        "%s: попытки кончились за %.2f с (deadline_sec=%.0f с) — %s",
+        label, time.time() - t_all, deadline_sec, last_err,
+    )
     raise RuntimeError(
         f"{label}: попытки кончились за {time.time() - t_all:.2f} c. "
         f"Причина: {last_err}"

@@ -34,6 +34,7 @@
 import importlib
 
 from shorts_bot.infra import gs_settings
+from shorts_bot.infra.gs_errors import ImageFrameFailed
 
 STAGES = ("script", "images", "animate", "tts", "render_ru", "render_en", "publish")
 
@@ -175,6 +176,8 @@ _PROGRAMMING_ERRORS = (
 _NON_RETRYABLE_TEXT = (
     "дедлайн", "deadline", "бюджет", "budget", "квота", "quota",
     "таймаут", "timeout",
+    # Страховка: отказ генерации кадра (все провайдеры ART/HF исчерпаны).
+    "не удалось сгенерировать изображение",
 )
 
 
@@ -185,6 +188,8 @@ def is_retryable(exc, stage=None) -> bool:
     if not isinstance(exc, Exception):
         return False
     if isinstance(exc, StageTimeout):
+        return False
+    if isinstance(exc, ImageFrameFailed):
         return False
     budget = _budget_types()
     if budget and isinstance(exc, budget):

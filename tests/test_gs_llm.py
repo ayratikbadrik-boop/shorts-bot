@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit-тесты gs_llm: парсинг ответов, HF/Yandex-ветки, fallback. Без сети."""
 import copy
+import io
 import os
 import subprocess
 import sys
@@ -626,6 +627,28 @@ class TestApiCompat(unittest.TestCase):
         })
         self.assertEqual(kwargs["label"], "Alice AI ART")
         self.assertTrue(callable(kwargs["parser"]))
+
+    def test_flux_safe_failure_reason_is_logged(self):
+        from shorts_bot.media import gs_api
+        gs_api.set_pipeline_deadline(None)
+        try:
+            with mock.patch.object(gs_api, "GEN_BACKEND", "yandex"), \
+                 mock.patch.object(gs_api, "HF_TOKEN", ""), \
+                 mock.patch.object(gs_api, "_yandex_flux",
+                                   side_effect=[RuntimeError("art 500 reason"),
+                                                RuntimeError("art 500 reason"),
+                                                RuntimeError("art 500 reason")]), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO), \
+                 self.assertLogs("shorts_bot.media.gs_api", level="WARNING") as cm:
+                out = gs_api._flux_safe("кот", "мастер", "стиль", label="кадр 4")
+        finally:
+            gs_api.set_pipeline_deadline(None)
+        self.assertIsNone(out)
+        joined = "\n".join(cm.output)
+        self.assertIn("кадр 4: ART вариант 1/3 не удался", joined)
+        self.assertIn("RuntimeError", joined)
+        self.assertIn("art 500 reason", joined)
+        self.assertIn("кадр 4: все провайдеры отказали", joined)
 
     def test_gs_api_imports_without_moviepy_or_torch(self):
         code = (
