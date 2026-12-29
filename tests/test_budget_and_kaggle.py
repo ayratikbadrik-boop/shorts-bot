@@ -269,6 +269,57 @@ class TestFluxSafeDeadline(unittest.TestCase):
         self.assertEqual(out, b"art")
         self.assertEqual(ya.call_args.kwargs.get("deadline_ts"), 1100.0)
 
+    def test_art_cascade_total_budget_not_exceeded(self):
+        clock = _Clock(1000.0)
+        seen = []
+
+        def ya_fail(p, m, s, **kw):
+            seen.append(kw.get("deadline_ts"))
+            clock.now += 60.0
+            raise RuntimeError("yandex 500")
+
+        with mock.patch.object(gs_api, "time", _fake_time(clock)), \
+                mock.patch.object(gs_api, "GEN_BACKEND", "yandex"), \
+                mock.patch.object(gs_api, "HF_TOKEN", ""), \
+                mock.patch.dict(os.environ, {"ART_TOTAL_BUDGET_SEC": "100"}), \
+                mock.patch.object(gs_api, "_yandex_flux",
+                                  side_effect=ya_fail) as ya, \
+                mock.patch.object(gs_api, "_hf_image") as hf, \
+                contextlib.redirect_stdout(io.StringIO()):
+            out = gs_api._flux_safe("кот", "m", "s", label="кадр",
+                                    deadline_ts=5000.0)
+        self.assertIsNone(out)
+        # бюджет каскада 100 с: после двух вариантов по 60 с третий не стартует
+        self.assertEqual(ya.call_count, 2)
+        self.assertEqual(seen, [1100.0, 1100.0])
+        hf.assert_not_called()
+
+    def test_art_cascade_default_budget_is_hard_deadline(self):
+        clock = _Clock(1000.0)
+        seen = []
+
+        def ya_fail(p, m, s, **kw):
+            seen.append(kw.get("deadline_ts"))
+            clock.now += 210.0
+            raise RuntimeError("yandex 500")
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ART_TOTAL_BUDGET_SEC", None)
+            with mock.patch.object(gs_api, "time", _fake_time(clock)), \
+                    mock.patch.object(gs_api, "GEN_BACKEND", "yandex"), \
+                    mock.patch.object(gs_api, "HF_TOKEN", ""), \
+                    mock.patch.object(gs_api, "_yandex_flux",
+                                      side_effect=ya_fail) as ya, \
+                    mock.patch.object(gs_api, "_hf_image") as hf, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                out = gs_api._flux_safe("кот")
+        self.assertIsNone(out)
+        # дефолтный бюджет = HARD_DEADLINE_SEC = 420 с: 2×210 = 420 —
+        # после второго отказа ART-бюджет исчерпан, третий вариант не стартует
+        self.assertEqual(ya.call_count, 2)
+        self.assertEqual(seen, [1420.0, 1420.0])
+        hf.assert_not_called()
+
     def test_module_pipeline_deadline_used_when_kwarg_absent(self):
         clock = _Clock(2000.0)
         gs_api.set_pipeline_deadline(1900.0)

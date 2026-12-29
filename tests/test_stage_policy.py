@@ -19,6 +19,7 @@ install_moviepy_stub()
 
 from shorts_bot import pipeline as generate_short  # noqa: E402
 from shorts_bot.infra import gs_stage_policy as policy  # noqa: E402
+from shorts_bot.infra.gs_errors import ImageFrameFailed  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -139,6 +140,18 @@ class TestIsRetryable(unittest.TestCase):
     def test_stage_timeout_not_retryable(self):
         self.assertFalse(policy.is_retryable(policy.StageTimeout("t"), "images"))
 
+    def test_image_frame_failed_not_retryable(self):
+        exc = ImageFrameFailed(
+            "Кадр 4: не удалось сгенерировать изображение (ART/HF) — "
+            "публиковать заглушку нельзя")
+        self.assertFalse(policy.is_retryable(exc, "images"))
+        # страховка по текстовому маркеру (например, если ошибку завернули
+        # в обычный RuntimeError)
+        self.assertFalse(policy.is_retryable(
+            RuntimeError("не удалось сгенерировать изображение"), "images"))
+        # обычный RuntimeError по-прежнему повторяется
+        self.assertTrue(policy.is_retryable(RuntimeError("glitch"), "images"))
+
     def test_budget_errors_not_retryable(self):
         self.assertFalse(policy.is_retryable(
             RuntimeError("бюджет пайплайна (1800 с) исчерпан — финальный рендер не запускаю"),
@@ -197,6 +210,19 @@ class TestRunStageHelper(unittest.TestCase):
         sl.assert_not_called()
         self.assertEqual(st.stage_retries, {})
         self.assertIsNone(st.stage_deadline_ts)
+
+    def test_image_frame_failed_single_call_no_sleep(self):
+        st = self._state()
+        fn = mock.Mock(side_effect=ImageFrameFailed(
+            "Кадр 4: не удалось сгенерировать изображение (ART/HF) — "
+            "публиковать заглушку нельзя"))
+        with _stage_env(STAGE_RETRIES="2", STAGE_RETRY_BACKOFF_SEC="5"), \
+             mock.patch.object(generate_short.time, "sleep") as sl:
+            with self.assertRaises(ImageFrameFailed):
+                generate_short._run_stage(st, "images", fn)
+        fn.assert_called_once_with()
+        sl.assert_not_called()
+        self.assertEqual(st.stage_retries, {})
 
     def test_retry_then_success_backoff_5_and_10(self):
         st = self._state()

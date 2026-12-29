@@ -256,6 +256,24 @@ class TestPostWithRetry(_PostTestBase):
         self.assertIn("ждём 3.0 c...", printed)
         self.assertIn("попытка 1/3", printed)
 
+    def test_retry_attempts_are_logged_with_reason(self):
+        responses = [
+            _Resp(429, text="limitSecretValue", headers={"Retry-After": "2"}),
+            _ok_resp("finally"),
+        ]
+        post = mock.Mock(side_effect=responses)
+        with self.assertLogs("shorts_bot.infra.gs_http", level="INFO") as cm:
+            out = self._call(post)
+        self.assertEqual(out, "finally")
+        joined = "\n".join(cm.output)
+        # каждая попытка: номер, длительность, HTTP-код/причина, пауза, дедлайн
+        self.assertIn("Test: попытка 1/3 старт", joined)
+        self.assertIn("HTTP=429", joined)
+        self.assertIn("HTTP 429: limitSecretValue", joined)
+        self.assertIn("deadline_sec=", joined)
+        self.assertIn("Test: пауза 2.0 с перед попыткой 2/3", joined)
+        self.assertIn("Test: попытка 2/3 OK (HTTP 200)", joined)
+
     def test_retry_after_capped_at_30(self):
         responses = [_Resp(429, headers={"Retry-After": "100"}), _ok_resp()]
         post = mock.Mock(side_effect=responses)

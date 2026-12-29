@@ -26,6 +26,7 @@ install_moviepy_stub()
 
 from shorts_bot.media import gs_clips  # noqa: E402
 from shorts_bot.infra import gs_cache  # noqa: E402
+from shorts_bot.infra.gs_errors import ImageFrameFailed  # noqa: E402
 
 
 def _png_bytes(size=(64, 64), color=(10, 20, 30)):
@@ -423,35 +424,76 @@ class TestPrepareImage(_TmpBase):
         self.assertEqual(m_flux.call_args[0][1], "мастер")
 
     def test_flux_none_draws_placeholder_and_raises(self):
+        img_path = os.path.join(self.tmp, "img8.png")
+        placeholder_path = os.path.join(self.tmp, "img8.placeholder.png")
         with mock.patch.object(gs_clips, "PRE_CROP_W", 64), \
              mock.patch.object(gs_clips, "PRE_CROP_H", 64), \
              mock.patch.object(gs_clips, "IMAGE_CACHE_DIR", ""), \
              mock.patch.object(gs_clips, "_flux_safe", return_value=None), \
              mock.patch.object(gs_clips, "_placeholder_image",
                                return_value=True) as m_ph:
-            with self.assertRaises(RuntimeError) as cm:
+            with self.assertRaises(ImageFrameFailed) as cm:
                 gs_clips._prepare_image({"prompt": "кот"}, 8, self.tmp,
                                         "style", "master", None)
         msg = str(cm.exception)
+        self.assertIsInstance(cm.exception, RuntimeError)
         self.assertIn("Кадр 8: не удалось сгенерировать изображение", msg)
         self.assertIn("публиковать заглушку нельзя", msg)
         m_ph.assert_called_once()
+        self.assertEqual(m_ph.call_args[0][1], placeholder_path)
+        self.assertFalse(os.path.exists(img_path),
+                         "финальный img{i}.png при отказе создавать нельзя")
 
     def test_flux_none_placeholder_failure_still_saves_fallback_and_raises(self):
         img_path = os.path.join(self.tmp, "img9.png")
+        placeholder_path = os.path.join(self.tmp, "img9.placeholder.png")
         with mock.patch.object(gs_clips, "PRE_CROP_W", 64), \
              mock.patch.object(gs_clips, "PRE_CROP_H", 64), \
              mock.patch.object(gs_clips, "IMAGE_CACHE_DIR", ""), \
              mock.patch.object(gs_clips, "_flux_safe", return_value=None), \
              mock.patch.object(gs_clips, "_placeholder_image",
                                return_value=False) as m_ph:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(ImageFrameFailed):
                 gs_clips._prepare_image({"prompt": "кот"}, 9, self.tmp,
                                         "style", "master", None)
         m_ph.assert_called_once()
-        self.assertTrue(os.path.exists(img_path))
-        with Image.open(img_path) as im:
+        self.assertFalse(os.path.exists(img_path),
+                         "финальный img{i}.png при отказе создавать нельзя")
+        self.assertTrue(os.path.exists(placeholder_path))
+        with Image.open(placeholder_path) as im:
             self.assertEqual(im.size, (64, 64))
+
+    def test_prepare_image_after_failure_does_not_treat_placeholder_as_ready(self):
+        img_path = os.path.join(self.tmp, "img10.png")
+        placeholder_path = os.path.join(self.tmp, "img10.placeholder.png")
+        with mock.patch.object(gs_clips, "PRE_CROP_W", 64), \
+             mock.patch.object(gs_clips, "PRE_CROP_H", 64), \
+             mock.patch.object(gs_clips, "IMAGE_CACHE_DIR", ""):
+            with mock.patch.object(gs_clips, "_flux_safe", return_value=None):
+                with self.assertRaises(ImageFrameFailed):
+                    gs_clips._prepare_image({"prompt": "кот"}, 10, self.tmp,
+                                            "style", "master", None)
+            self.assertTrue(os.path.exists(placeholder_path))
+            self.assertFalse(os.path.exists(img_path))
+            with mock.patch.object(gs_clips, "_flux_safe",
+                                   return_value=_png_bytes()) as m_flux:
+                out = gs_clips._prepare_image({"prompt": "кот"}, 10, self.tmp,
+                                              "style", "master", None)
+        self.assertEqual(out, img_path)
+        self.assertTrue(os.path.exists(img_path))
+        m_flux.assert_called_once()
+
+    def test_prepare_image_accepts_deadline_and_passes_to_flux_safe(self):
+        with mock.patch.object(gs_clips, "PRE_CROP_W", 64), \
+             mock.patch.object(gs_clips, "PRE_CROP_H", 64), \
+             mock.patch.object(gs_clips, "IMAGE_CACHE_DIR", ""), \
+             mock.patch.object(gs_clips, "_flux_safe",
+                               return_value=_png_bytes()) as m_flux:
+            out = gs_clips._prepare_image({"prompt": "кот"}, 11, self.tmp,
+                                          "style", "master", None,
+                                          deadline_ts=1234.0)
+        self.assertTrue(os.path.exists(out))
+        self.assertEqual(m_flux.call_args.kwargs.get("deadline_ts"), 1234.0)
 
 
 class _FakeAudio:
